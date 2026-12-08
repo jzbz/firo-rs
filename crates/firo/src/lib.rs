@@ -4,7 +4,11 @@
 
 #![no_std]
 
+#[cfg(feature = "crypto")]
+pub use firo_crypto as crypto;
 pub use firo_hashes as hashes;
+#[cfg(feature = "pow")]
+pub use firo_pow as pow;
 pub use firo_primitives as primitives;
 
 pub use firo_hashes::{

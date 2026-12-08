@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/firo-hashes",
     "crates/firo-primitives",
+    "crates/firo-crypto",
+    "crates/firo-pow",
     "crates/firo",
 ]
 
@@ -34,8 +36,19 @@ doc_markdown = "allow"
 [workspace.dependencies]
 firo-hashes = { version = "0.1.0", path = "crates/firo-hashes", default-features = false }
 firo-primitives = { version = "0.1.0", path = "crates/firo-primitives", default-features = false }
+firo-crypto = { version = "0.1.0", path = "crates/firo-crypto", default-features = false }
+firo-pow = { version = "0.1.0", path = "crates/firo-pow", default-features = false }
 
 sha2 = { version = "0.10", default-features = false }
+sha3 = { version = "0.10", default-features = false }
 ripemd = { version = "0.1", default-features = false }
+hmac = { version = "0.12", default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+zeroize = { version = "1.8", default-features = false, features = ["derive"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic", "sha256"] }
+bip39 = { version = "2.1", default-features = false, features = ["alloc"] }
+ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.5", default-features = false }
+ark-ff = { version = "0.5", default-features = false }
+ark-serialize = { version = "0.5", default-features = false }

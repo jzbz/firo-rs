@@ -1,0 +1,42 @@
+[package]
+name = "firo-crypto"
+description = "Pure-Rust cryptography for Firo: secp256k1 ECDSA, WIF, BIP32/39/44, message signing, sighash, and Dash/Firo BLS12-381"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = [
+    "firo-hashes/std",
+    "firo-primitives/std",
+    "k256/std",
+    "bip39/std",
+    "ark-bls12-381/std",
+    "ark-ec/std",
+    "ark-ff/std",
+    "ark-serialize/std",
+    "serde?/std",
+]
+serde = ["dep:serde", "firo-hashes/serde", "firo-primitives/serde"]
+
+[dependencies]
+firo-hashes = { workspace = true, features = ["alloc"] }
+firo-primitives.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+k256.workspace = true
+bip39.workspace = true
+zeroize.workspace = true
+ark-bls12-381.workspace = true
+ark-ec.workspace = true
+ark-ff.workspace = true
+ark-serialize.workspace = true
+serde = { workspace = true, optional = true }

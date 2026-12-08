@@ -1,0 +1,22 @@
+[package]
+name = "firo-pow"
+description = "Pure-Rust FiroPoW (ProgPoW 0.9.4) proof-of-work hashing and block header verification for Firo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["firo-hashes/std", "firo-primitives/std", "sha3/std"]
+
+[dependencies]
+firo-hashes = { workspace = true, features = ["alloc"] }
+firo-primitives.workspace = true
+sha3.workspace = true

@@ -209,6 +209,10 @@ pub struct ChainParams {
     pub progpow_switch_time: u32,
     /// First block height using FiroPoW (`nPPBlockNumber`).
     pub progpow_start_block: u32,
+    /// Maximum FiroPoW epoch before clamping memory growth (`nMaxPPEpoch`).
+    pub max_pp_epoch: u32,
+    /// Terminal FiroPoW epoch used once `epoch > max_pp_epoch` (`nTerminalPPEpoch`).
+    pub terminal_pp_epoch: u32,
     /// First block height activating Spark (`nSparkStartBlock`).
     pub spark_start_block: u32,
     /// First block height activating Spark Names (`nSparkNamesStartBlock`).
@@ -271,6 +275,8 @@ pub const MAINNET_PARAMS: ChainParams = ChainParams {
     mtp_start_block: 117_564,
     progpow_switch_time: 1_635_228_000,
     progpow_start_block: 419_264,
+    max_pp_epoch: 926,
+    terminal_pp_epoch: 650,
     spark_start_block: 819_300,
     spark_names_start_block: 1_104_500,
     spark_chaum_v2_start_block: 1_371_000,
@@ -306,6 +312,8 @@ pub const TESTNET_PARAMS: ChainParams = ChainParams {
     mtp_start_block: 1,
     progpow_switch_time: 1_630_069_200,
     progpow_start_block: 37_305,
+    max_pp_epoch: 145,
+    terminal_pp_epoch: 100,
     spark_start_block: 107_000,
     spark_names_start_block: 174_000,
     spark_chaum_v2_start_block: 210_800,
@@ -341,6 +349,8 @@ pub const DEVNET_PARAMS: ChainParams = ChainParams {
     mtp_start_block: 1,
     progpow_switch_time: 1_631_261_566,
     progpow_start_block: 1,
+    max_pp_epoch: 2,
+    terminal_pp_epoch: 1,
     spark_start_block: 1_500,
     spark_names_start_block: 3_500,
     spark_chaum_v2_start_block: 3_700,
@@ -376,6 +386,8 @@ pub const REGTEST_PARAMS: ChainParams = ChainParams {
     mtp_start_block: 0,
     progpow_switch_time: i32::MAX as u32,
     progpow_start_block: i32::MAX as u32,
+    max_pp_epoch: 2,
+    terminal_pp_epoch: 1,
     spark_start_block: 0,
     spark_names_start_block: 0,
     spark_chaum_v2_start_block: 0,

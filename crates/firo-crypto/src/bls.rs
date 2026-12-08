@@ -1,0 +1,904 @@
+//! Pure-Rust Dash/Firo BLS12-381 signatures, aggregation, and threshold recovery.
+//!
+//! Matches `src/bls/bls.cpp` in `firoorg/firo` and `dashpay/bls-signatures`:
+//! - [`BlsScheme::Legacy`] (`fLegacyDefault = true` in Firo Core): Dash/Relic
+//!   `ep2_map_legacy` (Shallue–van de Woestijne + Budroni-Pintore cofactor clear)
+//!   and legacy 48-byte G1 / 96-byte G2 serialization.
+//! - [`BlsScheme::Basic`] (IETF RFC 9380): `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_`
+//!   with standard Zcash/IETF compressed 48-byte G1 / 96-byte G2 serialization.
+//! - Threshold secret/public/signature share evaluation & Lagrange interpolation
+//!   matching `bls::Threshold` (`src/threshold.cpp`).
+
+use alloc::vec::Vec;
+use core::fmt;
+use core::ops::{Add, Mul, Neg};
+
+use ark_bls12_381::{Bls12_381, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use ark_ec::hashing::HashToCurve;
+use ark_ec::hashing::curve_maps::wb::WBMap;
+use ark_ec::hashing::map_to_curve_hasher::MapToCurveBasedHasher;
+use ark_ec::pairing::Pairing;
+use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
+use ark_ff::field_hashers::DefaultFieldHasher;
+use ark_ff::{BigInteger, Field, One, PrimeField, Zero};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::CryptoError;
+
+/// BLS12-381 secret key length in bytes (`BLS_CURVE_SECKEY_SIZE`).
+pub const BLS_SECRET_KEY_SIZE: usize = 32;
+
+/// BLS12-381 compressed public key (G1) length in bytes (`BLS_CURVE_PUBKEY_SIZE`).
+pub const BLS_PUBLIC_KEY_SIZE: usize = 48;
+
+/// BLS12-381 compressed signature (G2) length in bytes (`BLS_CURVE_SIG_SIZE`).
+pub const BLS_SIGNATURE_SIZE: usize = 96;
+
+/// BLS12-381 quorum member ID length in bytes (`BLS_CURVE_ID_SIZE`).
+pub const BLS_ID_SIZE: usize = 32;
+
+/// IETF Basic scheme ciphersuite DST (`BasicSchemeMPL::CIPHERSUITE_ID`).
+pub const BASIC_SCHEME_DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_";
+
+/// BLS12-381 signature & serialization scheme supported by Firo/Dash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BlsScheme {
+    /// Dash/Firo legacy Relic scheme (`fLegacy = true`, Firo Core default).
+    #[default]
+    Legacy,
+    /// Standard IETF Basic scheme (`fLegacy = false`, `BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_`).
+    Basic,
+}
+
+/// 32-byte BLS12-381 secret key (`Fr` scalar), zeroized on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct BlsSecretKey {
+    bytes: [u8; BLS_SECRET_KEY_SIZE],
+}
+
+impl BlsSecretKey {
+    /// Parses a 32-byte big-endian secret key (`1 <= sk < r`).
+    pub fn from_bytes(bytes: [u8; BLS_SECRET_KEY_SIZE]) -> Result<Self, CryptoError> {
+        let scalar = fr_from_be_strict(&bytes)?;
+        if scalar.is_zero() {
+            return Err(CryptoError::InvalidBls("BLS secret key cannot be zero"));
+        }
+        Ok(Self { bytes })
+    }
+
+    /// Parses a 32-byte big-endian secret key, reducing modulo the curve order `r`
+    /// if needed (matches `PrivateKey::FromBytes(..., modOrder = true)`).
+    pub fn from_bytes_mod_order(bytes: [u8; BLS_SECRET_KEY_SIZE]) -> Result<Self, CryptoError> {
+        let scalar = Fr::from_be_bytes_mod_order(&bytes);
+        if scalar.is_zero() {
+            return Err(CryptoError::InvalidBls("BLS secret key reduced to zero"));
+        }
+        Ok(Self::from_scalar(scalar))
+    }
+
+    /// Creates a secret key from a non-zero `Fr` scalar.
+    fn from_scalar(scalar: Fr) -> Self {
+        let mut out = [0u8; 32];
+        let be = scalar.into_bigint().to_bytes_be();
+        let start = 32 - be.len();
+        out[start..].copy_from_slice(&be);
+        Self { bytes: out }
+    }
+
+    /// Returns the 32-byte big-endian secret key representation.
+    #[inline]
+    pub const fn to_bytes(&self) -> [u8; BLS_SECRET_KEY_SIZE] {
+        self.bytes
+    }
+
+    #[inline]
+    fn to_scalar(&self) -> Fr {
+        Fr::from_be_bytes_mod_order(&self.bytes)
+    }
+
+    /// Derives the corresponding G1 [`BlsPublicKey`].
+    pub fn public_key(&self) -> BlsPublicKey {
+        let point = (G1Projective::generator() * self.to_scalar()).into_affine();
+        BlsPublicKey(point)
+    }
+
+    /// Signs `message` under `scheme`.
+    ///
+    /// For [`BlsScheme::Legacy`], `message` must be a 32-byte hash (`uint256`),
+    /// matching `CBLSSecretKey::Sign(const uint256&)` in Firo Core.
+    pub fn sign(&self, message: &[u8], scheme: BlsScheme) -> Result<BlsSignature, CryptoError> {
+        let h = hash_to_g2(message, scheme)?;
+        let sig = (h * self.to_scalar()).into_affine();
+        Ok(BlsSignature(sig))
+    }
+
+    /// Aggregates multiple secret keys (`sum(sk_i) mod r`, matching `CBLSSecretKey::AggregateInsecure`).
+    pub fn aggregate(keys: &[Self]) -> Result<Self, CryptoError> {
+        if keys.is_empty() {
+            return Err(CryptoError::InvalidBls("cannot aggregate empty secret key list"));
+        }
+        let mut acc = Fr::zero();
+        for k in keys {
+            acc += k.to_scalar();
+        }
+        if acc.is_zero() {
+            return Err(CryptoError::InvalidBls("aggregated secret key is zero"));
+        }
+        Ok(Self::from_scalar(acc))
+    }
+
+    /// Evaluates a Shamir secret-sharing polynomial `msk[0] + msk[1]*id + ... + msk[t-1]*id^(t-1)`
+    /// at member `id` (`bls::Threshold::PrivateKeyShare`).
+    pub fn secret_key_share(msk: &[Self], id: &[u8; BLS_ID_SIZE]) -> Result<Self, CryptoError> {
+        if msk.is_empty() {
+            return Err(CryptoError::InvalidBls("empty master secret key vector"));
+        }
+        let x = Fr::from_be_bytes_mod_order(id);
+        let mut acc = Fr::zero();
+        let mut x_pow = Fr::one();
+        for coeff in msk {
+            acc += coeff.to_scalar() * x_pow;
+            x_pow *= x;
+        }
+        if acc.is_zero() {
+            return Err(CryptoError::InvalidBls("evaluated secret key share is zero"));
+        }
+        Ok(Self::from_scalar(acc))
+    }
+
+    /// Recovers the threshold secret key at `x = 0` via Lagrange interpolation over `(shares, ids)`.
+    pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
+        let coeffs = lagrange_coefficients(ids)?;
+        if shares.len() != coeffs.len() {
+            return Err(CryptoError::InvalidBls("shares and ids length mismatch"));
+        }
+        let mut acc = Fr::zero();
+        for (share, lambda) in shares.iter().zip(coeffs.iter()) {
+            acc += share.to_scalar() * lambda;
+        }
+        if acc.is_zero() {
+            return Err(CryptoError::InvalidBls("recovered secret key is zero"));
+        }
+        Ok(Self::from_scalar(acc))
+    }
+}
+
+impl fmt::Debug for BlsSecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BlsSecretKey([REDACTED])")
+    }
+}
+
+impl PartialEq for BlsSecretKey {
+    fn eq(&self, other: &Self) -> bool {
+        let mut diff = 0u8;
+        for (a, b) in self.bytes.iter().zip(other.bytes.iter()) {
+            diff |= a ^ b;
+        }
+        diff == 0
+    }
+}
+
+impl Eq for BlsSecretKey {}
+
+/// BLS12-381 public key in G1 (48 bytes compressed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlsPublicKey(G1Affine);
+
+impl BlsPublicKey {
+    /// Identity (point at infinity) public key.
+    pub fn identity() -> Self {
+        Self(G1Affine::identity())
+    }
+
+    /// Returns `true` if this is the point at infinity.
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Serializes to 48-byte compressed format for `scheme`.
+    pub fn to_bytes(&self, scheme: BlsScheme) -> [u8; BLS_PUBLIC_KEY_SIZE] {
+        serialize_g1(&self.0, scheme)
+    }
+
+    /// Deserializes a 48-byte compressed G1 public key for `scheme`, verifying
+    /// curve membership and prime-order subgroup membership.
+    pub fn from_bytes(
+        bytes: &[u8; BLS_PUBLIC_KEY_SIZE],
+        scheme: BlsScheme,
+    ) -> Result<Self, CryptoError> {
+        deserialize_g1(bytes, scheme).map(Self)
+    }
+
+    /// Aggregates multiple G1 public keys by point addition.
+    pub fn aggregate(keys: &[Self]) -> Self {
+        let mut acc = G1Projective::zero();
+        for k in keys {
+            acc += k.0;
+        }
+        Self(acc.into_affine())
+    }
+
+    /// Evaluates a public-key verification vector `mpk[0] + id*mpk[1] + ...` at `id`.
+    pub fn public_key_share(mpk: &[Self], id: &[u8; BLS_ID_SIZE]) -> Result<Self, CryptoError> {
+        if mpk.is_empty() {
+            return Err(CryptoError::InvalidBls("empty master public key vector"));
+        }
+        let x = Fr::from_be_bytes_mod_order(id);
+        let mut acc = G1Projective::zero();
+        let mut x_pow = Fr::one();
+        for coeff in mpk {
+            acc += G1Projective::from(coeff.0) * x_pow;
+            x_pow *= x;
+        }
+        Ok(Self(acc.into_affine()))
+    }
+
+    /// Recovers the threshold public key at `x = 0` via Lagrange interpolation.
+    pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
+        let coeffs = lagrange_coefficients(ids)?;
+        if shares.len() != coeffs.len() {
+            return Err(CryptoError::InvalidBls("shares and ids length mismatch"));
+        }
+        let mut acc = G1Projective::zero();
+        for (share, lambda) in shares.iter().zip(coeffs.iter()) {
+            acc += G1Projective::from(share.0) * lambda;
+        }
+        Ok(Self(acc.into_affine()))
+    }
+}
+
+/// BLS12-381 signature in G2 (96 bytes compressed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlsSignature(G2Affine);
+
+impl BlsSignature {
+    /// Identity (point at infinity) signature.
+    pub fn identity() -> Self {
+        Self(G2Affine::identity())
+    }
+
+    /// Returns `true` if this is the point at infinity.
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Serializes to 96-byte compressed format for `scheme`.
+    pub fn to_bytes(&self, scheme: BlsScheme) -> [u8; BLS_SIGNATURE_SIZE] {
+        serialize_g2(&self.0, scheme)
+    }
+
+    /// Deserializes a 96-byte compressed G2 signature for `scheme`, verifying
+    /// curve membership and prime-order subgroup membership.
+    pub fn from_bytes(
+        bytes: &[u8; BLS_SIGNATURE_SIZE],
+        scheme: BlsScheme,
+    ) -> Result<Self, CryptoError> {
+        deserialize_g2(bytes, scheme).map(Self)
+    }
+
+    /// Verifies a single signature against `pubkey` and `message` under `scheme`.
+    pub fn verify(
+        &self,
+        pubkey: &BlsPublicKey,
+        message: &[u8],
+        scheme: BlsScheme,
+    ) -> Result<bool, CryptoError> {
+        if pubkey.is_identity() || self.is_identity() {
+            return Ok(false);
+        }
+        let hm = hash_to_g2(message, scheme)?;
+        let g1_neg = G1Affine::generator().neg();
+        let res = Bls12_381::multi_pairing([g1_neg, pubkey.0], [self.0, hm.into_affine()]);
+        Ok(res.is_zero())
+    }
+
+    /// Aggregates multiple G2 signatures by point addition (`AggregateInsecure`).
+    pub fn aggregate(sigs: &[Self]) -> Self {
+        let mut acc = G2Projective::zero();
+        for s in sigs {
+            acc += s.0;
+        }
+        Self(acc.into_affine())
+    }
+
+    /// Verifies an aggregate signature over `(pubkeys[i], messages[i])` pairs
+    /// (`e(-G1, sig) * prod_i e(pk_i, H(m_i)) == 1`).
+    pub fn verify_aggregate(
+        &self,
+        pubkeys: &[BlsPublicKey],
+        messages: &[&[u8]],
+        scheme: BlsScheme,
+    ) -> Result<bool, CryptoError> {
+        if pubkeys.is_empty() || pubkeys.len() != messages.len() {
+            return Err(CryptoError::InvalidBls(
+                "pubkeys and messages must be non-empty and equal length",
+            ));
+        }
+        if self.is_identity() {
+            return Ok(false);
+        }
+        let mut g1s = Vec::with_capacity(pubkeys.len() + 1);
+        let mut g2s = Vec::with_capacity(messages.len() + 1);
+        g1s.push(G1Affine::generator().neg());
+        g2s.push(self.0);
+
+        for (pk, msg) in pubkeys.iter().zip(messages.iter()) {
+            if pk.is_identity() {
+                return Ok(false);
+            }
+            g1s.push(pk.0);
+            g2s.push(hash_to_g2(msg, scheme)?.into_affine());
+        }
+        let res = Bls12_381::multi_pairing(g1s, g2s);
+        Ok(res.is_zero())
+    }
+
+    /// Recovers a threshold G2 signature at `x = 0` via Lagrange interpolation
+    /// (`bls::Threshold::SignatureRecover`).
+    pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
+        let coeffs = lagrange_coefficients(ids)?;
+        if shares.len() != coeffs.len() {
+            return Err(CryptoError::InvalidBls("shares and ids length mismatch"));
+        }
+        let mut acc = G2Projective::zero();
+        for (share, lambda) in shares.iter().zip(coeffs.iter()) {
+            acc += G2Projective::from(share.0) * lambda;
+        }
+        Ok(Self(acc.into_affine()))
+    }
+}
+
+/// Computes Lagrange basis coefficients `L_i(0)` for distinct evaluation points `ids`.
+fn lagrange_coefficients(ids: &[[u8; BLS_ID_SIZE]]) -> Result<Vec<Fr>, CryptoError> {
+    if ids.is_empty() {
+        return Err(CryptoError::InvalidBls("empty threshold ID list"));
+    }
+    let xs: Vec<Fr> = ids.iter().map(|id| Fr::from_be_bytes_mod_order(id)).collect();
+    let mut coeffs = Vec::with_capacity(xs.len());
+    for (i, xi) in xs.iter().enumerate() {
+        let mut num = Fr::one();
+        let mut den = Fr::one();
+        for (j, xj) in xs.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if xi == xj {
+                return Err(CryptoError::InvalidBls("duplicate threshold member ID"));
+            }
+            num *= *xj;
+            den *= *xj - *xi;
+        }
+        let den_inv = den
+            .inverse()
+            .ok_or(CryptoError::InvalidBls("singular Lagrange denominator"))?;
+        coeffs.push(num * den_inv);
+    }
+    Ok(coeffs)
+}
+
+fn fr_from_be_strict(bytes: &[u8; 32]) -> Result<Fr, CryptoError> {
+    let mut le = *bytes;
+    le.reverse();
+    let bigint = <Fr as PrimeField>::BigInt::from_bits_le(
+        &le.iter()
+            .flat_map(|b| (0..8).map(move |i| (b >> i) & 1 == 1))
+            .collect::<Vec<bool>>(),
+    );
+    Fr::from_bigint(bigint).ok_or(CryptoError::InvalidBls("scalar >= BLS12-381 subgroup order"))
+}
+
+#[inline]
+fn fq_to_be48(f: &Fq) -> [u8; 48] {
+    let be = f.into_bigint().to_bytes_be();
+    let mut out = [0u8; 48];
+    let start = 48 - be.len();
+    out[start..].copy_from_slice(&be);
+    out
+}
+
+fn fq_from_be48_strict(bytes: &[u8; 48]) -> Result<Fq, CryptoError> {
+    let mut bits = [false; 384];
+    for (byte_idx, &b) in bytes.iter().enumerate() {
+        for bit in 0..8 {
+            // Big-endian byte 0 MSB is bit 383.
+            bits[383 - (byte_idx * 8 + bit)] = (b >> (7 - bit)) & 1 == 1;
+        }
+    }
+    let bigint = <Fq as PrimeField>::BigInt::from_bits_le(&bits);
+    Fq::from_bigint(bigint).ok_or(CryptoError::InvalidBls("field element >= BLS12-381 prime p"))
+}
+
+/// Returns `true` if `f` is lexicographically larger than `-f` (i.e., `f > (p-1)/2`).
+#[inline]
+fn fq_is_lex_largest(f: &Fq) -> bool {
+    let neg = -*f;
+    fq_to_be48(f) > fq_to_be48(&neg)
+}
+
+/// Returns `true` if `f: Fq2` is lexicographically larger than `-f` (IETF rule).
+#[inline]
+fn fq2_is_lex_largest(f: &Fq2) -> bool {
+    if f.c1.is_zero() {
+        fq_is_lex_largest(&f.c0)
+    } else {
+        fq_is_lex_largest(&f.c1)
+    }
+}
+
+fn serialize_g1(point: &G1Affine, scheme: BlsScheme) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    if point.is_zero() {
+        out[0] = 0xc0;
+        return out;
+    }
+    out = fq_to_be48(&point.x);
+    let sign = fq_is_lex_largest(&point.y);
+    match scheme {
+        BlsScheme::Legacy => {
+            if sign {
+                out[0] |= 0x80;
+            }
+        }
+        BlsScheme::Basic => {
+            out[0] |= 0x80;
+            if sign {
+                out[0] |= 0x20;
+            }
+        }
+    }
+    out
+}
+
+fn deserialize_g1(bytes: &[u8; 48], scheme: BlsScheme) -> Result<G1Affine, CryptoError> {
+    if (bytes[0] & 0xc0) == 0xc0 {
+        if bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0) {
+            return Ok(G1Affine::identity());
+        }
+        return Err(CryptoError::InvalidBls("non-canonical G1 point at infinity"));
+    }
+
+    let want_largest = match scheme {
+        BlsScheme::Legacy => {
+            if (bytes[0] & 0x60) != 0 {
+                return Err(CryptoError::InvalidBls("invalid legacy G1 flag bits"));
+            }
+            (bytes[0] & 0x80) != 0
+        }
+        BlsScheme::Basic => {
+            if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 {
+                return Err(CryptoError::InvalidBls("invalid basic G1 flag bits"));
+            }
+            (bytes[0] & 0x20) != 0
+        }
+    };
+
+    let mut x_bytes = *bytes;
+    x_bytes[0] &= 0x1f;
+    let x = fq_from_be48_strict(&x_bytes)?;
+    let rhs = x * x * x + Fq::from(4u64);
+    let mut y = rhs
+        .sqrt()
+        .ok_or(CryptoError::InvalidBls("G1 x-coordinate not on curve"))?;
+    if fq_is_lex_largest(&y) != want_largest {
+        y = -y;
+    }
+    let pt = G1Affine::new_unchecked(x, y);
+    if !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+        return Err(CryptoError::InvalidBls("G1 point not in prime subgroup"));
+    }
+    Ok(pt)
+}
+
+fn serialize_g2(point: &G2Affine, scheme: BlsScheme) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    if point.is_zero() {
+        out[0] = 0xc0;
+        return out;
+    }
+    match scheme {
+        BlsScheme::Legacy => {
+            // Relic legacy G2 order: x.c0 || x.c1, with sign bit (y.c1 > (p-1)/2) at bit 0x80 of byte 0.
+            out[0..48].copy_from_slice(&fq_to_be48(&point.x.c0));
+            out[48..96].copy_from_slice(&fq_to_be48(&point.x.c1));
+            if fq_is_lex_largest(&point.y.c1) {
+                out[0] |= 0x80;
+            }
+        }
+        BlsScheme::Basic => {
+            // IETF/Zcash G2 order: x.c1 || x.c0, with compression bit 0x80 and sign bit 0x20.
+            out[0..48].copy_from_slice(&fq_to_be48(&point.x.c1));
+            out[48..96].copy_from_slice(&fq_to_be48(&point.x.c0));
+            out[0] |= 0x80;
+            if fq2_is_lex_largest(&point.y) {
+                out[0] |= 0x20;
+            }
+        }
+    }
+    out
+}
+
+fn deserialize_g2(bytes: &[u8; 96], scheme: BlsScheme) -> Result<G2Affine, CryptoError> {
+    if (bytes[0] & 0xc0) == 0xc0 {
+        if bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0) {
+            return Ok(G2Affine::identity());
+        }
+        return Err(CryptoError::InvalidBls("non-canonical G2 point at infinity"));
+    }
+
+    let (x, want_largest) = match scheme {
+        BlsScheme::Legacy => {
+            if (bytes[0] & 0x60) != 0 || (bytes[48] & 0xe0) != 0 {
+                return Err(CryptoError::InvalidBls("invalid legacy G2 flag bits"));
+            }
+            let want = (bytes[0] & 0x80) != 0;
+            let mut c0_bytes = [0u8; 48];
+            c0_bytes.copy_from_slice(&bytes[0..48]);
+            c0_bytes[0] &= 0x7f;
+            let mut c1_bytes = [0u8; 48];
+            c1_bytes.copy_from_slice(&bytes[48..96]);
+            let x = Fq2::new(fq_from_be48_strict(&c0_bytes)?, fq_from_be48_strict(&c1_bytes)?);
+            (x, want)
+        }
+        BlsScheme::Basic => {
+            if (bytes[0] & 0x80) == 0 || (bytes[0] & 0x40) != 0 || (bytes[48] & 0xe0) != 0 {
+                return Err(CryptoError::InvalidBls("invalid basic G2 flag bits"));
+            }
+            let want = (bytes[0] & 0x20) != 0;
+            let mut c1_bytes = [0u8; 48];
+            c1_bytes.copy_from_slice(&bytes[0..48]);
+            c1_bytes[0] &= 0x1f;
+            let mut c0_bytes = [0u8; 48];
+            c0_bytes.copy_from_slice(&bytes[48..96]);
+            let x = Fq2::new(fq_from_be48_strict(&c0_bytes)?, fq_from_be48_strict(&c1_bytes)?);
+            (x, want)
+        }
+    };
+
+    let b = Fq2::new(Fq::from(4u64), Fq::from(4u64));
+    let rhs = x * x * x + b;
+    let mut y = rhs
+        .sqrt()
+        .ok_or(CryptoError::InvalidBls("G2 x-coordinate not on curve"))?;
+
+    let is_largest = match scheme {
+        BlsScheme::Legacy => fq_is_lex_largest(&y.c1),
+        BlsScheme::Basic => fq2_is_lex_largest(&y),
+    };
+    if is_largest != want_largest {
+        y = -y;
+    }
+
+    let pt = G2Affine::new_unchecked(x, y);
+    if !pt.is_on_curve() || !pt.is_in_correct_subgroup_assuming_on_curve() {
+        return Err(CryptoError::InvalidBls("G2 point not in prime subgroup"));
+    }
+    Ok(pt)
+}
+
+/// Hashes `message` to a point in G2 according to `scheme`.
+fn hash_to_g2(message: &[u8], scheme: BlsScheme) -> Result<G2Projective, CryptoError> {
+    match scheme {
+        BlsScheme::Basic => {
+            let hasher = MapToCurveBasedHasher::<
+                G2Projective,
+                DefaultFieldHasher<Sha256, 128>,
+                WBMap<ark_bls12_381::g2::Config>,
+            >::new(BASIC_SCHEME_DST)
+            .map_err(|_| CryptoError::InvalidBls("failed to initialize IETF G2 hasher"))?;
+            let pt = hasher
+                .hash(message)
+                .map_err(|_| CryptoError::InvalidBls("IETF hash_to_curve failed"))?;
+            Ok(G2Projective::from(pt))
+        }
+        BlsScheme::Legacy => ep2_map_legacy(message),
+    }
+}
+
+/// Exact Rust port of `ep2_map_legacy` from `dashpay/bls-signatures/src/legacy.cpp`.
+fn ep2_map_legacy(msg: &[u8]) -> Result<G2Projective, CryptoError> {
+    if msg.len() != 32 {
+        return Err(CryptoError::InvalidBls(
+            "legacy BLS scheme requires a 32-byte message hash",
+        ));
+    }
+
+    let hash_fq = |tag: &[u8; 7]| -> Fq {
+        let mut input = [0u8; 40];
+        input[..32].copy_from_slice(msg);
+        input[32..39].copy_from_slice(tag);
+
+        let mut wide = [0u8; 64];
+        input[39] = 0;
+        wide[..32].copy_from_slice(&Sha256::digest(input));
+        input[39] = 1;
+        wide[32..64].copy_from_slice(&Sha256::digest(input));
+        Fq::from_be_bytes_mod_order(&wide)
+    };
+
+    let t0 = Fq2::new(hash_fq(b"G2_0_c0"), hash_fq(b"G2_0_c1"));
+    let t1 = Fq2::new(hash_fq(b"G2_1_c0"), hash_fq(b"G2_1_c1"));
+
+    let p0 = ep2_sw_encode(t0);
+    let p1 = ep2_sw_encode(t1);
+    let sum = (p0 + p1).into_affine();
+    Ok(ep2_mul_cof_b12(sum))
+}
+
+/// Exact Rust port of `ep2_sw_encode` from `dashpay/bls-signatures/src/legacy.cpp`.
+#[allow(clippy::many_single_char_names)]
+fn ep2_sw_encode(t: Fq2) -> G2Projective {
+    if t.is_zero() {
+        return G2Projective::zero();
+    }
+
+    let parity = fq_is_lex_largest(&t.c1);
+    let b = Fq2::new(Fq::from(4u64), Fq::from(4u64));
+    let one = Fq2::one();
+
+    let w_denom = t * t + b + one;
+    if w_denom.is_zero() {
+        let g = G2Projective::generator();
+        return if parity { -g } else { g };
+    }
+
+    // B12_P381_S3  = sqrt(-3) mod p
+    // B12_P381_S32 = (sqrt(-3) - 1) / 2 mod p
+    let sqrt_neg3 = Fq::from_be_bytes_mod_order(&[
+        0xbe, 0x32, 0xce, 0x5f, 0xbe, 0xed, 0x9c, 0xa3, 0x74, 0xd3, 0x8c, 0x0e, 0xd4, 0x1e, 0xef,
+        0xd5, 0xbb, 0x67, 0x52, 0x77, 0xcd, 0xf1, 0x2d, 0x11, 0xbc, 0x2f, 0xb0, 0x26, 0xc4, 0x14,
+        0x00, 0x04, 0x5c, 0x03, 0xff, 0xff, 0xff, 0xfd, 0xff, 0xfd,
+    ]);
+    let half_sqrt_neg3_m1 = Fq::from_be_bytes_mod_order(&[
+        0x5f, 0x19, 0x67, 0x2f, 0xdf, 0x76, 0xce, 0x51, 0xba, 0x69, 0xc6, 0x07, 0x6a, 0x0f, 0x77,
+        0xea, 0xdd, 0xb3, 0xa9, 0x3b, 0xe6, 0xf8, 0x96, 0x88, 0xde, 0x17, 0xd8, 0x13, 0x62, 0x0a,
+        0x00, 0x02, 0x2e, 0x01, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xfe,
+    ]);
+
+    let sqrt_neg3_fq2 = Fq2::new(sqrt_neg3, Fq::zero());
+    let half_m1_fq2 = Fq2::new(half_sqrt_neg3_m1, Fq::zero());
+
+    let w = w_denom.inverse().expect("non-zero w_denom") * sqrt_neg3_fq2 * t;
+    let x1 = (-w) * t + half_m1_fq2;
+    let x2 = -x1 - one;
+    let x3 = (w * w).inverse().expect("non-zero w^2") + one;
+
+    let y1 = (x1 * x1 * x1 + b).sqrt();
+    let y2 = (x2 * x2 * x2 + b).sqrt();
+
+    let xx1: i32 = if y1.is_some() { 1 } else { -1 };
+    let xx2: i32 = if y2.is_some() { 1 } else { -1 };
+    let index = ((((xx1 - 1) * xx2) % 3) + 3) % 3;
+
+    let (x, mut y) = match index {
+        0 => (x1, y1.expect("x1 is valid")),
+        1 => (x2, y2.expect("x2 is valid")),
+        _ => (x3, (x3 * x3 * x3 + b).sqrt().expect("x3 is valid")),
+    };
+
+    if fq_is_lex_largest(&y.c1) != parity {
+        y = -y;
+    }
+
+    G2Projective::from(G2Affine::new_unchecked(x, y))
+}
+
+/// Applies the untwist-Frobenius-twist endomorphism `psi` (`ep2_frb(P, 1)`) on BLS12-381 G2.
+fn ep2_psi(p: G2Affine) -> G2Affine {
+    if p.is_zero() {
+        return p;
+    }
+    // For BLS12-381 M-type sextic twist E': y^2 = x^3 + 4(1+u),
+    // psi(x, y) = (conj(x) * psi_x, conj(y) * psi_y) where:
+    //   psi_x = (1 + u)^((p - 1) / 3)
+    //   psi_y = (1 + u)^((p - 1) / 2)
+    let non_residue = Fq2::new(Fq::one(), Fq::one());
+    // Compute exponents via Fq::MODULUS - 1 divided by 3 and 2.
+    let mut p_minus_1 = Fq::MODULUS;
+    p_minus_1.0[0] -= 1;
+    let exp_y = {
+        let mut e = p_minus_1;
+        e.div2();
+        e
+    };
+    let exp_x = div_u384_by_3(p_minus_1.0);
+
+    let psi_x = non_residue.pow(exp_x).inverse().expect("non-zero psi_x");
+    let psi_y = non_residue.pow(exp_y.0).inverse().expect("non-zero psi_y");
+
+    let x_conj = Fq2::new(p.x.c0, -p.x.c1);
+    let y_conj = Fq2::new(p.y.c0, -p.y.c1);
+    G2Affine::new_unchecked(x_conj * psi_x, y_conj * psi_y)
+}
+
+fn div_u384_by_3(mut limbs: [u64; 6]) -> [u64; 6] {
+    let mut rem = 0u128;
+    for limb in limbs.iter_mut().rev() {
+        let cur = (rem << 64) | u128::from(*limb);
+        *limb = (cur / 3) as u64;
+        rem = cur % 3;
+    }
+    debug_assert_eq!(rem, 0);
+    limbs
+}
+
+/// Exact Rust port of `ep2_mul_cof_b12` from `dashpay/bls-signatures/src/legacy.cpp`:
+/// `r = (x^2 - x - 1)P + psi((x - 1)P) + psi^2(2P)` where `x = -0xd201000000010000`.
+fn ep2_mul_cof_b12(p: G2Affine) -> G2Projective {
+    const X_ABS: [u64; 1] = [0xd201_0000_0001_0000];
+    if p.is_zero() {
+        return G2Projective::zero();
+    }
+    let p_proj = G2Projective::from(p);
+    // t0 = x * P = -(X_ABS * P)
+    let t0 = -p_proj.mul_bigint(X_ABS);
+    // t1 = x^2 * P = -(X_ABS * t0)
+    let t1 = -t0.mul_bigint(X_ABS);
+
+    // t2 = (x^2 - x - 1) * P
+    let mut t2 = t1 - t0 - p_proj;
+
+    // t3 = psi((x - 1) * P)
+    let t3_in = (t0 - p_proj).into_affine();
+    t2 = t2.add(G2Projective::from(ep2_psi(t3_in)));
+
+    // t4 = psi^2(2 * P)
+    let two_p = (p_proj + p_proj).into_affine();
+    let psi2_two_p = ep2_psi(ep2_psi(two_p));
+    t2 = t2.add(G2Projective::from(psi2_two_p));
+    t2
+}
+
+// Keep `Mul` import in use if needed by trait resolution.
+#[allow(dead_code)]
+fn _assert_mul_trait<T: Mul<Fr>>() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_hex<const N: usize>(s: &str) -> [u8; N] {
+        let s = s.strip_prefix("0x").unwrap_or(s);
+        assert_eq!(s.len(), N * 2);
+        let mut out = [0u8; N];
+        for i in 0..N {
+            out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn ietf_basic_scheme_dash_test_vector() {
+        // From dashpay/bls-signatures/src/test.cpp ("IETF test vectors" / "Pyecc vector")
+        let sk_bytes: [u8; 32] =
+            decode_hex("0101010101010101010101010101010101010101010101010101010101010101");
+        let msg = [3u8, 1, 4, 1, 5, 9];
+        let expected_sig: [u8; 96] = decode_hex(
+            "96ba34fac33c7f129d602a0bc8a3d43f9abc014eceaab7359146b4b150e57b80\
+             8645738f35671e9e10e0d862a30cab70074eb5831d13e6a5b162d01eebe687d0\
+             164adbd0a864370a7c222a2768d7704da254f1bf1823665bc2361f9dd8c00e99",
+        );
+
+        let sk = BlsSecretKey::from_bytes(sk_bytes).unwrap();
+        let pk = sk.public_key();
+        let sig = sk.sign(&msg, BlsScheme::Basic).unwrap();
+
+        assert_eq!(sig.to_bytes(BlsScheme::Basic), expected_sig);
+        let parsed = BlsSignature::from_bytes(&expected_sig, BlsScheme::Basic).unwrap();
+        assert_eq!(parsed, sig);
+        assert!(sig.verify(&pk, &msg, BlsScheme::Basic).unwrap());
+        assert!(!sig.verify(&pk, b"wrong", BlsScheme::Basic).unwrap());
+    }
+
+    #[test]
+    fn dash_legacy_scheme_official_threshold_vector() {
+        // From dashpay/bls-signatures/src/test.cpp ("Legacy scheme")
+        // Note: strSignHash is in Bitcoin/Dash uint256 reversed-hex display order!
+        let mut sign_hash: [u8; 32] =
+            decode_hex("b6d8ee31bbd375dfd55d5fb4b02cfccc68709e64f4c5ffcd3895ceb46540311d");
+        sign_hash.reverse();
+
+        let expected_pk: [u8; 48] = decode_hex(
+            "97a12b918eac73718d55b7fca60435ec0b442d7e24b45cbd80f5cf2ea2e14c41\
+             64333fffdb00d27e309abbafacaa9c34",
+        );
+        let expected_sig: [u8; 96] = decode_hex(
+            "031c536960c9c44efefa4a3334d2d1b808f46abe121cd14a1d0b6ee6b6dca85f\
+             d3087d86fe5b1327e6792be53f4ed4df19c3af3aac79c0bb9dc36fc2a30ba566\
+             de6a82cd3e4af2d6654cbe02bb52769a06c1644a4c63b3c3a6fd16e5e68e5c0b",
+        );
+        let sk_share_0: [u8; 32] =
+            decode_hex("43dd263542a8d10bc9f843b46f15c86cd87e00c8f45fe5339b30c08e3233d8e3");
+        let expected_sig_share_0: [u8; 96] = decode_hex(
+            "0888879c99852460912fd28c7a9138926c1e87fd6609fd2d3d307764e49feb85\
+             702fd8f9b3b836bc11f7ce151b769dc70b760879d26f8c33a29e24f69297f45e\
+             f028f0794e63ddb0610db7de1a608b6d6a2129ada62b845004a408f651fd44a5",
+        );
+
+        // Verify signing a single share produces the exact 96-byte legacy signature!
+        let sk0 = BlsSecretKey::from_bytes(sk_share_0).unwrap();
+        let sig0 = sk0.sign(&sign_hash, BlsScheme::Legacy).unwrap();
+        assert_eq!(sig0.to_bytes(BlsScheme::Legacy), expected_sig_share_0);
+
+        // Verify deserializing and verifying the full threshold public key and signature!
+        let pk = BlsPublicKey::from_bytes(&expected_pk, BlsScheme::Legacy).unwrap();
+        assert_eq!(pk.to_bytes(BlsScheme::Legacy), expected_pk);
+
+        let sig = BlsSignature::from_bytes(&expected_sig, BlsScheme::Legacy).unwrap();
+        assert_eq!(sig.to_bytes(BlsScheme::Legacy), expected_sig);
+
+        assert!(
+            sig.verify(&pk, &sign_hash, BlsScheme::Legacy).unwrap(),
+            "Dash/Firo official Legacy threshold signature must verify!"
+        );
+    }
+
+    #[test]
+    fn bls_threshold_shamir_share_and_recover() {
+        // 3-of-5 threshold scheme
+        let msk = [
+            BlsSecretKey::from_bytes([1u8; 32]).unwrap(),
+            BlsSecretKey::from_bytes([2u8; 32]).unwrap(),
+            BlsSecretKey::from_bytes([3u8; 32]).unwrap(),
+        ];
+        let master_pk = msk[0].public_key();
+        let mpk: Vec<BlsPublicKey> = msk.iter().map(BlsSecretKey::public_key).collect();
+
+        let ids: [[u8; 32]; 3] = [
+            [0x10; 32],
+            [0x20; 32],
+            [0x30; 32],
+        ];
+        let msg = [0xab; 32];
+
+        let sk_shares: Vec<BlsSecretKey> = ids
+            .iter()
+            .map(|id| BlsSecretKey::secret_key_share(&msk, id).unwrap())
+            .collect();
+        let pk_shares: Vec<BlsPublicKey> = ids
+            .iter()
+            .map(|id| BlsPublicKey::public_key_share(&mpk, id).unwrap())
+            .collect();
+        for (sk, pk) in sk_shares.iter().zip(pk_shares.iter()) {
+            assert_eq!(sk.public_key(), *pk);
+        }
+
+        let sig_shares: Vec<BlsSignature> = sk_shares
+            .iter()
+            .map(|sk| sk.sign(&msg, BlsScheme::Legacy).unwrap())
+            .collect();
+
+        let recovered_pk = BlsPublicKey::recover(&pk_shares, &ids).unwrap();
+        assert_eq!(recovered_pk, master_pk);
+
+        let recovered_sig = BlsSignature::recover(&sig_shares, &ids).unwrap();
+        let direct_sig = msk[0].sign(&msg, BlsScheme::Legacy).unwrap();
+        assert_eq!(recovered_sig, direct_sig);
+        assert!(recovered_sig.verify(&master_pk, &msg, BlsScheme::Legacy).unwrap());
+    }
+
+    #[test]
+    fn bls_aggregate_verify() {
+        let sk1 = BlsSecretKey::from_bytes([0x11; 32]).unwrap();
+        let sk2 = BlsSecretKey::from_bytes([0x22; 32]).unwrap();
+        let m1 = [0xaa; 32];
+        let m2 = [0xbb; 32];
+
+        for scheme in [BlsScheme::Legacy, BlsScheme::Basic] {
+            let s1 = sk1.sign(&m1, scheme).unwrap();
+            let s2 = sk2.sign(&m2, scheme).unwrap();
+            let agg = BlsSignature::aggregate(&[s1, s2]);
+            assert!(
+                agg.verify_aggregate(
+                    &[sk1.public_key(), sk2.public_key()],
+                    &[&m1, &m2],
+                    scheme
+                )
+                .unwrap()
+            );
+        }
+    }
+}

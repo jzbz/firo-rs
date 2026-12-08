@@ -1,0 +1,26 @@
+//! Pure-Rust FiroPoW (ProgPoW 0.9.4) proof-of-work hashing and block header verification.
+//!
+//! Matches `src/crypto/progpow.cpp` and `src/crypto/progpow/` in `firoorg/firo`.
+
+#![no_std]
+
+extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod ethash;
+pub mod firopow;
+pub mod keccakf800;
+
+pub use ethash::{
+    EPOCH_LENGTH, EpochContext, FULL_DATASET_GROWTH, FULL_DATASET_INIT_SIZE,
+    FULL_DATASET_ITEM_PARENTS, L1_CACHE_SIZE, LIGHT_CACHE_GROWTH, LIGHT_CACHE_INIT_SIZE,
+    calculate_epoch_seed, clamped_epoch_number, epoch_number, full_dataset_num_items,
+    light_cache_num_items,
+};
+pub use firopow::{
+    FiroPowResult, NUM_CACHE_ACCESSES, NUM_LANES, NUM_MATH_OPERATIONS, NUM_REGS, NUM_ROUNDS,
+    PERIOD_LENGTH, compact_bits_to_boundary, firopow_hash, firopow_hash_light, hash_final,
+    hash_seed, reverse_32, verify, verify_header,
+};

@@ -13,10 +13,24 @@ categories.workspace = true
 workspace = true
 
 [features]
-default = ["std"]
-std = ["firo-hashes/std", "firo-primitives/std"]
-serde = ["firo-hashes/serde", "firo-primitives/serde"]
+default = ["std", "crypto", "pow"]
+std = [
+    "firo-hashes/std",
+    "firo-primitives/std",
+    "firo-crypto?/std",
+    "firo-pow?/std",
+]
+crypto = ["dep:firo-crypto"]
+pow = ["dep:firo-pow"]
+serde = [
+    "firo-hashes/serde",
+    "firo-primitives/serde",
+    "firo-crypto?/serde",
+]
+full = ["std", "crypto", "pow", "serde"]
 
 [dependencies]
 firo-hashes.workspace = true
 firo-primitives.workspace = true
+firo-crypto = { workspace = true, optional = true }
+firo-pow = { workspace = true, optional = true }
