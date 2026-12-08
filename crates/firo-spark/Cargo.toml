@@ -1,0 +1,36 @@
+[package]
+name = "firo-spark"
+description = "Pure-Rust implementation of Firo's Spark privacy protocol (libspark) and Spark Names"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = [
+    "firo-hashes/std",
+    "firo-primitives/std",
+    "sha2/std",
+    "k256/std",
+    "chacha20poly1305/std",
+    "bech32/std",
+    "rand_core/getrandom",
+]
+
+[dependencies]
+firo-hashes = { workspace = true, features = ["alloc"] }
+firo-primitives.workspace = true
+sha2.workspace = true
+k256.workspace = true
+aes.workspace = true
+chacha20poly1305.workspace = true
+bech32.workspace = true
+zeroize.workspace = true
+rand_core.workspace = true

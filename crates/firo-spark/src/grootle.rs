@@ -1,0 +1,615 @@
+//! Grootle one-out-of-many zero-knowledge membership proofs matching
+//! `src/libspark/grootle.cpp` and `grootle_proof.h`.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec};
+use rand_core::CryptoRngCore;
+use zeroize::Zeroize;
+
+use crate::error::SparkError;
+use crate::group::SparkPoint;
+use crate::scalar::SparkScalar;
+use crate::transcript::{LABEL_TRANSCRIPT_GROOTLE, Transcript};
+
+/// Grootle one-out-of-many membership proof (`spark::GrootleProof`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GrootleProof {
+    /// Commitment `A`.
+    pub a: SparkPoint,
+    /// Commitment `B`.
+    pub b: SparkPoint,
+    /// Serial commitment polynomial commitments `X` (`m` points).
+    pub x: Vec<SparkPoint>,
+    /// Value commitment polynomial commitments `X1` (`m` points).
+    pub x1: Vec<SparkPoint>,
+    /// Matrix responses `f` (`m * (n - 1)` scalars).
+    pub f: Vec<SparkScalar>,
+    /// Combined blinding response `z`.
+    pub z: SparkScalar,
+    /// Serial offset response `zS`.
+    pub z_s: SparkScalar,
+    /// Value offset response `zV`.
+    pub z_v: SparkScalar,
+}
+
+impl Encodable for GrootleProof {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = self.a.consensus_encode(writer)?;
+        n += self.b.consensus_encode(writer)?;
+        n += encode_vec(&self.x, writer)?;
+        n += encode_vec(&self.x1, writer)?;
+        n += encode_vec(&self.f, writer)?;
+        n += self.z.consensus_encode(writer)?;
+        n += self.z_s.consensus_encode(writer)?;
+        n += self.z_v.consensus_encode(writer)?;
+        Ok(n)
+    }
+}
+
+impl Decodable for GrootleProof {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        let a = SparkPoint::consensus_decode(reader)?;
+        let b = SparkPoint::consensus_decode(reader)?;
+        let x = decode_vec(reader)?;
+        let x1 = decode_vec(reader)?;
+        let f = decode_vec(reader)?;
+        let z = SparkScalar::consensus_decode(reader)?;
+        let z_s = SparkScalar::consensus_decode(reader)?;
+        let z_v = SparkScalar::consensus_decode(reader)?;
+        Ok(Self {
+            a,
+            b,
+            x,
+            x1,
+            f,
+            z,
+            z_s,
+            z_v,
+        })
+    }
+}
+
+/// Grootle prover and batch verifier (`spark::Grootle`).
+#[derive(Debug, Clone)]
+pub struct Grootle {
+    /// Blinding generator `H`.
+    pub h: SparkPoint,
+    /// Vector generators `Gi` (`n * m`).
+    pub gi: Vec<SparkPoint>,
+    /// Vector generators `Hi` (`n * m`).
+    pub hi: Vec<SparkPoint>,
+    /// Radix `n` (`>= 2`).
+    pub n: usize,
+    /// Exponent `m` (`>= 2`).
+    pub m: usize,
+}
+
+impl Grootle {
+    /// Constructs a new [`Grootle`] instance over `(h, gi, hi, n, m)`.
+    pub fn new(
+        h: SparkPoint,
+        gi: Vec<SparkPoint>,
+        hi: Vec<SparkPoint>,
+        n: usize,
+        m: usize,
+    ) -> Result<Self, SparkError> {
+        if n < 2 || m < 2 || gi.len() != n * m || hi.len() != n * m {
+            return Err(SparkError::InvalidProof("invalid Grootle parameters"));
+        }
+        Ok(Self { h, gi, hi, n, m })
+    }
+
+    /// Generates a [`GrootleProof`] proving `S[l] - S1 == s*H` and `V[l] - V1 == v*H`
+    /// without revealing the secret index `l` (`Grootle::prove`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove(
+        &self,
+        l: usize,
+        s_blind: SparkScalar,
+        s_set: &[SparkPoint],
+        s1: SparkPoint,
+        v_blind: SparkScalar,
+        v_set: &[SparkPoint],
+        v1: SparkPoint,
+        root: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<GrootleProof, SparkError> {
+        let cap = self.n.pow(self.m as u32);
+        let size = s_set.len();
+        if size == 0 || size > cap || l >= size || v_set.len() != size {
+            return Err(SparkError::InvalidProof("bad Grootle statement dimensions"));
+        }
+        if s_set[l] - s1 != self.h * s_blind || v_set[l] - v1 != self.h * v_blind {
+            return Err(SparkError::InvalidProof("invalid Grootle witness"));
+        }
+
+        let mut tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
+        tr.add_point("H", &self.h);
+        tr.add_points("Gi", &self.gi);
+        tr.add_points("Hi", &self.hi);
+        tr.add_scalar("n", &SparkScalar::from_usize(self.n));
+        tr.add_scalar("m", &SparkScalar::from_usize(self.m));
+        tr.add_bytes("root", root);
+        tr.add_point("S1", &s1);
+        tr.add_point("V1", &v1);
+
+        let nm = self.n * self.m;
+
+        // Compute A
+        let mut a = vec![SparkScalar::ZERO; nm];
+        for j in 0..self.m {
+            for i in 1..self.n {
+                let r = SparkScalar::random(rng);
+                a[j * self.n + i] = r;
+                a[j * self.n] -= r;
+            }
+        }
+        let d: Vec<SparkScalar> = a.iter().map(|ai| -ai.square()).collect();
+        let mut r_a = SparkScalar::random(rng);
+        let commit_a = vector_commit(&self.gi, &self.hi, &a, &d, self.h, r_a);
+
+        // Compute B
+        let sigma = convert_to_sigma(l, self.n, self.m);
+        let two = SparkScalar::from_u64(2);
+        let c: Vec<SparkScalar> = (0..nm)
+            .map(|i| a[i] * (SparkScalar::ONE - two * sigma[i]))
+            .collect();
+        let mut r_b = SparkScalar::random(rng);
+        let commit_b = vector_commit(&self.gi, &self.hi, &sigma, &c, self.h, r_b);
+
+        // Compute polynomial convolutions P_i_j
+        let mut p_i_j: Vec<Vec<SparkScalar>> = vec![Vec::new(); size];
+        for (i, coeffs) in p_i_j.iter_mut().enumerate().take(size - 1) {
+            let digits = decompose(i, self.n, self.m);
+            coeffs.push(a[digits[0]]);
+            coeffs.push(sigma[digits[0]]);
+            for (j, &digit) in digits.iter().enumerate().skip(1) {
+                convolve(sigma[j * self.n + digit], a[j * self.n + digit], coeffs);
+            }
+        }
+
+        // Optimized sum for last index (size - 1) through (n^m - 1)
+        let last_digits = decompose(size - 1, self.n, self.m);
+        let l_digits = decompose(l, self.n, self.m);
+
+        let mut p_i_sum = vec![SparkScalar::ONE];
+        let mut partial_p_s: Vec<Vec<SparkScalar>> = Vec::with_capacity(self.m);
+        for j in (0..self.m).rev() {
+            partial_p_s.push(p_i_sum.clone());
+            let idx = j * self.n + last_digits[j];
+            convolve(sigma[idx], a[idx], &mut p_i_sum);
+        }
+
+        for j in 0..self.m {
+            let mut a_sum = SparkScalar::ZERO;
+            for i in (last_digits[j] + 1)..self.n {
+                a_sum += a[j * self.n + i];
+            }
+            let x_sum = if l_digits[j] > last_digits[j] {
+                SparkScalar::ONE
+            } else {
+                SparkScalar::ZERO
+            };
+            let poly = &mut partial_p_s[self.m - j - 1];
+            convolve(x_sum, a_sum, poly);
+            for k in 0..(self.m - j) {
+                p_i_sum[j + k] += poly[k];
+            }
+        }
+        p_i_j[size - 1] = p_i_sum;
+
+        // Offset commitments
+        let mut s_offset = Vec::with_capacity(size);
+        let mut v_offset = Vec::with_capacity(size);
+        for k in 0..size {
+            let so = s_set[k] - s1;
+            let vo = v_set[k] - v1;
+            if so.is_identity() || vo.is_identity() {
+                return Err(SparkError::InvalidProof(
+                    "Grootle commitment offset is identity",
+                ));
+            }
+            s_offset.push(so);
+            v_offset.push(vo);
+        }
+
+        let mut rho_s: Vec<SparkScalar> = (0..self.m).map(|_| SparkScalar::random(rng)).collect();
+        let mut rho_v: Vec<SparkScalar> = (0..self.m).map(|_| SparkScalar::random(rng)).collect();
+
+        let mut x_pts = Vec::with_capacity(self.m);
+        let mut x1_pts = Vec::with_capacity(self.m);
+        for j in 0..self.m {
+            let p_col: Vec<SparkScalar> = (0..size).map(|i| p_i_j[i][j]).collect();
+            x_pts.push(SparkPoint::multi_exp(&s_offset, &p_col) + self.h * rho_s[j]);
+            x1_pts.push(SparkPoint::multi_exp(&v_offset, &p_col) + self.h * rho_v[j]);
+        }
+
+        tr.add_point("A", &commit_a);
+        tr.add_point("B", &commit_b);
+        tr.add_points("X", &x_pts);
+        tr.add_points("X1", &x1_pts);
+        let x_chal = tr.challenge("x");
+
+        let mut f = Vec::with_capacity(self.m * (self.n - 1));
+        for j in 0..self.m {
+            for i in 1..self.n {
+                f.push(sigma[j * self.n + i] * x_chal + a[j * self.n + i]);
+            }
+        }
+
+        let z = r_b * x_chal + r_a;
+
+        let x_pow_m = x_chal.pow_u64(self.m as u64);
+        let mut sum_s = SparkScalar::ZERO;
+        let mut sum_v = SparkScalar::ZERO;
+        let mut x_pow = SparkScalar::ONE;
+        for j in 0..self.m {
+            if x_pow.is_zero() {
+                return Err(SparkError::InvalidProof("unexpected zero Grootle challenge"));
+            }
+            sum_s += rho_s[j] * x_pow;
+            sum_v += rho_v[j] * x_pow;
+            x_pow *= x_chal;
+        }
+        let z_s = s_blind * x_pow_m - sum_s;
+        let z_v = v_blind * x_pow_m - sum_v;
+
+        a.zeroize();
+        r_a.zeroize();
+        r_b.zeroize();
+        rho_s.zeroize();
+        rho_v.zeroize();
+
+        Ok(GrootleProof {
+            a: commit_a,
+            b: commit_b,
+            x: x_pts,
+            x1: x1_pts,
+            f,
+            z,
+            z_s,
+            z_v,
+        })
+    }
+
+    /// Verifies a single [`GrootleProof`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_single(
+        &self,
+        s_set: &[SparkPoint],
+        s1: SparkPoint,
+        v_set: &[SparkPoint],
+        v1: SparkPoint,
+        root: &[u8],
+        size: usize,
+        proof: &GrootleProof,
+        rng: &mut impl CryptoRngCore,
+    ) -> bool {
+        self.verify_batch(s_set, &[s1], v_set, &[v1], &[root], &[size], &[proof], rng)
+    }
+
+    /// Verifies a batch of [`GrootleProof`]s sharing a monotonic cover set (`Grootle::verify`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_batch(
+        &self,
+        s_set: &[SparkPoint],
+        s1_batch: &[SparkPoint],
+        v_set: &[SparkPoint],
+        v1_batch: &[SparkPoint],
+        roots: &[&[u8]],
+        sizes: &[usize],
+        proofs: &[&GrootleProof],
+        rng: &mut impl CryptoRngCore,
+    ) -> bool {
+        let cap = self.n.pow(self.m as u32);
+        let num_proofs = proofs.len();
+        if s_set.is_empty()
+            || s_set.len() > cap
+            || s_set.len() != v_set.len()
+            || s1_batch.len() != num_proofs
+            || v1_batch.len() != num_proofs
+            || roots.len() != num_proofs
+            || sizes.len() != num_proofs
+        {
+            return false;
+        }
+        if num_proofs == 0 {
+            return true;
+        }
+
+        for (t, proof) in proofs.iter().enumerate() {
+            if sizes[t] == 0
+                || sizes[t] > s_set.len()
+                || proof.x.len() != self.m
+                || proof.x1.len() != self.m
+                || proof.f.len() != self.m * (self.n - 1)
+                || proof.a.is_identity()
+                || proof.b.is_identity()
+            {
+                return false;
+            }
+            for j in 0..self.m {
+                if proof.x[j].is_identity() || proof.x1[j].is_identity() {
+                    return false;
+                }
+            }
+        }
+
+        let bind_weight = SparkScalar::random(rng);
+        let commits: Vec<SparkPoint> = s_set
+            .iter()
+            .zip(v_set.iter())
+            .map(|(&s, &v)| s + v * bind_weight)
+            .collect();
+
+        let nm = self.n * self.m;
+        let mut h_scalar = SparkScalar::ZERO;
+        let mut gi_scalars = vec![SparkScalar::ZERO; nm];
+        let mut hi_scalars = vec![SparkScalar::ZERO; nm];
+        let mut commit_scalars = vec![SparkScalar::ZERO; commits.len()];
+
+        let mut points = Vec::new();
+        let mut scalars = Vec::new();
+
+        let indices: Vec<Vec<usize>> = (0..commits.len())
+            .map(|i| decompose(i, self.n, self.m))
+            .collect();
+
+        for (t, &proof) in proofs.iter().enumerate() {
+            let mut tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
+            tr.add_point("H", &self.h);
+            tr.add_points("Gi", &self.gi);
+            tr.add_points("Hi", &self.hi);
+            tr.add_scalar("n", &SparkScalar::from_usize(self.n));
+            tr.add_scalar("m", &SparkScalar::from_usize(self.m));
+            tr.add_bytes("root", roots[t]);
+            tr.add_point("S1", &s1_batch[t]);
+            tr.add_point("V1", &v1_batch[t]);
+            tr.add_point("A", &proof.a);
+            tr.add_point("B", &proof.b);
+            tr.add_points("X", &proof.x);
+            tr.add_points("X1", &proof.x1);
+            let x_chal = tr.challenge("x");
+
+            let w1 = SparkScalar::random(rng);
+            let w2 = SparkScalar::random(rng);
+
+            let Some(f_full) = compute_fs(proof, x_chal, self.n, self.m) else {
+                return false;
+            };
+
+            let size = sizes[t];
+
+            points.push(proof.a);
+            scalars.push(-w1);
+            points.push(proof.b);
+            scalars.push((-x_chal) * w1);
+
+            h_scalar += proof.z * w1;
+            for i in 0..nm {
+                gi_scalars[i] += f_full[i] * w1;
+                hi_scalars[i] += f_full[i] * (x_chal - f_full[i]) * w1;
+            }
+
+            h_scalar += (proof.z_s + bind_weight * proof.z_v) * (-w2);
+
+            let mut f_sum = SparkScalar::ZERO;
+            let start_idx = commits.len() - size;
+            let end_idx = start_idx + size - 1;
+            let mut cursor = start_idx;
+            compute_batch_fis(
+                &mut f_sum,
+                SparkScalar::ONE,
+                self.m as isize,
+                &f_full,
+                w2,
+                &mut cursor,
+                start_idx,
+                end_idx,
+                &mut commit_scalars,
+                self.n,
+            );
+
+            let mut pow = SparkScalar::ONE;
+            let mut f_part_product = Vec::with_capacity(self.m);
+            for j in (0..self.m).rev() {
+                f_part_product.push(pow);
+                pow *= f_full[j * self.n + indices[size - 1][j]];
+            }
+
+            let mut x_powers = SparkScalar::ONE;
+            for j in 0..self.m {
+                let mut fi_sum = SparkScalar::ZERO;
+                for i in (indices[size - 1][j] + 1)..self.n {
+                    fi_sum += f_full[j * self.n + i];
+                }
+                pow += fi_sum * x_powers * f_part_product[self.m - j - 1];
+                x_powers *= x_chal;
+            }
+
+            f_sum += pow;
+            commit_scalars[commits.len() - 1] += pow * w2;
+
+            points.push(s1_batch[t] + v1_batch[t] * bind_weight);
+            scalars.push(f_sum * (-w2));
+
+            let mut x_pow = SparkScalar::ONE;
+            for j in 0..self.m {
+                if x_pow.is_zero() {
+                    return false;
+                }
+                points.push(proof.x[j] + proof.x1[j] * bind_weight);
+                scalars.push((-x_pow) * w2);
+                x_pow *= x_chal;
+            }
+        }
+
+        points.push(self.h);
+        scalars.push(h_scalar);
+        for i in 0..nm {
+            points.push(self.gi[i]);
+            scalars.push(gi_scalars[i]);
+            points.push(self.hi[i]);
+            scalars.push(hi_scalars[i]);
+        }
+        for i in 0..commits.len() {
+            points.push(commits[i]);
+            scalars.push(commit_scalars[i]);
+        }
+
+        SparkPoint::multi_exp(&points, &scalars).is_identity()
+    }
+}
+
+fn convert_to_sigma(mut num: usize, n: usize, m: usize) -> Vec<SparkScalar> {
+    let mut out = Vec::with_capacity(n * m);
+    for _ in 0..m {
+        for i in 0..n {
+            out.push(if i == num % n {
+                SparkScalar::ONE
+            } else {
+                SparkScalar::ZERO
+            });
+        }
+        num /= n;
+    }
+    out
+}
+
+fn decompose(mut num: usize, n: usize, m: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(m);
+    while num != 0 {
+        out.push(num % n);
+        num /= n;
+    }
+    out.resize(m, 0);
+    out
+}
+
+fn vector_commit(
+    gi: &[SparkPoint],
+    hi: &[SparkPoint],
+    a: &[SparkScalar],
+    b: &[SparkScalar],
+    h: SparkPoint,
+    r: SparkScalar,
+) -> SparkPoint {
+    SparkPoint::multi_exp(gi, a) + SparkPoint::multi_exp(hi, b) + h * r
+}
+
+fn convolve(x_1: SparkScalar, x_0: SparkScalar, coeffs: &mut Vec<SparkScalar>) {
+    let degree = coeffs.len() - 1;
+    coeffs.push(x_1 * coeffs[degree]);
+    for i in (1..=degree).rev() {
+        coeffs[i] = x_0 * coeffs[i] + x_1 * coeffs[i - 1];
+    }
+    coeffs[0] *= x_0;
+}
+
+fn compute_fs(proof: &GrootleProof, x: SparkScalar, n: usize, m: usize) -> Option<Vec<SparkScalar>> {
+    for &fj in &proof.f {
+        if fj == x {
+            return None;
+        }
+    }
+    let mut f_full = Vec::with_capacity(n * m);
+    let k = n - 1;
+    for j in 0..m {
+        f_full.push(SparkScalar::ZERO);
+        let mut sum = SparkScalar::ZERO;
+        for i in 0..k {
+            let val = proof.f[j * k + i];
+            sum += val;
+            f_full.push(val);
+        }
+        f_full[j * n] = x - sum;
+    }
+    Some(f_full)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_batch_fis(
+    f_sum: &mut SparkScalar,
+    f_i: SparkScalar,
+    mut j: isize,
+    f: &[SparkScalar],
+    y: SparkScalar,
+    cursor: &mut usize,
+    start_idx: usize,
+    end_idx: usize,
+    commit_scalars: &mut [SparkScalar],
+    n: usize,
+) {
+    j -= 1;
+    if j == -1 {
+        if *cursor >= start_idx && *cursor < end_idx {
+            commit_scalars[*cursor] += f_i * y;
+            *cursor += 1;
+            *f_sum += f_i;
+        }
+        return;
+    }
+    let ju = j as usize;
+    for i in 0..n {
+        let t = f[ju * n + i] * f_i;
+        compute_batch_fis(
+            f_sum,
+            t,
+            j,
+            f,
+            y,
+            cursor,
+            start_idx,
+            end_idx,
+            commit_scalars,
+            n,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand_core::OsRng;
+
+    use super::*;
+    use crate::params::Params;
+
+    #[test]
+    fn grootle_prove_and_batch_verify_non_power_of_two_set() {
+        let params = Params::test_params();
+        let grootle = Grootle::new(
+            params.h,
+            params.g_grootle.clone(),
+            params.h_grootle.clone(),
+            params.n_grootle,
+            params.m_grootle,
+        )
+        .unwrap();
+
+        // Cover set of size 11 (< 2^4 = 16)
+        let size = 11;
+        let s_set: Vec<SparkPoint> = (0..size)
+            .map(|_| params.g * SparkScalar::random(&mut OsRng))
+            .collect();
+        let v_set: Vec<SparkPoint> = (0..size)
+            .map(|_| params.f * SparkScalar::random(&mut OsRng))
+            .collect();
+
+        let l = 6;
+        let s_blind = SparkScalar::random(&mut OsRng);
+        let v_blind = SparkScalar::random(&mut OsRng);
+        let s1 = s_set[l] - params.h * s_blind;
+        let v1 = v_set[l] - params.h * v_blind;
+        let root = b"cover-set-root";
+
+        let proof = grootle
+            .prove(l, s_blind, &s_set, s1, v_blind, &v_set, v1, root, &mut OsRng)
+            .unwrap();
+        assert!(grootle.verify_single(&s_set, s1, &v_set, v1, root, size, &proof, &mut OsRng));
+        assert!(
+            !grootle.verify_single(&s_set, s1, &v_set, v1, b"wrong-root", size, &proof, &mut OsRng)
+        );
+    }
+}

@@ -1,0 +1,471 @@
+//! Spark key hierarchy (`SpendKey`, `FullViewKey`, `IncomingViewKey`),
+//! Bech32m `SparkAddress` encoding/decoding, and `OwnershipProof`
+//! matching `src/libspark/keys.cpp` and `ownership_proof.h`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+use bech32::primitives::decode::CheckedHrpstring;
+use bech32::{Bech32m, Hrp};
+use firo_hashes::Sha256dEngine;
+use firo_primitives::Network;
+use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
+use rand_core::CryptoRngCore;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::error::SparkError;
+use crate::f4grumble::F4Grumble;
+use crate::group::{GROUP_ELEMENT_LEN, SparkPoint};
+use crate::hash::{
+    AES_BLOCK_SIZE, diversifier_decrypt, diversifier_encrypt, hash_div, hash_q2, kdf_diversifier,
+};
+use crate::params::Params;
+use crate::scalar::SparkScalar;
+use crate::transcript::{LABEL_TRANSCRIPT_OWNERSHIP, Transcript};
+
+/// Total unscrambled Spark address payload size: `16 (d) + 34 (Q1) + 34 (Q2) = 84` bytes.
+pub const SPARK_ADDRESS_RAW_LEN: usize = AES_BLOCK_SIZE + 2 * GROUP_ELEMENT_LEN;
+
+/// Spark master spend key `(s1, s2, r)`, zeroized on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct SpendKey {
+    s1: SparkScalar,
+    s2: SparkScalar,
+    r: SparkScalar,
+}
+
+impl SpendKey {
+    /// Generates a random [`SpendKey`] from `rng` (`SpendKey::SpendKey(params)`).
+    pub fn random(rng: &mut impl CryptoRngCore) -> Self {
+        Self {
+            s1: SparkScalar::random(rng),
+            s2: SparkScalar::random(rng),
+            r: SparkScalar::random(rng),
+        }
+    }
+
+    /// Deterministically derives `(s1, s2)` from master scalar `r`, matching the
+    /// pinned consensus/wallet derivation in `SpendKey::SpendKey(params, r)` (`keys.cpp`):
+    /// - `s1 = memberFromSeed(SHA256d("s1_generation" || ser(r)))`
+    /// - `s2 = memberFromSeed(SHA256d("s2_generation"))` (pinned historical quirk!)
+    pub fn from_r(r: SparkScalar) -> Result<Self, SparkError> {
+        let mut r_bytes = r.to_bytes();
+
+        let mut h1 = Sha256dEngine::new();
+        h1.input(b"s1_generation");
+        h1.input(&r_bytes);
+        let mut seed1 = h1.finalize().to_bytes();
+        let s1 = SparkScalar::member_from_seed(&seed1)?;
+
+        let mut h2 = Sha256dEngine::new();
+        h2.input(b"s2_generation");
+        let mut seed2 = h2.finalize().to_bytes();
+        let s2 = SparkScalar::member_from_seed(&seed2)?;
+
+        r_bytes.zeroize();
+        seed1.zeroize();
+        seed2.zeroize();
+
+        Ok(Self { s1, s2, r })
+    }
+
+    /// Constructs a spend key directly from explicit `(s1, s2, r)` scalars.
+    #[inline]
+    pub const fn from_parts(s1: SparkScalar, s2: SparkScalar, r: SparkScalar) -> Self {
+        Self { s1, s2, r }
+    }
+
+    /// Returns `s1`.
+    #[inline]
+    pub const fn s1(&self) -> SparkScalar {
+        self.s1
+    }
+
+    /// Returns `s2`.
+    #[inline]
+    pub const fn s2(&self) -> SparkScalar {
+        self.s2
+    }
+
+    /// Returns `r`.
+    #[inline]
+    pub const fn r(&self) -> SparkScalar {
+        self.r
+    }
+
+    /// Derives the corresponding [`FullViewKey`].
+    pub fn full_view_key(&self, params: &Params) -> FullViewKey {
+        FullViewKey::from_spend_key(self, params)
+    }
+
+    /// Derives the corresponding [`IncomingViewKey`].
+    pub fn incoming_view_key(&self, params: &Params) -> IncomingViewKey {
+        IncomingViewKey::from_full_view_key(&self.full_view_key(params))
+    }
+}
+
+impl PartialEq for SpendKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.s1 == other.s1 && self.s2 == other.s2 && self.r == other.r
+    }
+}
+
+impl Eq for SpendKey {}
+
+impl fmt::Debug for SpendKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SpendKey([REDACTED])")
+    }
+}
+
+/// Spark full view key `(s1, s2, D, P2)` — can identify incoming coins and
+/// recover serial numbers / linking tags (`T`) to track spends without spend authority.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct FullViewKey {
+    s1: SparkScalar,
+    s2: SparkScalar,
+    #[zeroize(skip)]
+    d_point: SparkPoint,
+    #[zeroize(skip)]
+    p2: SparkPoint,
+}
+
+impl FullViewKey {
+    /// Derives a [`FullViewKey`] from a [`SpendKey`] (`D = G*r`, `P2 = F*s2 + D`).
+    pub fn from_spend_key(spend_key: &SpendKey, params: &Params) -> Self {
+        let d_point = params.g * spend_key.r;
+        let p2 = params.f * spend_key.s2 + d_point;
+        Self {
+            s1: spend_key.s1,
+            s2: spend_key.s2,
+            d_point,
+            p2,
+        }
+    }
+
+    /// Returns `s1`.
+    #[inline]
+    pub const fn s1(&self) -> SparkScalar {
+        self.s1
+    }
+
+    /// Returns `s2`.
+    #[inline]
+    pub const fn s2(&self) -> SparkScalar {
+        self.s2
+    }
+
+    /// Returns `D = r*G`.
+    #[inline]
+    pub const fn d_point(&self) -> SparkPoint {
+        self.d_point
+    }
+
+    /// Returns `P2 = s2*F + D`.
+    #[inline]
+    pub const fn p2(&self) -> SparkPoint {
+        self.p2
+    }
+
+    /// Derives the corresponding [`IncomingViewKey`].
+    pub const fn incoming_view_key(&self) -> IncomingViewKey {
+        IncomingViewKey::from_full_view_key(self)
+    }
+}
+
+impl fmt::Debug for FullViewKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FullViewKey([REDACTED])")
+    }
+}
+
+/// Spark incoming view key `(s1, P2)` — can derive diversified addresses and
+/// detect/decrypt incoming coins without learning spend tags.
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct IncomingViewKey {
+    s1: SparkScalar,
+    #[zeroize(skip)]
+    p2: SparkPoint,
+}
+
+impl IncomingViewKey {
+    /// Derives an [`IncomingViewKey`] from a [`FullViewKey`].
+    #[inline]
+    pub const fn from_full_view_key(fvk: &FullViewKey) -> Self {
+        Self {
+            s1: fvk.s1,
+            p2: fvk.p2,
+        }
+    }
+
+    /// Returns `s1`.
+    #[inline]
+    pub const fn s1(&self) -> SparkScalar {
+        self.s1
+    }
+
+    /// Returns `P2`.
+    #[inline]
+    pub const fn p2(&self) -> SparkPoint {
+        self.p2
+    }
+
+    /// Decrypts a 16-byte encrypted diversifier `d` into its `u64` index `i`.
+    pub fn get_diversifier(&self, d: &[u8; AES_BLOCK_SIZE]) -> Result<u64, SparkError> {
+        let mut key = kdf_diversifier(self.s1);
+        let res = diversifier_decrypt(&key, d);
+        key.zeroize();
+        res
+    }
+
+    /// Derives the diversified [`SparkAddress`] for index `i`.
+    pub fn address(&self, i: u64, params: &Params) -> SparkAddress {
+        SparkAddress::from_incoming_view_key(self, i, params)
+    }
+}
+
+impl fmt::Debug for IncomingViewKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IncomingViewKey([REDACTED])")
+    }
+}
+
+/// Proof of Spark address ownership (`spark::OwnershipProof` in `ownership_proof.h`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnershipProof {
+    /// Commitment point `A = a*H + b*G + c*F`.
+    pub a: SparkPoint,
+    /// Response scalar `t1`.
+    pub t1: SparkScalar,
+    /// Response scalar `t2`.
+    pub t2: SparkScalar,
+    /// Response scalar `t3`.
+    pub t3: SparkScalar,
+}
+
+impl Encodable for OwnershipProof {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = self.a.consensus_encode(writer)?;
+        n += self.t1.consensus_encode(writer)?;
+        n += self.t2.consensus_encode(writer)?;
+        n += self.t3.consensus_encode(writer)?;
+        Ok(n)
+    }
+}
+
+impl Decodable for OwnershipProof {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        let a = SparkPoint::consensus_decode(reader)?;
+        let t1 = SparkScalar::consensus_decode(reader)?;
+        let t2 = SparkScalar::consensus_decode(reader)?;
+        let t3 = SparkScalar::consensus_decode(reader)?;
+        Ok(Self { a, t1, t2, t3 })
+    }
+}
+
+/// Diversified Spark payment address `(d, Q1, Q2)` encoded via `F4Grumble` + Bech32m
+/// (`sm1...` mainnet, `st1...` testnet, `sd1...` devnet, `sr1...` regtest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparkAddress {
+    /// 16-byte AES-256 encrypted diversifier `d`.
+    pub d: [u8; AES_BLOCK_SIZE],
+    /// Viewing public key component `Q1 = s1 * H_div(d)`.
+    pub q1: SparkPoint,
+    /// Spending public key component `Q2 = H_Q2(s1, i) * F + P2`.
+    pub q2: SparkPoint,
+}
+
+impl SparkAddress {
+    /// Derives a diversified [`SparkAddress`] for index `i` from `ivk`.
+    pub fn from_incoming_view_key(ivk: &IncomingViewKey, i: u64, params: &Params) -> Self {
+        let mut key = kdf_diversifier(ivk.s1);
+        let d = diversifier_encrypt(&key, i);
+        key.zeroize();
+
+        let q1 = hash_div(&d) * ivk.s1;
+        let q2 = params.f * hash_q2(ivk.s1, SparkScalar::from_u64(i)) + ivk.p2;
+        Self { d, q1, q2 }
+    }
+
+    /// Encodes this Spark address into a Bech32m string for `network` (`sm1...`, `st1...`, etc.).
+    pub fn encode(&self, network: Network) -> String {
+        let mut raw = [0u8; SPARK_ADDRESS_RAW_LEN];
+        raw[0..AES_BLOCK_SIZE].copy_from_slice(&self.d);
+        raw[AES_BLOCK_SIZE..AES_BLOCK_SIZE + GROUP_ELEMENT_LEN].copy_from_slice(&self.q1.to_bytes());
+        raw[AES_BLOCK_SIZE + GROUP_ELEMENT_LEN..].copy_from_slice(&self.q2.to_bytes());
+
+        let fg = F4Grumble::new(network.spark_network_byte(), SPARK_ADDRESS_RAW_LEN)
+            .expect("84 <= 128");
+        let scrambled = fg.encode(&raw).expect("exact 84 bytes");
+
+        let hrp = Hrp::parse(network.spark_hrp()).expect("valid static Spark HRP");
+        bech32::encode::<Bech32m>(hrp, &scrambled).expect("valid Bech32m encoding")
+    }
+
+    /// Decodes a Bech32m Spark address string, returning `(address, network)`.
+    pub fn decode(s: &str) -> Result<(Self, Network), SparkError> {
+        let checked = CheckedHrpstring::new::<Bech32m>(s)
+            .map_err(|_| SparkError::InvalidAddress("bad Bech32m encoding or checksum"))?;
+        let hrp = checked.hrp();
+        let hrp_str = hrp.as_str();
+        let network = Network::ALL
+            .into_iter()
+            .find(|n| n.spark_hrp().eq_ignore_ascii_case(hrp_str))
+            .ok_or(SparkError::InvalidAddress("unknown Spark address HRP"))?;
+
+        let scrambled: Vec<u8> = checked.byte_iter().collect();
+        if scrambled.len() != SPARK_ADDRESS_RAW_LEN {
+            return Err(SparkError::InvalidAddress("bad Spark address payload size"));
+        }
+
+        let fg = F4Grumble::new(network.spark_network_byte(), SPARK_ADDRESS_RAW_LEN)?;
+        let raw = fg.decode(&scrambled)?;
+
+        let d: [u8; AES_BLOCK_SIZE] = raw[0..AES_BLOCK_SIZE].try_into().unwrap();
+        let q1_bytes: [u8; GROUP_ELEMENT_LEN] = raw
+            [AES_BLOCK_SIZE..AES_BLOCK_SIZE + GROUP_ELEMENT_LEN]
+            .try_into()
+            .unwrap();
+        let q2_bytes: [u8; GROUP_ELEMENT_LEN] = raw[AES_BLOCK_SIZE + GROUP_ELEMENT_LEN..]
+            .try_into()
+            .unwrap();
+
+        let q1 = SparkPoint::from_bytes(&q1_bytes)
+            .map_err(|_| SparkError::InvalidAddress("invalid Q1 point"))?;
+        let q2 = SparkPoint::from_bytes(&q2_bytes)
+            .map_err(|_| SparkError::InvalidAddress("invalid Q2 point"))?;
+
+        Ok((Self { d, q1, q2 }, network))
+    }
+
+    /// Decodes a Bech32m Spark address string and enforces that it belongs to `expected_network`.
+    pub fn decode_for_network(s: &str, expected_network: Network) -> Result<Self, SparkError> {
+        let (addr, actual) = Self::decode(s)?;
+        if actual != expected_network {
+            return Err(SparkError::InvalidAddress("Spark address network mismatch"));
+        }
+        Ok(addr)
+    }
+
+    fn ownership_challenge(
+        &self,
+        params: &Params,
+        m: SparkScalar,
+        a: SparkPoint,
+        h_div: SparkPoint,
+    ) -> SparkScalar {
+        let mut t = Transcript::new(LABEL_TRANSCRIPT_OWNERSHIP);
+        t.add_point("G", &params.g);
+        t.add_point("F", &params.f);
+        t.add_point("H", &h_div);
+        t.add_point("A", &a);
+        t.add_scalar("m", &m);
+        t.add_bytes("d", &self.d);
+        t.add_point("Q1", &self.q1);
+        t.add_point("Q2", &self.q2);
+        t.challenge("c")
+    }
+
+    /// Generates an [`OwnershipProof`] bound to scalar message `m` (`Address::prove_own`).
+    pub fn prove_ownership(
+        &self,
+        params: &Params,
+        m: SparkScalar,
+        spend_key: &SpendKey,
+        ivk: &IncomingViewKey,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<OwnershipProof, SparkError> {
+        let mut a_rand = SparkScalar::random(rng);
+        let mut b_rand = SparkScalar::random(rng);
+        let mut c_rand = SparkScalar::random(rng);
+
+        let h_div = hash_div(&self.d);
+        let a_pt = h_div * a_rand + params.g * b_rand + params.f * c_rand;
+        if a_pt.is_identity() {
+            return Err(SparkError::InvalidProof("ownership commitment is identity"));
+        }
+
+        let x = self.ownership_challenge(params, m, a_pt, h_div);
+        if x.is_zero() {
+            return Err(SparkError::InvalidProof("unexpected zero ownership challenge"));
+        }
+        let x_sqr = x.square();
+
+        let i = ivk.get_diversifier(&self.d)?;
+        let t1 = a_rand + x * spend_key.s1;
+        let t2 = b_rand + x_sqr * spend_key.r;
+        let t3 = c_rand
+            + x_sqr * (hash_q2(spend_key.s1, SparkScalar::from_u64(i)) + spend_key.s2);
+
+        a_rand.zeroize();
+        b_rand.zeroize();
+        c_rand.zeroize();
+
+        Ok(OwnershipProof {
+            a: a_pt,
+            t1,
+            t2,
+            t3,
+        })
+    }
+
+    /// Verifies an [`OwnershipProof`] against message scalar `m` (`Address::verify_own`).
+    pub fn verify_ownership(
+        &self,
+        params: &Params,
+        m: SparkScalar,
+        proof: &OwnershipProof,
+    ) -> Result<bool, SparkError> {
+        if proof.a.is_identity() {
+            return Ok(false);
+        }
+        let h_div = hash_div(&self.d);
+        let x = self.ownership_challenge(params, m, proof.a, h_div);
+        if x.is_zero() {
+            return Ok(false);
+        }
+        let x_sqr = x.square();
+        let left = proof.a + self.q1 * x + self.q2 * x_sqr;
+        let right = h_div * proof.t1 + params.g * proof.t2 + params.f * proof.t3;
+        Ok(left == right)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand_core::OsRng;
+
+    use super::*;
+
+    #[test]
+    fn spend_key_pinned_derivation_and_address_roundtrip() {
+        let params = Params::test_params();
+        let r1 = SparkScalar::from_u64(0x1234_5678);
+        let r2 = SparkScalar::from_u64(0x8765_4321);
+
+        let sk1 = SpendKey::from_r(r1).unwrap();
+        let sk2 = SpendKey::from_r(r2).unwrap();
+        assert_ne!(sk1.s1(), sk2.s1());
+        // Pinned historical Firo quirk: s2 is identical across all derived spend keys.
+        assert_eq!(sk1.s2(), sk2.s2());
+
+        let ivk = sk1.incoming_view_key(&params);
+        let addr = ivk.address(12_345, &params);
+        for net in Network::ALL {
+            let encoded = addr.encode(net);
+            assert!(encoded.starts_with(net.spark_hrp()));
+            let (decoded, dec_net) = SparkAddress::decode(&encoded).unwrap();
+            assert_eq!(dec_net, net);
+            assert_eq!(decoded, addr);
+        }
+
+        // Ownership proof roundtrip.
+        let m = SparkScalar::from_u64(999);
+        let proof = addr
+            .prove_ownership(&params, m, &sk1, &ivk, &mut OsRng)
+            .unwrap();
+        assert!(addr.verify_ownership(&params, m, &proof).unwrap());
+        assert!(!addr.verify_ownership(&params, SparkScalar::from_u64(1000), &proof).unwrap());
+    }
+}

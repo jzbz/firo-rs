@@ -1,0 +1,306 @@
+//! Spark domain-separated SHA-512 hash functions, KDFs, generator derivation,
+//! and AES-256 diversifier encryption matching `hash.cpp`, `kdf.cpp`, and `util.cpp`.
+
+use alloc::vec::Vec;
+
+use aes::Aes256;
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use firo_primitives::encoding::{Encodable, encode_bytes};
+use sha2::{Digest, Sha512};
+
+use crate::error::SparkError;
+use crate::group::{GROUP_ELEMENT_LEN, SparkPoint};
+use crate::scalar::SparkScalar;
+
+/// Protocol domain separator (`LABEL_PROTOCOL = "SPARK"`).
+pub const LABEL_PROTOCOL: &[u8] = b"SPARK";
+
+/// Hash mode flag for Fiat-Shamir transcripts (`HASH_MODE_TRANSCRIPT = 0`).
+pub const HASH_MODE_TRANSCRIPT: u8 = 0;
+
+/// Hash mode flag for group generator derivation (`HASH_MODE_GROUP_GENERATOR = 1`).
+pub const HASH_MODE_GROUP_GENERATOR: u8 = 1;
+
+/// Hash mode flag for domain-separated hash functions (`HASH_MODE_FUNCTION = 2`).
+pub const HASH_MODE_FUNCTION: u8 = 2;
+
+/// Hash mode flag for key derivation functions (`HASH_MODE_KDF = 3`).
+pub const HASH_MODE_KDF: u8 = 3;
+
+/// AES block size (16 bytes, also encrypted diversifier size).
+pub const AES_BLOCK_SIZE: usize = 16;
+
+/// AES-256 key size (32 bytes).
+pub const AES256_KEY_SIZE: usize = 32;
+
+/// ChaCha20-Poly1305 AEAD key size (32 bytes).
+pub const AEAD_KEY_SIZE: usize = 32;
+
+/// ChaCha20-Poly1305 AEAD tag size (16 bytes).
+pub const AEAD_TAG_SIZE: usize = 16;
+
+/// AEAD key commitment size (32 bytes).
+pub const AEAD_COMMIT_SIZE: usize = 32;
+
+/// Domain-separated SHA-512 hash (`spark::Hash` in `hash.cpp`).
+#[derive(Clone)]
+pub struct SparkHash {
+    state: Sha512,
+}
+
+impl SparkHash {
+    /// Creates a new domain-separated hash with `label`.
+    pub fn new(label: &str) -> Self {
+        let mut state = Sha512::new();
+        state.update(LABEL_PROTOCOL);
+        state.update([HASH_MODE_FUNCTION]);
+        state.update((label.len() as u64).to_le_bytes());
+        state.update(label.as_bytes());
+        Self { state }
+    }
+
+    /// Includes a serialized data buffer prefixed by its 8-byte little-endian length.
+    pub fn include(&mut self, data: &[u8]) {
+        self.state.update((data.len() as u64).to_le_bytes());
+        self.state.update(data);
+    }
+
+    /// Finalizes to the full 64-byte SHA-512 output.
+    pub fn finalize(self) -> [u8; 64] {
+        self.state.finalize().into()
+    }
+
+    /// Finalizes via counter rejection sampling into a valid secp256k1 [`SparkScalar`].
+    pub fn finalize_scalar(self) -> SparkScalar {
+        let mut counter = 0u8;
+        loop {
+            let mut h = self.state.clone();
+            h.update([counter]);
+            let digest: [u8; 64] = h.finalize().into();
+            let candidate: [u8; 32] = digest[0..32].try_into().unwrap();
+            if let Ok(scalar) = SparkScalar::from_bytes(&candidate) {
+                return scalar;
+            }
+            counter = counter.wrapping_add(1);
+        }
+    }
+
+    /// Finalizes via counter rejection sampling into a valid secp256k1 [`SparkPoint`].
+    pub fn finalize_group(self) -> SparkPoint {
+        let mut counter = 0u8;
+        loop {
+            let mut h = self.state.clone();
+            h.update([counter]);
+            let digest: [u8; 64] = h.finalize().into();
+            let mut candidate = [0u8; GROUP_ELEMENT_LEN];
+            candidate[0..33].copy_from_slice(&digest[0..33]);
+            candidate[33] = 0;
+            if let Ok(pt) = SparkPoint::from_bytes(&candidate) {
+                if !pt.is_identity() {
+                    return pt;
+                }
+            }
+            counter = counter.wrapping_add(1);
+        }
+    }
+}
+
+/// Domain-separated SHA-512 KDF (`spark::KDF` in `kdf.cpp`).
+#[derive(Clone)]
+pub struct SparkKdf {
+    state: Sha512,
+    derived_len: usize,
+}
+
+impl SparkKdf {
+    /// Creates a KDF with `label` producing `derived_len` bytes (`<= 64`).
+    pub fn new(label: &str, derived_len: usize) -> Result<Self, SparkError> {
+        if derived_len > 64 {
+            return Err(SparkError::AeadError("requested KDF output exceeds 64 bytes"));
+        }
+        let mut state = Sha512::new();
+        state.update(LABEL_PROTOCOL);
+        state.update([HASH_MODE_KDF]);
+        state.update((label.len() as u64).to_le_bytes());
+        state.update(label.as_bytes());
+        state.update((derived_len as u64).to_le_bytes());
+        Ok(Self { state, derived_len })
+    }
+
+    /// Includes a serialized data buffer prefixed by its 8-byte little-endian length.
+    pub fn include(&mut self, data: &[u8]) {
+        self.state.update((data.len() as u64).to_le_bytes());
+        self.state.update(data);
+    }
+
+    /// Finalizes and truncates to `derived_len` bytes.
+    pub fn finalize(self) -> Vec<u8> {
+        let digest: [u8; 64] = self.state.finalize().into();
+        digest[..self.derived_len].to_vec()
+    }
+}
+
+/// Derives a uniform secp256k1 generator from `label` (`SparkUtils::hash_generator`).
+pub fn hash_generator(label: &str) -> SparkPoint {
+    let mut base = Sha512::new();
+    base.update(LABEL_PROTOCOL);
+    base.update([HASH_MODE_GROUP_GENERATOR]);
+    base.update(label.as_bytes());
+
+    let mut counter = 0u8;
+    loop {
+        let mut h = base.clone();
+        h.update([counter]);
+        let digest: [u8; 64] = h.finalize().into();
+        let mut candidate = [0u8; GROUP_ELEMENT_LEN];
+        candidate[0..33].copy_from_slice(&digest[0..33]);
+        candidate[33] = 0;
+        if let Ok(pt) = SparkPoint::from_bytes(&candidate) {
+            if !pt.is_identity() {
+                return pt;
+            }
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+/// `H_div(d)` — hashes an encrypted diversifier `d` (16 bytes) to a curve point.
+pub fn hash_div(d: &[u8]) -> SparkPoint {
+    let mut stream = Vec::with_capacity(1 + d.len());
+    let _ = encode_bytes(d, &mut stream);
+    let mut h = SparkHash::new("DIV");
+    h.include(&stream);
+    h.finalize_group()
+}
+
+/// `H_Q2(s1, i)` — hashes `(s1, i)` into a scalar.
+pub fn hash_q2(s1: SparkScalar, i: SparkScalar) -> SparkScalar {
+    let mut stream = Vec::with_capacity(64);
+    let _ = s1.consensus_encode(&mut stream);
+    let _ = i.consensus_encode(&mut stream);
+    let mut h = SparkHash::new("Q2");
+    h.include(&stream);
+    h.finalize_scalar()
+}
+
+/// `H_k(k)` — hashes coin nonce `k` into a scalar.
+pub fn hash_k(k: SparkScalar) -> SparkScalar {
+    let mut h = SparkHash::new("K");
+    h.include(&k.to_bytes());
+    h.finalize_scalar()
+}
+
+/// `H_ser(k, serial_context)` — hashes nonce `k` and `serial_context` into a scalar.
+pub fn hash_ser(k: SparkScalar, serial_context: &[u8]) -> SparkScalar {
+    let mut stream = Vec::with_capacity(32 + 5 + serial_context.len());
+    let _ = k.consensus_encode(&mut stream);
+    let _ = encode_bytes(serial_context, &mut stream);
+    let mut h = SparkHash::new("SER");
+    h.include(&stream);
+    h.finalize_scalar()
+}
+
+/// `H_val(k)` — hashes nonce `k` into a value commitment blinding scalar.
+pub fn hash_val(k: SparkScalar) -> SparkScalar {
+    let mut h = SparkHash::new("VAL");
+    h.include(&k.to_bytes());
+    h.finalize_scalar()
+}
+
+/// `H_ser1(s, D)` — hashes `(s, D)` into a serial re-randomization scalar.
+pub fn hash_ser1(s: SparkScalar, d_point: SparkPoint) -> SparkScalar {
+    let mut stream = Vec::with_capacity(32 + GROUP_ELEMENT_LEN);
+    let _ = s.consensus_encode(&mut stream);
+    let _ = d_point.consensus_encode(&mut stream);
+    let mut h = SparkHash::new("SER1");
+    h.include(&stream);
+    h.finalize_scalar()
+}
+
+/// `H_val1(s, D)` — hashes `(s, D)` into a value re-randomization scalar.
+pub fn hash_val1(s: SparkScalar, d_point: SparkPoint) -> SparkScalar {
+    let mut stream = Vec::with_capacity(32 + GROUP_ELEMENT_LEN);
+    let _ = s.consensus_encode(&mut stream);
+    let _ = d_point.consensus_encode(&mut stream);
+    let mut h = SparkHash::new("VAL1");
+    h.include(&stream);
+    h.finalize_scalar()
+}
+
+/// Derives the 32-byte AES-256 key for diversifier encryption (`SparkUtils::kdf_diversifier`).
+pub fn kdf_diversifier(s1: SparkScalar) -> [u8; AES256_KEY_SIZE] {
+    let mut kdf = SparkKdf::new("DIVERSIFIER", AES256_KEY_SIZE).expect("32 <= 64");
+    kdf.include(&s1.to_bytes());
+    kdf.finalize().try_into().unwrap()
+}
+
+/// Derives the 32-byte ChaCha20-Poly1305 key for AEAD (`SparkUtils::kdf_aead`).
+pub fn kdf_aead(prekey: SparkPoint) -> [u8; AEAD_KEY_SIZE] {
+    let mut kdf = SparkKdf::new("AEAD", AEAD_KEY_SIZE).expect("32 <= 64");
+    kdf.include(&prekey.to_bytes());
+    kdf.finalize().try_into().unwrap()
+}
+
+/// Derives the 32-byte AEAD key commitment (`SparkUtils::commit_aead`).
+pub fn commit_aead(prekey: SparkPoint) -> [u8; AEAD_COMMIT_SIZE] {
+    let mut kdf = SparkKdf::new("COMMIT_AEAD", AEAD_COMMIT_SIZE).expect("32 <= 64");
+    kdf.include(&prekey.to_bytes());
+    kdf.finalize().try_into().unwrap()
+}
+
+/// Encrypts a `u64` diversifier using AES-256-CBC with zero IV and PKCS#7 padding
+/// (single 16-byte block: `i.to_le_bytes() || [8u8; 8]`), matching `SparkUtils::diversifier_encrypt`.
+pub fn diversifier_encrypt(key: &[u8; AES256_KEY_SIZE], i: u64) -> [u8; AES_BLOCK_SIZE] {
+    let cipher = Aes256::new(key.into());
+    let mut block = [8u8; AES_BLOCK_SIZE];
+    block[0..8].copy_from_slice(&i.to_le_bytes());
+    cipher.encrypt_block((&mut block).into());
+    block
+}
+
+/// Decrypts a 16-byte encrypted diversifier using AES-256-CBC with zero IV and
+/// PKCS#7 padding check, matching `SparkUtils::diversifier_decrypt`.
+pub fn diversifier_decrypt(
+    key: &[u8; AES256_KEY_SIZE],
+    d: &[u8; AES_BLOCK_SIZE],
+) -> Result<u64, SparkError> {
+    let cipher = Aes256::new(key.into());
+    let mut block = *d;
+    cipher.decrypt_block((&mut block).into());
+    // PKCS#7 padding for 8-byte plaintext in a 16-byte block must be 8 bytes of 0x08.
+    if block[8..16] != [8u8; 8] {
+        return Err(SparkError::InvalidDiversifier);
+    }
+    Ok(u64::from_le_bytes(block[0..8].try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diversifier_aes_roundtrip() {
+        let key = kdf_diversifier(SparkScalar::from_u64(42));
+        let enc = diversifier_encrypt(&key, 12_345);
+        assert_eq!(diversifier_decrypt(&key, &enc).unwrap(), 12_345);
+        let mut bad = enc;
+        bad[0] ^= 1;
+        assert_eq!(
+            diversifier_decrypt(&key, &bad),
+            Err(SparkError::InvalidDiversifier)
+        );
+    }
+
+    #[test]
+    fn generator_derivation_is_deterministic_and_non_identity() {
+        let f = hash_generator("F");
+        let h = hash_generator("H");
+        let u = hash_generator("U");
+        assert!(!f.is_identity());
+        assert!(!h.is_identity());
+        assert!(!u.is_identity());
+        assert_ne!(f, h);
+        assert_ne!(h, u);
+        assert_eq!(f, hash_generator("F"));
+    }
+}

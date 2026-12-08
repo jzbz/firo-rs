@@ -11,7 +11,7 @@ A modular, pure-Rust library suite for the **Firo** cryptocurrency, built for co
 | `firo` | Milestone 1 | Top-level umbrella crate re-exporting workspace crates behind Cargo feature flags |
 | `firo-crypto` | Milestone 2 | Pure-Rust secp256k1 ECDSA, WIF, BIP32/39/44 (`136'`), message signing, sighash, and Dash/Firo BLS12-381 (`Legacy` + IETF `Basic`) |
 | `firo-pow` | Milestone 2 | Pure-Rust FiroPoW (ProgPoW 0.9.4) light-cache & header verifier |
-| `firo-spark` | Planned (M3) | Pure-Rust Spark privacy protocol (`libspark`, Bech32m addresses, Chaum-Pedersen v1/v2, Bulletproofs+, Grootle, Spark Names) |
+| `firo-spark` | Milestone 3 | Pure-Rust Spark privacy protocol (`libspark`, Bech32m addresses, Chaum-Pedersen v1/v2, Bulletproofs+, Grootle, Mint/Spend txs, Spark Names) |
 | `firo-evo` | Planned (M4) | DIP2/DIP3 special transactions, Deterministic Masternode Lists, LLMQ ChainLocks & InstantSend |
 | `firo-p2p` | Planned (M5) | P2P wire protocol framing, Firo/Evo/LLMQ messages, async peer client |
 | `firo-rpc` | Planned (M5) | Typed async `firod` JSON-RPC client |

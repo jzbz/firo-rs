@@ -1,0 +1,63 @@
+//! Pure-Rust implementation of Firo's **Spark** privacy protocol (`libspark`)
+//! and **Spark Names** (`TRANSACTION_ALIAS`).
+//!
+//! Covers:
+//! - secp256k1 `SparkScalar` & 34-byte Firo `SparkPoint` (with Pippenger multi-scalar multiplication)
+//! - Domain-separated `Transcript`, `SparkHash`, `SparkKdf`, `F4Grumble`, key-committing ChaCha20-Poly1305 `AEAD`
+//! - Key hierarchy (`SpendKey`, `FullViewKey`, `IncomingViewKey`), Bech32m `SparkAddress`, `OwnershipProof`
+//! - `Coin` (mint & spend encryption, identification, serial/tag recovery) and `MintTransaction`
+//! - Zero-knowledge proofs: `Schnorr`, `Chaum` (v1 & v2 componentwise), `Grootle`, `BpPlus` (Bulletproofs+)
+//! - `SpendTransaction` (v1 & v2 proving, serialization, and batched verification)
+//! - `SparkNameTxData` (`TRANSACTION_ALIAS` v1 & v2)
+
+#![no_std]
+
+extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
+
+pub mod aead;
+pub mod bpplus;
+pub mod chaum;
+pub mod coin;
+pub mod error;
+pub mod f4grumble;
+pub mod grootle;
+pub mod group;
+pub mod hash;
+pub mod keys;
+pub mod mint;
+pub mod params;
+pub mod scalar;
+pub mod schnorr;
+pub mod spark_name;
+pub mod spend;
+pub mod transcript;
+
+pub use aead::{AeadEncryptedData, aead_decrypt_and_verify, aead_encrypt};
+pub use bpplus::{BpPlus, BpPlusProof};
+pub use chaum::{Chaum, ChaumProofV1, ChaumProofV2, ChaumV2Context, MAX_CHAUM_V2_INPUTS};
+pub use coin::{
+    COIN_TYPE_MINT, COIN_TYPE_SPEND, Coin, CoinType, IdentifiedCoinData, RecoveredCoinData,
+};
+pub use error::SparkError;
+pub use f4grumble::{F4GRUMBLE_MAX_SIZE, F4Grumble};
+pub use grootle::{Grootle, GrootleProof};
+pub use group::{GROUP_ELEMENT_LEN, SparkPoint};
+pub use hash::{SparkHash, SparkKdf};
+pub use keys::{
+    FullViewKey, IncomingViewKey, OwnershipProof, SPARK_ADDRESS_RAW_LEN, SparkAddress, SpendKey,
+};
+pub use mint::{MintTransaction, MintedCoinData};
+pub use params::Params;
+pub use scalar::{SCALAR_LEN, SparkScalar};
+pub use schnorr::{Schnorr, SchnorrProof};
+pub use spark_name::{
+    MAX_ADDITIONAL_INFO_LEN, MAX_SPARK_NAME_LEN, SparkNameOperation, SparkNameTxData,
+};
+pub use spend::{
+    CoverSetData, InputCoinData, MAX_SPARK_V2_OUTPUTS, OutputCoinData, SpendTransaction,
+    SpendTransactionVersion,
+};
+pub use transcript::Transcript;

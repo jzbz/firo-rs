@@ -1,0 +1,421 @@
+//! Spark coin representation, AEAD recipient encryption, identification, and
+//! serial/tag recovery matching `src/libspark/coin.h` and `coin.cpp`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use firo_hashes::{Sha256dEngine, Uint256};
+use firo_primitives::encoding::{
+    Decodable, Encodable, EncodeError, Read, Write, decode_bytes, deserialize, encode_bytes,
+    serialize,
+};
+
+use crate::aead::{AeadEncryptedData, aead_decrypt_and_verify, aead_encrypt};
+use crate::error::SparkError;
+use crate::group::SparkPoint;
+use crate::hash::{AES_BLOCK_SIZE, hash_div, hash_k, hash_q2, hash_ser, hash_val};
+use crate::keys::{FullViewKey, IncomingViewKey, SparkAddress};
+use crate::params::Params;
+use crate::scalar::{SCALAR_LEN, SparkScalar};
+
+/// Coin generated in a transparent-to-Spark mint transaction (`COIN_TYPE_MINT = 0`).
+pub const COIN_TYPE_MINT: u8 = 0;
+
+/// Coin generated in a Spark spend transaction (`COIN_TYPE_SPEND = 1`).
+pub const COIN_TYPE_SPEND: u8 = 1;
+
+/// Type discriminator of a Spark [`Coin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum CoinType {
+    /// Minted from transparent funds (value `v` is public).
+    Mint = COIN_TYPE_MINT,
+    /// Produced by a Spark spend (value `v` is confidential inside `r_`).
+    Spend = COIN_TYPE_SPEND,
+}
+
+impl CoinType {
+    /// Converts a wire byte to [`CoinType`].
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            COIN_TYPE_MINT => Some(Self::Mint),
+            COIN_TYPE_SPEND => Some(Self::Spend),
+            _ => None,
+        }
+    }
+}
+
+/// Decrypted coin fields recovered by an [`IncomingViewKey`] (`IdentifiedCoinData`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifiedCoinData {
+    /// Decrypted diversifier index `i`.
+    pub i: u64,
+    /// 16-byte encrypted diversifier `d`.
+    pub d: [u8; AES_BLOCK_SIZE],
+    /// Coin value in satoshis.
+    pub v: u64,
+    /// Coin blinding nonce `k`.
+    pub k: SparkScalar,
+    /// Decrypted memo string (up to `params.memo_bytes` bytes).
+    pub memo: String,
+}
+
+/// Serial number and linking tag recovered by a [`FullViewKey`] (`RecoveredCoinData`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveredCoinData {
+    /// Coin serial scalar `s`.
+    pub s: SparkScalar,
+    /// Linking tag point `T = (U - D) * s^-1`.
+    pub tag: SparkPoint,
+}
+
+/// Encrypted recipient payload for [`CoinType::Mint`].
+struct MintCoinRecipientData {
+    d: [u8; AES_BLOCK_SIZE],
+    k: SparkScalar,
+    padded_memo: Vec<u8>,
+}
+
+impl Encodable for MintCoinRecipientData {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = encode_bytes(&self.d, writer)?;
+        n += self.k.consensus_encode(writer)?;
+        n += encode_bytes(&self.padded_memo, writer)?;
+        Ok(n)
+    }
+}
+
+impl Decodable for MintCoinRecipientData {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        let d_vec = decode_bytes(reader)?;
+        if d_vec.len() != AES_BLOCK_SIZE {
+            return Err(EncodeError::InvalidData("bad encrypted diversifier length"));
+        }
+        let k = SparkScalar::consensus_decode(reader)?;
+        let padded_memo = decode_bytes(reader)?;
+        Ok(Self {
+            d: d_vec.try_into().unwrap(),
+            k,
+            padded_memo,
+        })
+    }
+}
+
+/// Encrypted recipient payload for [`CoinType::Spend`].
+struct SpendCoinRecipientData {
+    v: u64,
+    d: [u8; AES_BLOCK_SIZE],
+    k: SparkScalar,
+    padded_memo: Vec<u8>,
+}
+
+impl Encodable for SpendCoinRecipientData {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = self.v.consensus_encode(writer)?;
+        n += encode_bytes(&self.d, writer)?;
+        n += self.k.consensus_encode(writer)?;
+        n += encode_bytes(&self.padded_memo, writer)?;
+        Ok(n)
+    }
+}
+
+impl Decodable for SpendCoinRecipientData {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        let v = u64::consensus_decode(reader)?;
+        let d_vec = decode_bytes(reader)?;
+        if d_vec.len() != AES_BLOCK_SIZE {
+            return Err(EncodeError::InvalidData("bad encrypted diversifier length"));
+        }
+        let k = SparkScalar::consensus_decode(reader)?;
+        let padded_memo = decode_bytes(reader)?;
+        Ok(Self {
+            v,
+            d: d_vec.try_into().unwrap(),
+            k,
+            padded_memo,
+        })
+    }
+}
+
+fn decode_memo(padded_memo: &[u8], max_memo: usize) -> Result<String, SparkError> {
+    if padded_memo.len() != max_memo + 1 {
+        return Err(SparkError::InvalidCoin("invalid padded memo length"));
+    }
+    let memo_len = usize::from(padded_memo[0]);
+    if memo_len > max_memo {
+        return Err(SparkError::InvalidCoin("memo length exceeds maximum"));
+    }
+    String::from_utf8(padded_memo[1..=memo_len].to_vec())
+        .map_err(|_| SparkError::InvalidCoin("memo is not valid UTF-8"))
+}
+
+/// A Spark coin (`spark::Coin` in `src/libspark/coin.h`).
+#[derive(Debug, Clone)]
+pub struct Coin {
+    /// Coin type (`Mint` or `Spend`).
+    pub coin_type: CoinType,
+    /// Serial commitment `S = H_ser(k, serial_context)*F + Q2`.
+    pub s: SparkPoint,
+    /// Recovery key `K = H_k(k) * H_div(d)`.
+    pub k: SparkPoint,
+    /// Value commitment `C = v*G + H_val(k)*H`.
+    pub c: SparkPoint,
+    /// AEAD-encrypted recipient data (`r_`).
+    pub r_encrypted: AeadEncryptedData,
+    /// Public coin value (serialized only when `coin_type == CoinType::Mint`).
+    pub v: u64,
+    /// Serial context binding this coin to its producing transaction (not serialized).
+    pub serial_context: Vec<u8>,
+}
+
+impl PartialEq for Coin {
+    fn eq(&self, other: &Self) -> bool {
+        // Matches `Coin::operator==` in coin.cpp (compares S, K, C, and r_).
+        self.s == other.s
+            && self.k == other.k
+            && self.c == other.c
+            && self.r_encrypted == other.r_encrypted
+    }
+}
+
+impl Eq for Coin {}
+
+impl Coin {
+    /// Expected AEAD ciphertext length for a mint coin with `memo_bytes`.
+    #[inline]
+    pub const fn expected_mint_ciphertext_len(memo_bytes: usize) -> usize {
+        (1 + AES_BLOCK_SIZE) + SCALAR_LEN + (1 + memo_bytes + 1)
+    }
+
+    /// Expected AEAD ciphertext length for a spend coin with `memo_bytes`.
+    #[inline]
+    pub const fn expected_spend_ciphertext_len(memo_bytes: usize) -> usize {
+        8 + (1 + AES_BLOCK_SIZE) + SCALAR_LEN + (1 + memo_bytes + 1)
+    }
+
+    /// Constructs a new Spark [`Coin`] for `address` with value `v`, nonce `nonce_k`,
+    /// UTF-8 `memo` (up to `params.memo_bytes`), and `serial_context`.
+    pub fn new(
+        params: &Params,
+        coin_type: CoinType,
+        nonce_k: SparkScalar,
+        address: &SparkAddress,
+        v: u64,
+        memo: &str,
+        serial_context: Vec<u8>,
+    ) -> Result<Self, SparkError> {
+        if memo.len() > params.memo_bytes {
+            return Err(SparkError::InvalidCoin("memo exceeds maximum length"));
+        }
+
+        let k_point = hash_div(&address.d) * hash_k(nonce_k);
+        let s_point = params.f * hash_ser(nonce_k, &serial_context) + address.q2;
+        let c_point = params.g * SparkScalar::from_u64(v) + params.h * hash_val(nonce_k);
+
+        let mut padded_memo = Vec::with_capacity(1 + params.memo_bytes);
+        padded_memo.push(memo.len() as u8);
+        padded_memo.extend_from_slice(memo.as_bytes());
+        padded_memo.resize(1 + params.memo_bytes, 0u8);
+
+        let prekey = address.q1 * hash_k(nonce_k);
+        let r_encrypted = match coin_type {
+            CoinType::Mint => {
+                let rec = MintCoinRecipientData {
+                    d: address.d,
+                    k: nonce_k,
+                    padded_memo,
+                };
+                aead_encrypt(prekey, b"Mint coin data", &serialize(&rec))
+            }
+            CoinType::Spend => {
+                let rec = SpendCoinRecipientData {
+                    v,
+                    d: address.d,
+                    k: nonce_k,
+                    padded_memo,
+                };
+                aead_encrypt(prekey, b"Spend coin data", &serialize(&rec))
+            }
+        };
+
+        Ok(Self {
+            coin_type,
+            s: s_point,
+            k: k_point,
+            c: c_point,
+            r_encrypted,
+            v: match coin_type {
+                CoinType::Mint => v,
+                CoinType::Spend => 0,
+            },
+            serial_context,
+        })
+    }
+
+    /// Attempts to decrypt and validate this coin using `ivk` (`Coin::identify`).
+    pub fn identify(
+        &self,
+        params: &Params,
+        ivk: &IncomingViewKey,
+    ) -> Result<IdentifiedCoinData, SparkError> {
+        let prekey = self.k * ivk.s1();
+        let (d, v, nonce_k, padded_memo) = match self.coin_type {
+            CoinType::Mint => {
+                let pt = aead_decrypt_and_verify(prekey, b"Mint coin data", &self.r_encrypted)?;
+                let rec: MintCoinRecipientData = deserialize(&pt)?;
+                (rec.d, self.v, rec.k, rec.padded_memo)
+            }
+            CoinType::Spend => {
+                let pt = aead_decrypt_and_verify(prekey, b"Spend coin data", &self.r_encrypted)?;
+                let rec: SpendCoinRecipientData = deserialize(&pt)?;
+                (rec.d, rec.v, rec.k, rec.padded_memo)
+            }
+        };
+
+        let memo = decode_memo(&padded_memo, params.memo_bytes)?;
+
+        // Validate recovery key K, value commitment C, and serial commitment S.
+        if hash_div(&d) * hash_k(nonce_k) != self.k {
+            return Err(SparkError::InvalidCoin("recovery key K mismatch"));
+        }
+        if params.g * SparkScalar::from_u64(v) + params.h * hash_val(nonce_k) != self.c {
+            return Err(SparkError::InvalidCoin("value commitment C mismatch"));
+        }
+        let i = ivk.get_diversifier(&d)?;
+        let expected_s =
+            params.f * (hash_ser(nonce_k, &self.serial_context) + hash_q2(ivk.s1(), SparkScalar::from_u64(i)))
+                + ivk.p2();
+        if expected_s != self.s {
+            return Err(SparkError::InvalidCoin("serial commitment S mismatch"));
+        }
+
+        Ok(IdentifiedCoinData {
+            i,
+            d,
+            v,
+            k: nonce_k,
+            memo,
+        })
+    }
+
+    /// Recovers the coin serial scalar `s` and linking tag `T` using `fvk` (`Coin::recover`).
+    pub fn recover(
+        &self,
+        params: &Params,
+        fvk: &FullViewKey,
+        data: &IdentifiedCoinData,
+    ) -> Result<RecoveredCoinData, SparkError> {
+        let s = hash_ser(data.k, &self.serial_context)
+            + hash_q2(fvk.s1(), SparkScalar::from_u64(data.i))
+            + fvk.s2();
+        let s_inv = s.invert().ok_or(SparkError::InvalidScalar)?;
+        let tag = (params.u - fvk.d_point()) * s_inv;
+        Ok(RecoveredCoinData { s, tag })
+    }
+
+    /// Computes `Coin::getHash()` (`SHA256d("coin_hash\0" || ser(coin))`).
+    pub fn hash(&self) -> Uint256 {
+        let mut engine = Sha256dEngine::new();
+        // Matches CDataStream << "coin_hash" (const char[10] writes raw 10 bytes including NUL)
+        engine.input(b"coin_hash\0");
+        let _ = self.consensus_encode(&mut engine);
+        Uint256::from(engine.finalize())
+    }
+
+    /// Decodes a coin enforcing ciphertext lengths for `memo_bytes` (default `31`).
+    pub fn decode_with_memo_bytes<R: Read + ?Sized>(
+        reader: &mut R,
+        memo_bytes: usize,
+    ) -> Result<Self, EncodeError> {
+        let raw_type = u8::consensus_decode(reader)?;
+        let coin_type = CoinType::from_u8(raw_type)
+            .ok_or(EncodeError::InvalidData("invalid Spark coin type"))?;
+        let s = SparkPoint::consensus_decode(reader)?;
+        let k = SparkPoint::consensus_decode(reader)?;
+        let c = SparkPoint::consensus_decode(reader)?;
+        let r_encrypted = AeadEncryptedData::consensus_decode(reader)?;
+
+        let expected_len = match coin_type {
+            CoinType::Mint => Self::expected_mint_ciphertext_len(memo_bytes),
+            CoinType::Spend => Self::expected_spend_ciphertext_len(memo_bytes),
+        };
+        if r_encrypted.ciphertext.len() != expected_len {
+            return Err(EncodeError::InvalidData("bad Spark coin ciphertext length"));
+        }
+
+        let v = match coin_type {
+            CoinType::Mint => u64::consensus_decode(reader)?,
+            CoinType::Spend => 0,
+        };
+
+        Ok(Self {
+            coin_type,
+            s,
+            k,
+            c,
+            r_encrypted,
+            v,
+            serial_context: Vec::new(),
+        })
+    }
+}
+
+impl Encodable for Coin {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = (self.coin_type as u8).consensus_encode(writer)?;
+        n += self.s.consensus_encode(writer)?;
+        n += self.k.consensus_encode(writer)?;
+        n += self.c.consensus_encode(writer)?;
+        n += self.r_encrypted.consensus_encode(writer)?;
+        if self.coin_type == CoinType::Mint {
+            n += self.v.consensus_encode(writer)?;
+        }
+        Ok(n)
+    }
+}
+
+impl Decodable for Coin {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        Self::decode_with_memo_bytes(reader, 31)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand_core::OsRng;
+
+    use super::*;
+    use crate::keys::SpendKey;
+
+    #[test]
+    fn mint_and_spend_coin_identify_recover_roundtrip() {
+        let params = Params::test_params();
+        let sk = SpendKey::random(&mut OsRng);
+        let fvk = sk.full_view_key(&params);
+        let ivk = fvk.incoming_view_key();
+        let addr = ivk.address(7, &params);
+        let ctx = b"tx-context-123".to_vec();
+
+        for coin_type in [CoinType::Mint, CoinType::Spend] {
+            let k = SparkScalar::random(&mut OsRng);
+            let coin = Coin::new(&params, coin_type, k, &addr, 500_000_000, "hello spark", ctx.clone()).unwrap();
+
+            let raw = serialize(&coin);
+            let mut decoded: Coin = deserialize(&raw).unwrap();
+            decoded.serial_context = ctx.clone();
+            assert_eq!(decoded, coin);
+
+            let identified = decoded.identify(&params, &ivk).unwrap();
+            assert_eq!(identified.i, 7);
+            assert_eq!(identified.v, 500_000_000);
+            assert_eq!(identified.k, k);
+            assert_eq!(identified.memo, "hello spark");
+
+            let recovered = decoded.recover(&params, &fvk, &identified).unwrap();
+            // Verify linking tag relation: T * s + D == U
+            assert_eq!(recovered.tag * recovered.s + fvk.d_point(), params.u);
+            // Verify serial commitment relation: s*F + D == S
+            assert_eq!(params.f * recovered.s + fvk.d_point(), coin.s);
+        }
+    }
+}

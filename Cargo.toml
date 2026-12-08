@@ -5,6 +5,7 @@ members = [
     "crates/firo-primitives",
     "crates/firo-crypto",
     "crates/firo-pow",
+    "crates/firo-spark",
     "crates/firo",
 ]
 
@@ -32,21 +33,30 @@ cast_possible_truncation = "allow"
 cast_sign_loss = "allow"
 cast_possible_wrap = "allow"
 doc_markdown = "allow"
+many_single_char_names = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+return_self_not_must_use = "allow"
 
 [workspace.dependencies]
 firo-hashes = { version = "0.1.0", path = "crates/firo-hashes", default-features = false }
 firo-primitives = { version = "0.1.0", path = "crates/firo-primitives", default-features = false }
 firo-crypto = { version = "0.1.0", path = "crates/firo-crypto", default-features = false }
 firo-pow = { version = "0.1.0", path = "crates/firo-pow", default-features = false }
+firo-spark = { version = "0.1.0", path = "crates/firo-spark", default-features = false }
 
 sha2 = { version = "0.10", default-features = false }
 sha3 = { version = "0.10", default-features = false }
 ripemd = { version = "0.1", default-features = false }
 hmac = { version = "0.12", default-features = false }
+aes = { version = "0.8", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+bech32 = { version = "0.11", default-features = false, features = ["alloc"] }
+rand_core = { version = "0.6", default-features = false }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
-zeroize = { version = "1.8", default-features = false, features = ["derive"] }
-k256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic", "sha256"] }
+zeroize = { version = "1.8", default-features = false, features = ["derive", "alloc"] }
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic", "sha256", "expose-field"] }
 bip39 = { version = "2.1", default-features = false, features = ["alloc"] }
 ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"] }
 ark-ec = { version = "0.5", default-features = false }

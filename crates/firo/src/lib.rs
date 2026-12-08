@@ -10,6 +10,8 @@ pub use firo_hashes as hashes;
 #[cfg(feature = "pow")]
 pub use firo_pow as pow;
 pub use firo_primitives as primitives;
+#[cfg(feature = "spark")]
+pub use firo_spark as spark;
 
 pub use firo_hashes::{
     BlockHash, Hash160, MerkleRoot, MixHash, PubkeyHash, ScriptHash, Sha256, Sha256d, Txid,
