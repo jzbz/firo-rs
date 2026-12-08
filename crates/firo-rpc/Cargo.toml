@@ -1,0 +1,28 @@
+[package]
+name = "firo-rpc"
+description = "Async JSON-RPC client for firod covering blockchain, rawtx, Evo/LLMQ, and Spark/Spark Names RPCs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["cryptography::cryptocurrencies", "api-bindings"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["rustls-tls"]
+rustls-tls = ["reqwest/rustls-tls"]
+
+[dependencies]
+firo-hashes = { workspace = true, features = ["std", "serde"] }
+firo-primitives = { workspace = true, features = ["std", "serde"] }
+reqwest.workspace = true
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread"] }

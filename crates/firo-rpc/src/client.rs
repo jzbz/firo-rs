@@ -1,0 +1,645 @@
+//! Async JSON-RPC client for `firod`.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use firo_hashes::{BlockHash, Txid, Uint256};
+use firo_primitives::encoding::{deserialize, serialize};
+use firo_primitives::{Block, BlockHeader, Network, Transaction};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::RpcAuth;
+use crate::error::RpcError;
+use crate::types::{
+    BlockHeaderInfo, BlockchainInfo, MempoolInfo, MiningInfo, NetworkInfo, PeerInfo, SparkBalance,
+    SparkNameData, SparkSpendRecipient, TxOutInfo,
+};
+
+#[derive(Serialize)]
+struct JsonRpcRequest<'a> {
+    jsonrpc: &'static str,
+    id: u64,
+    method: &'a str,
+    params: &'a [Value],
+}
+
+#[derive(Deserialize)]
+struct JsonRpcErrorObj {
+    code: i64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct JsonRpcResponse {
+    id: Option<u64>,
+    result: Option<Value>,
+    error: Option<JsonRpcErrorObj>,
+}
+
+/// Asynchronous JSON-RPC client for communicating with a `firod` node.
+#[derive(Debug)]
+pub struct FiroRpcClient {
+    http: reqwest::Client,
+    url: String,
+    auth: RpcAuth,
+    next_id: AtomicU64,
+}
+
+impl FiroRpcClient {
+    /// Creates a new client targeting `url` with a default 30-second request timeout.
+    pub fn new(url: impl Into<String>, auth: RpcAuth) -> Result<Self, RpcError> {
+        Self::with_timeout(url, auth, Duration::from_secs(30))
+    }
+
+    /// Creates a new client targeting `url` with a custom HTTP request timeout.
+    pub fn with_timeout(
+        url: impl Into<String>,
+        auth: RpcAuth,
+        timeout: Duration,
+    ) -> Result<Self, RpcError> {
+        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        Ok(Self {
+            http,
+            url: url.into(),
+            auth,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Creates a client pointing at `http://127.0.0.1:<default_rpc_port>` for `network`.
+    pub fn for_local_network(network: Network, auth: RpcAuth) -> Result<Self, RpcError> {
+        let url = format!("http://127.0.0.1:{}", network.default_rpc_port());
+        Self::new(url, auth)
+    }
+
+    /// Returns the configured endpoint URL.
+    #[inline]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// Invokes an arbitrary `firod` RPC method and returns the raw JSON `result` value.
+    pub async fn call_raw(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let body = JsonRpcRequest {
+            jsonrpc: "1.0",
+            id,
+            method,
+            params,
+        };
+
+        let mut req = self.http.post(&self.url).json(&body);
+        if let Some(auth_hdr) = self.auth.authorization_header()? {
+            req = req.header(reqwest::header::AUTHORIZATION, auth_hdr);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+
+        // Bitcoin/Firo Core returns HTTP 500 with a JSON-RPC error payload on RPC errors;
+        // try decoding JSON first so structured error codes/messages are preserved.
+        if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&text) {
+            if let Some(err) = parsed.error {
+                return Err(RpcError::Rpc {
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+            if status.is_success() {
+                return parsed.result.ok_or(RpcError::MissingResult);
+            }
+        }
+
+        if !status.is_success() {
+            return Err(RpcError::HttpStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+
+        let parsed: JsonRpcResponse = serde_json::from_str(&text)?;
+        if let Some(err) = parsed.error {
+            return Err(RpcError::Rpc {
+                code: err.code,
+                message: err.message,
+            });
+        }
+        parsed.result.ok_or(RpcError::MissingResult)
+    }
+
+    /// Invokes a `firod` RPC method and deserializes the JSON `result` into `T`.
+    pub async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &[Value],
+    ) -> Result<T, RpcError> {
+        let value = self.call_raw(method, params).await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Sends a JSON-RPC batch request and returns results ordered to match `requests`.
+    pub async fn batch(
+        &self,
+        requests: &[(&str, Vec<Value>)],
+    ) -> Result<Vec<Result<Value, RpcError>>, RpcError> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let base_id = self
+            .next_id
+            .fetch_add(requests.len() as u64, Ordering::Relaxed);
+        let wire_reqs: Vec<JsonRpcRequest<'_>> = requests
+            .iter()
+            .enumerate()
+            .map(|(i, (method, params))| JsonRpcRequest {
+                jsonrpc: "1.0",
+                id: base_id + i as u64,
+                method,
+                params: params.as_slice(),
+            })
+            .collect();
+
+        let mut req = self.http.post(&self.url).json(&wire_reqs);
+        if let Some(auth_hdr) = self.auth.authorization_header()? {
+            req = req.header(reqwest::header::AUTHORIZATION, auth_hdr);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(RpcError::HttpStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+
+        let responses: Vec<JsonRpcResponse> = serde_json::from_str(&text)?;
+        if responses.len() != requests.len() {
+            return Err(RpcError::BatchLengthMismatch {
+                expected: requests.len(),
+                got: responses.len(),
+            });
+        }
+
+        let mut by_id: HashMap<u64, Result<Value, RpcError>> =
+            HashMap::with_capacity(responses.len());
+        for r in responses {
+            let Some(id) = r.id else {
+                return Err(RpcError::MissingResult);
+            };
+            let entry = if let Some(err) = r.error {
+                Err(RpcError::Rpc {
+                    code: err.code,
+                    message: err.message,
+                })
+            } else {
+                r.result.ok_or(RpcError::MissingResult)
+            };
+            by_id.insert(id, entry);
+        }
+
+        let mut ordered = Vec::with_capacity(requests.len());
+        for i in 0..requests.len() {
+            let id = base_id + i as u64;
+            ordered.push(by_id.remove(&id).unwrap_or(Err(RpcError::MissingResult)));
+        }
+        Ok(ordered)
+    }
+
+    // -------------------------------------------------------------------------
+    // Blockchain RPCs
+    // -------------------------------------------------------------------------
+
+    /// Calls `getblockchaininfo`.
+    pub async fn get_blockchain_info(&self) -> Result<BlockchainInfo, RpcError> {
+        self.call("getblockchaininfo", &[]).await
+    }
+
+    /// Calls `getblockcount`.
+    pub async fn get_block_count(&self) -> Result<u64, RpcError> {
+        self.call("getblockcount", &[]).await
+    }
+
+    /// Calls `getbestblockhash`.
+    pub async fn get_best_block_hash(&self) -> Result<BlockHash, RpcError> {
+        self.call("getbestblockhash", &[]).await
+    }
+
+    /// Calls `getblockhash <height>`.
+    pub async fn get_block_hash(&self, height: u64) -> Result<BlockHash, RpcError> {
+        self.call("getblockhash", &[json!(height)]).await
+    }
+
+    /// Calls `getblockheader <hash> true` and returns verbose header metadata.
+    pub async fn get_block_header_info(&self, hash: &BlockHash) -> Result<BlockHeaderInfo, RpcError> {
+        self.call("getblockheader", &[json!(hash.to_string()), json!(true)])
+            .await
+    }
+
+    /// Calls `getblockheader <hash> false` and decodes the consensus [`BlockHeader`].
+    pub async fn get_block_header_raw(
+        &self,
+        hash: &BlockHash,
+        network: Network,
+    ) -> Result<BlockHeader, RpcError> {
+        let hex_str: String = self
+            .call("getblockheader", &[json!(hash.to_string()), json!(false)])
+            .await?;
+        let bytes = decode_hex(&hex_str)?;
+        let mut slice = bytes.as_slice();
+        Ok(BlockHeader::decode_for_network(&mut slice, network, false)?)
+    }
+
+    /// Calls `getblock <hash> 0` and decodes the full consensus [`Block`].
+    pub async fn get_block_raw(
+        &self,
+        hash: &BlockHash,
+        network: Network,
+    ) -> Result<Block, RpcError> {
+        let hex_str: String = self
+            .call("getblock", &[json!(hash.to_string()), json!(0)])
+            .await?;
+        let bytes = decode_hex(&hex_str)?;
+        let mut slice = bytes.as_slice();
+        Ok(Block::decode_for_network(&mut slice, network)?)
+    }
+
+    /// Calls `getmempoolinfo`.
+    pub async fn get_mempool_info(&self) -> Result<MempoolInfo, RpcError> {
+        self.call("getmempoolinfo", &[]).await
+    }
+
+    /// Calls `getrawmempool false`.
+    pub async fn get_raw_mempool(&self) -> Result<Vec<Txid>, RpcError> {
+        self.call("getrawmempool", &[json!(false)]).await
+    }
+
+    /// Calls `gettxout <txid> <vout> <include_mempool>`.
+    ///
+    /// Returns `Ok(None)` when the UTXO is spent or unknown.
+    pub async fn get_tx_out(
+        &self,
+        txid: &Txid,
+        vout: u32,
+        include_mempool: bool,
+    ) -> Result<Option<TxOutInfo>, RpcError> {
+        let value = self
+            .call_raw(
+                "gettxout",
+                &[json!(txid.to_string()), json!(vout), json!(include_mempool)],
+            )
+            .await?;
+        if value.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(serde_json::from_value(value)?))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Raw transaction RPCs
+    // -------------------------------------------------------------------------
+
+    /// Calls `getrawtransaction <txid> false` and returns the hex-encoded transaction.
+    pub async fn get_raw_transaction_hex(&self, txid: &Txid) -> Result<String, RpcError> {
+        self.call("getrawtransaction", &[json!(txid.to_string()), json!(false)])
+            .await
+    }
+
+    /// Calls `getrawtransaction <txid> false` and decodes the consensus [`Transaction`].
+    pub async fn get_raw_transaction(&self, txid: &Txid) -> Result<Transaction, RpcError> {
+        let hex_str = self.get_raw_transaction_hex(txid).await?;
+        let bytes = decode_hex(&hex_str)?;
+        Ok(deserialize(&bytes)?)
+    }
+
+    /// Calls `sendrawtransaction <hex> <allow_high_fees>` and returns the accepted [`Txid`].
+    pub async fn send_raw_transaction_hex(
+        &self,
+        tx_hex: &str,
+        allow_high_fees: bool,
+    ) -> Result<Txid, RpcError> {
+        self.call("sendrawtransaction", &[json!(tx_hex), json!(allow_high_fees)])
+            .await
+    }
+
+    /// Serializes `tx` and broadcasts it via `sendrawtransaction`.
+    pub async fn send_raw_transaction(
+        &self,
+        tx: &Transaction,
+        allow_high_fees: bool,
+    ) -> Result<Txid, RpcError> {
+        let tx_hex = encode_hex(&serialize(tx));
+        self.send_raw_transaction_hex(&tx_hex, allow_high_fees).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Mining & Regtest RPCs
+    // -------------------------------------------------------------------------
+
+    /// Calls `getmininginfo`.
+    pub async fn get_mining_info(&self) -> Result<MiningInfo, RpcError> {
+        self.call("getmininginfo", &[]).await
+    }
+
+    /// Calls `generate <nblocks>` (regtest/testing helper).
+    pub async fn generate(&self, nblocks: u32) -> Result<Vec<BlockHash>, RpcError> {
+        self.call("generate", &[json!(nblocks)]).await
+    }
+
+    /// Calls `generatetoaddress <nblocks> <address>`.
+    pub async fn generate_to_address(
+        &self,
+        nblocks: u32,
+        address: &str,
+    ) -> Result<Vec<BlockHash>, RpcError> {
+        self.call("generatetoaddress", &[json!(nblocks), json!(address)])
+            .await
+    }
+
+    /// Serializes `block` and submits it via `submitblock`.
+    ///
+    /// Returns `Ok(None)` on acceptance or `Ok(Some(reason))` if rejected by `firod`.
+    pub async fn submit_block(&self, block: &Block) -> Result<Option<String>, RpcError> {
+        let hex_str = encode_hex(&serialize(block));
+        let val = self.call_raw("submitblock", &[json!(hex_str)]).await?;
+        if val.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(serde_json::from_value(val)?))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Network RPCs
+    // -------------------------------------------------------------------------
+
+    /// Calls `getnetworkinfo`.
+    pub async fn get_network_info(&self) -> Result<NetworkInfo, RpcError> {
+        self.call("getnetworkinfo", &[]).await
+    }
+
+    /// Calls `getconnectioncount`.
+    pub async fn get_connection_count(&self) -> Result<u64, RpcError> {
+        self.call("getconnectioncount", &[]).await
+    }
+
+    /// Calls `getpeerinfo`.
+    pub async fn get_peer_info(&self) -> Result<Vec<PeerInfo>, RpcError> {
+        self.call("getpeerinfo", &[]).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Evolution / Masternode / LLMQ / Spork RPCs
+    // -------------------------------------------------------------------------
+
+    /// Calls `protx list <list_type> <detailed> [height]`.
+    pub async fn protx_list(
+        &self,
+        list_type: &str,
+        detailed: bool,
+        height: Option<u32>,
+    ) -> Result<Value, RpcError> {
+        let mut params = vec![json!("list"), json!(list_type), json!(detailed)];
+        if let Some(h) = height {
+            params.push(json!(h));
+        }
+        self.call_raw("protx", &params).await
+    }
+
+    /// Calls `protx info <pro_tx_hash>`.
+    pub async fn protx_info(&self, pro_tx_hash: &Txid) -> Result<Value, RpcError> {
+        self.call_raw("protx", &[json!("info"), json!(pro_tx_hash.to_string())])
+            .await
+    }
+
+    /// Calls `protx diff <base_height> <block_height>`.
+    pub async fn protx_diff(&self, base_height: u32, block_height: u32) -> Result<Value, RpcError> {
+        self.call_raw("protx", &[json!("diff"), json!(base_height), json!(block_height)])
+            .await
+    }
+
+    /// Calls `quorum list [count]`.
+    pub async fn quorum_list(&self, count: Option<u32>) -> Result<Value, RpcError> {
+        let mut params = vec![json!("list")];
+        if let Some(c) = count {
+            params.push(json!(c));
+        }
+        self.call_raw("quorum", &params).await
+    }
+
+    /// Calls `quorum info <llmq_type> <quorum_hash> [include_sk_share]`.
+    pub async fn quorum_info(
+        &self,
+        llmq_type: u8,
+        quorum_hash: &Uint256,
+        include_sk_share: bool,
+    ) -> Result<Value, RpcError> {
+        self.call_raw(
+            "quorum",
+            &[
+                json!("info"),
+                json!(llmq_type),
+                json!(quorum_hash.to_string()),
+                json!(include_sk_share),
+            ],
+        )
+        .await
+    }
+
+    /// Calls `quorum hasrecsig <llmq_type> <id> <msg_hash>`.
+    pub async fn quorum_has_recsig(
+        &self,
+        llmq_type: u8,
+        id: &Uint256,
+        msg_hash: &Uint256,
+    ) -> Result<bool, RpcError> {
+        self.call(
+            "quorum",
+            &[
+                json!("hasrecsig"),
+                json!(llmq_type),
+                json!(id.to_string()),
+                json!(msg_hash.to_string()),
+            ],
+        )
+        .await
+    }
+
+    /// Calls `spork show`.
+    pub async fn spork_show(&self) -> Result<Value, RpcError> {
+        self.call_raw("spork", &[json!("show")]).await
+    }
+
+    /// Calls `znode count`.
+    pub async fn znode_count(&self) -> Result<Value, RpcError> {
+        self.call_raw("znode", &[json!("count")]).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Spark & Spark Names RPCs
+    // -------------------------------------------------------------------------
+
+    /// Calls `getnewsparkaddress`.
+    pub async fn get_new_spark_address(&self) -> Result<String, RpcError> {
+        self.call("getnewsparkaddress", &[]).await
+    }
+
+    /// Calls `getsparkdefaultaddress`.
+    pub async fn get_spark_default_address(&self) -> Result<String, RpcError> {
+        self.call("getsparkdefaultaddress", &[]).await
+    }
+
+    /// Calls `getallsparkaddresses`.
+    pub async fn get_all_spark_addresses(&self) -> Result<Vec<String>, RpcError> {
+        self.call("getallsparkaddresses", &[]).await
+    }
+
+    /// Calls `getsparkbalance`.
+    pub async fn get_spark_balance(&self) -> Result<SparkBalance, RpcError> {
+        self.call("getsparkbalance", &[]).await
+    }
+
+    /// Calls `getsparkaddressbalance <address>`.
+    pub async fn get_spark_address_balance(&self, address: &str) -> Result<SparkBalance, RpcError> {
+        self.call("getsparkaddressbalance", &[json!(address)]).await
+    }
+
+    /// Calls `mintspark` with a map of `{ spark_address: amount_firo }`.
+    pub async fn mint_spark(&self, outputs: &[(&str, f64)]) -> Result<Value, RpcError> {
+        let mut map = serde_json::Map::with_capacity(outputs.len());
+        for (addr, amount) in outputs {
+            map.insert((*addr).to_string(), json!(amount));
+        }
+        self.call_raw("mintspark", &[Value::Object(map)]).await
+    }
+
+    /// Calls `spendspark` with recipient objects (`address`, `amount`, optional `memo`,
+    /// optional `subtractFeeFromAmount`).
+    pub async fn spend_spark(&self, recipients: &[SparkSpendRecipient]) -> Result<Value, RpcError> {
+        let mut map = serde_json::Map::with_capacity(recipients.len());
+        for r in recipients {
+            let mut entry = serde_json::Map::new();
+            entry.insert("amount".to_string(), json!(r.amount));
+            if let Some(memo) = &r.memo {
+                entry.insert("memo".to_string(), json!(memo));
+            }
+            if let Some(sub) = r.subtract_fee_from_amount {
+                entry.insert("subtractFeeFromAmount".to_string(), json!(sub));
+            }
+            map.insert(r.address.clone(), Value::Object(entry));
+        }
+        self.call_raw("spendspark", &[Value::Object(map)]).await
+    }
+
+    /// Calls `listsparkmints`.
+    pub async fn list_spark_mints(&self) -> Result<Value, RpcError> {
+        self.call_raw("listsparkmints", &[]).await
+    }
+
+    /// Calls `listunspentsparkmints`.
+    pub async fn list_unspent_spark_mints(&self) -> Result<Value, RpcError> {
+        self.call_raw("listunspentsparkmints", &[]).await
+    }
+
+    /// Calls `getsparkanonymityset <coin_group_id> [start_block_hash]` (mobile/light-wallet RPC).
+    pub async fn get_spark_anonymity_set(
+        &self,
+        coin_group_id: u32,
+        start_block_hash: Option<&BlockHash>,
+    ) -> Result<Value, RpcError> {
+        let mut params = vec![json!(coin_group_id.to_string())];
+        if let Some(hash) = start_block_hash {
+            params.push(json!(hash.to_string()));
+        }
+        self.call_raw("getsparkanonymityset", &params).await
+    }
+
+    /// Calls `getsparkanonymitysetmeta <coin_group_id>`.
+    pub async fn get_spark_anonymity_set_meta(&self, coin_group_id: u32) -> Result<Value, RpcError> {
+        self.call_raw("getsparkanonymitysetmeta", &[json!(coin_group_id.to_string())])
+            .await
+    }
+
+    /// Calls `getsparklatestcoinid`.
+    pub async fn get_spark_latest_coin_id(&self) -> Result<u32, RpcError> {
+        self.call("getsparklatestcoinid", &[]).await
+    }
+
+    /// Calls `getusedcoinstags [start_block_hash]`.
+    pub async fn get_used_coin_tags(
+        &self,
+        start_block_hash: Option<&BlockHash>,
+    ) -> Result<Value, RpcError> {
+        let params = match start_block_hash {
+            Some(hash) => vec![json!(hash.to_string())],
+            None => Vec::new(),
+        };
+        self.call_raw("getusedcoinstags", &params).await
+    }
+
+    /// Calls `getsparknamedata <name>`.
+    pub async fn get_spark_name_data(&self, name: &str) -> Result<SparkNameData, RpcError> {
+        self.call("getsparknamedata", &[json!(name)]).await
+    }
+
+    /// Calls `getsparknames`.
+    pub async fn get_spark_names(&self) -> Result<Vec<String>, RpcError> {
+        self.call("getsparknames", &[]).await
+    }
+
+    /// Calls `registersparkname <name> <spark_address> <valid_years> [additional_info]`.
+    pub async fn register_spark_name(
+        &self,
+        name: &str,
+        spark_address: &str,
+        valid_years: u32,
+        additional_info: Option<&str>,
+    ) -> Result<Value, RpcError> {
+        let mut params = vec![json!(name), json!(spark_address), json!(valid_years)];
+        if let Some(info) = additional_info {
+            params.push(json!(info));
+        }
+        self.call_raw("registersparkname", &params).await
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(s: &str) -> Result<Vec<u8>, RpcError> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return Err(RpcError::HexDecode("odd hex string length".to_string()));
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, RpcError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(RpcError::HexDecode(format!("invalid hex byte: 0x{b:02x}"))),
+    }
+}

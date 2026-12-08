@@ -26,13 +26,16 @@ crypto = ["dep:firo-crypto"]
 pow = ["dep:firo-pow"]
 spark = ["dep:firo-spark"]
 evo = ["dep:firo-evo"]
+p2p = ["std", "dep:firo-p2p"]
+rpc = ["std", "dep:firo-rpc"]
 serde = [
     "firo-hashes/serde",
     "firo-primitives/serde",
     "firo-crypto?/serde",
     "firo-evo?/serde",
+    "firo-p2p?/serde",
 ]
-full = ["std", "crypto", "pow", "spark", "evo", "serde"]
+full = ["std", "crypto", "pow", "spark", "evo", "p2p", "rpc", "serde"]
 
 [dependencies]
 firo-hashes.workspace = true
@@ -41,3 +44,5 @@ firo-crypto = { workspace = true, optional = true }
 firo-pow = { workspace = true, optional = true }
 firo-spark = { workspace = true, optional = true }
 firo-evo = { workspace = true, optional = true }
+firo-p2p = { workspace = true, optional = true }
+firo-rpc = { workspace = true, optional = true }

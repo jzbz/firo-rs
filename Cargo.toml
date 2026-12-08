@@ -7,6 +7,8 @@ members = [
     "crates/firo-pow",
     "crates/firo-spark",
     "crates/firo-evo",
+    "crates/firo-p2p",
+    "crates/firo-rpc",
     "crates/firo",
 ]
 
@@ -46,6 +48,8 @@ firo-crypto = { version = "0.1.0", path = "crates/firo-crypto", default-features
 firo-pow = { version = "0.1.0", path = "crates/firo-pow", default-features = false }
 firo-spark = { version = "0.1.0", path = "crates/firo-spark", default-features = false }
 firo-evo = { version = "0.1.0", path = "crates/firo-evo", default-features = false }
+firo-p2p = { version = "0.1.0", path = "crates/firo-p2p" }
+firo-rpc = { version = "0.1.0", path = "crates/firo-rpc" }
 
 sha2 = { version = "0.10", default-features = false }
 sha3 = { version = "0.10", default-features = false }
@@ -64,3 +68,7 @@ ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"
 ark-ec = { version = "0.5", default-features = false }
 ark-ff = { version = "0.5", default-features = false }
 ark-serialize = { version = "0.5", default-features = false }
+tokio = { version = "1.43", default-features = false, features = ["net", "io-util", "time", "rt", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2"] }
+serde_json = "1.0"
+base64 = "0.22"

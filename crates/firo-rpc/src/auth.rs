@@ -1,0 +1,75 @@
+//! Authentication mechanisms for `firod` JSON-RPC connections.
+
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use firo_primitives::Network;
+
+use crate::error::RpcError;
+
+/// Authentication credentials for a `firod` JSON-RPC endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcAuth {
+    /// No `Authorization` header (e.g. behind a reverse proxy or unauthenticated mock).
+    None,
+    /// HTTP Basic authentication using `rpcuser` and `rpcpassword`.
+    UserPass {
+        /// RPC username.
+        username: String,
+        /// RPC password.
+        password: String,
+    },
+    /// Cookie-file authentication reading `username:password` from `firod`'s `.cookie` file.
+    ///
+    /// The file is read on each request so daemon restarts that regenerate `.cookie` work
+    /// seamlessly without recreating the client.
+    CookieFile(PathBuf),
+}
+
+impl RpcAuth {
+    /// Convenience constructor for HTTP Basic `username`/`password` authentication.
+    pub fn user_pass(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self::UserPass {
+            username: username.into(),
+            password: password.into(),
+        }
+    }
+
+    /// Convenience constructor for `.cookie` file authentication.
+    pub fn cookie_file(path: impl Into<PathBuf>) -> Self {
+        Self::CookieFile(path.into())
+    }
+
+    /// Resolves the HTTP `Authorization` header value (`"Basic ..."`), if any.
+    pub fn authorization_header(&self) -> Result<Option<String>, RpcError> {
+        match self {
+            Self::None => Ok(None),
+            Self::UserPass { username, password } => {
+                let raw = format!("{username}:{password}");
+                Ok(Some(format!("Basic {}", STANDARD.encode(raw.as_bytes()))))
+            }
+            Self::CookieFile(path) => {
+                let contents = std::fs::read_to_string(path).map_err(RpcError::CookieIo)?;
+                let trimmed = contents.trim();
+                if !trimmed.contains(':') {
+                    return Err(RpcError::InvalidCookieFormat);
+                }
+                Ok(Some(format!(
+                    "Basic {}",
+                    STANDARD.encode(trimmed.as_bytes())
+                )))
+            }
+        }
+    }
+}
+
+/// Computes the conventional `firod` `.cookie` file path inside `data_dir` for `network`.
+pub fn default_cookie_path(data_dir: &Path, network: Network) -> PathBuf {
+    match network {
+        Network::Mainnet => data_dir.join(".cookie"),
+        Network::Testnet => data_dir.join("testnet3").join(".cookie"),
+        Network::Devnet => data_dir.join("devnet").join(".cookie"),
+        Network::Regtest => data_dir.join("regtest").join(".cookie"),
+    }
+}

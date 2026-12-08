@@ -9,9 +9,13 @@ pub use firo_crypto as crypto;
 #[cfg(feature = "evo")]
 pub use firo_evo as evo;
 pub use firo_hashes as hashes;
+#[cfg(feature = "p2p")]
+pub use firo_p2p as p2p;
 #[cfg(feature = "pow")]
 pub use firo_pow as pow;
 pub use firo_primitives as primitives;
+#[cfg(feature = "rpc")]
+pub use firo_rpc as rpc;
 #[cfg(feature = "spark")]
 pub use firo_spark as spark;
 

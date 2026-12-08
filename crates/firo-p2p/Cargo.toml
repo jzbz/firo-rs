@@ -1,0 +1,34 @@
+[package]
+name = "firo-p2p"
+description = "Firo P2P wire protocol framing, messages (including Evo/LLMQ/Dandelion), and async peer client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["cryptography::cryptocurrencies", "network-programming"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+serde = [
+    "dep:serde",
+    "firo-hashes/serde",
+    "firo-primitives/serde",
+    "firo-crypto/serde",
+    "firo-evo/serde",
+]
+
+[dependencies]
+firo-hashes = { workspace = true, features = ["std"] }
+firo-primitives = { workspace = true, features = ["std"] }
+firo-crypto = { workspace = true, features = ["std"] }
+firo-evo = { workspace = true, features = ["std"] }
+tokio.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
