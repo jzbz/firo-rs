@@ -6,6 +6,8 @@
 
 #[cfg(feature = "crypto")]
 pub use firo_crypto as crypto;
+#[cfg(feature = "evo")]
+pub use firo_evo as evo;
 pub use firo_hashes as hashes;
 #[cfg(feature = "pow")]
 pub use firo_pow as pow;

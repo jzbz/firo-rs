@@ -1,0 +1,49 @@
+//! Error types for `firo-evo`.
+
+use core::fmt;
+
+use firo_crypto::CryptoError;
+use firo_primitives::EncodeError;
+
+/// Unified error type for Firo Evolution / LLMQ operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvoError {
+    /// Wire serialization or deserialization error.
+    Encode(EncodeError),
+    /// Cryptographic signature or key validation error.
+    Crypto(CryptoError),
+    /// Invalid special transaction payload or signature.
+    InvalidPayload(&'static str),
+    /// Invalid Deterministic Masternode List or diff.
+    InvalidMnList(&'static str),
+    /// Invalid LLMQ quorum commitment, ChainLock, or InstantSend lock.
+    InvalidLlmq(&'static str),
+}
+
+impl From<EncodeError> for EvoError {
+    #[inline]
+    fn from(e: EncodeError) -> Self {
+        Self::Encode(e)
+    }
+}
+
+impl From<CryptoError> for EvoError {
+    #[inline]
+    fn from(e: CryptoError) -> Self {
+        Self::Crypto(e)
+    }
+}
+
+impl fmt::Display for EvoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Encode(e) => write!(f, "Evo encoding error: {e}"),
+            Self::Crypto(e) => write!(f, "Evo crypto error: {e}"),
+            Self::InvalidPayload(msg) => write!(f, "invalid Evo payload: {msg}"),
+            Self::InvalidMnList(msg) => write!(f, "invalid Masternode list: {msg}"),
+            Self::InvalidLlmq(msg) => write!(f, "invalid LLMQ object: {msg}"),
+        }
+    }
+}
+
+impl core::error::Error for EvoError {}

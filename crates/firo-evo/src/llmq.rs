@@ -1,0 +1,454 @@
+//! Long Living Masternode Quorums (LLMQ): quorum commitments (`CFinalCommitment`),
+//! ChainLocks (`CChainLockSig`), and InstantSend locks (`CInstantSendLock`).
+//!
+//! Matches `src/llmq/quorums_commitment.h`, `quorums_chainlocks.h`,
+//! `quorums_instantsend.h`, and `quorums_utils.cpp` in `firoorg/firo`.
+
+use alloc::vec::Vec;
+
+use firo_crypto::{BLS_PUBLIC_KEY_SIZE, BLS_SIGNATURE_SIZE, BlsPublicKey, BlsScheme, BlsSignature};
+use firo_hashes::{BlockHash, Sha256dEngine, Txid, Uint256};
+use firo_primitives::OutPoint;
+use firo_primitives::encoding::{
+    Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_bytes, encode_vec,
+};
+
+use crate::error::EvoError;
+use crate::service::DynBitSet;
+
+/// LLMQ quorum type identifier (`Consensus::LLMQType` in `src/consensus/params.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum LlmqType {
+    /// 50 members, 30 (60%) threshold (`LLMQ_50_60 = 1`).
+    Llmq50_60,
+    /// 400 members, 240 (60%) threshold (`LLMQ_400_60 = 2`).
+    Llmq400_60,
+    /// 400 members, 340 (85%) threshold (`LLMQ_400_85 = 3`).
+    Llmq400_85,
+    /// 10 members, 7 (70%) threshold — testnet (`LLMQ_10_70 = 4`).
+    Llmq10_70,
+    /// 5 members, 3 (60%) threshold — regtest/testing (`LLMQ_5_60 = 100`).
+    Llmq5_60,
+    /// No / sentinel LLMQ type (`LLMQ_NONE = 0xff`).
+    None,
+    /// Any other raw quorum type byte.
+    Unknown(u8),
+}
+
+impl LlmqType {
+    /// Converts a raw wire byte into an [`LlmqType`].
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Llmq50_60,
+            2 => Self::Llmq400_60,
+            3 => Self::Llmq400_85,
+            4 => Self::Llmq10_70,
+            100 => Self::Llmq5_60,
+            0xff => Self::None,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Converts this [`LlmqType`] back to its raw wire byte.
+    #[inline]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Llmq50_60 => 1,
+            Self::Llmq400_60 => 2,
+            Self::Llmq400_85 => 3,
+            Self::Llmq10_70 => 4,
+            Self::Llmq5_60 => 100,
+            Self::None => 0xff,
+            Self::Unknown(v) => v,
+        }
+    }
+}
+
+/// Computes `CLLMQUtils::BuildCommitmentHash` (`SHA256d` of quorum commitment fields).
+pub fn build_commitment_hash(
+    llmq_type: LlmqType,
+    quorum_hash: &BlockHash,
+    valid_members: &DynBitSet,
+    quorum_public_key: &[u8; BLS_PUBLIC_KEY_SIZE],
+    quorum_vvec_hash: &Uint256,
+) -> Uint256 {
+    let mut engine = Sha256dEngine::new();
+    let _ = llmq_type.to_u8().consensus_encode(&mut engine);
+    let _ = quorum_hash.consensus_encode(&mut engine);
+    let _ = valid_members.consensus_encode(&mut engine);
+    let _ = quorum_public_key.consensus_encode(&mut engine);
+    let _ = quorum_vvec_hash.consensus_encode(&mut engine);
+    Uint256::from(engine.finalize())
+}
+
+/// Computes `CLLMQUtils::BuildSignHash` (`SHA256d(llmq_type || quorum_hash || request_id || msg_hash)`).
+pub fn build_sign_hash(
+    llmq_type: LlmqType,
+    quorum_hash: &BlockHash,
+    request_id: &Uint256,
+    msg_hash: &Uint256,
+) -> Uint256 {
+    let mut engine = Sha256dEngine::new();
+    let _ = llmq_type.to_u8().consensus_encode(&mut engine);
+    let _ = quorum_hash.consensus_encode(&mut engine);
+    let _ = request_id.consensus_encode(&mut engine);
+    let _ = msg_hash.consensus_encode(&mut engine);
+    Uint256::from(engine.finalize())
+}
+
+/// Finalized LLMQ DKG commitment (`llmq::CFinalCommitment`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinalCommitment {
+    /// Commitment format version (`CURRENT_VERSION = 1`).
+    pub version: u16,
+    /// LLMQ type identifier.
+    pub llmq_type: LlmqType,
+    /// Block hash of the quorum's base DKG block (`quorumHash`).
+    pub quorum_hash: BlockHash,
+    /// Bitset indicating which quorum members contributed to `members_sig`.
+    pub signers: DynBitSet,
+    /// Bitset indicating which quorum members are valid.
+    pub valid_members: DynBitSet,
+    /// 48-byte BLS12-381 threshold quorum public key.
+    pub quorum_public_key: [u8; BLS_PUBLIC_KEY_SIZE],
+    /// Hash of the quorum's DKG verification vector (`quorumVvecHash`).
+    pub quorum_vvec_hash: Uint256,
+    /// 96-byte recovered threshold signature over `commitment_hash()`.
+    pub quorum_sig: [u8; BLS_SIGNATURE_SIZE],
+    /// 96-byte aggregated member signature over `commitment_hash()`.
+    pub members_sig: [u8; BLS_SIGNATURE_SIZE],
+}
+
+impl FinalCommitment {
+    /// Current `CFinalCommitment` version (`1`).
+    pub const CURRENT_VERSION: u16 = 1;
+
+    /// Computes the commitment hash signed by `quorum_sig` and `members_sig`.
+    pub fn commitment_hash(&self) -> Uint256 {
+        build_commitment_hash(
+            self.llmq_type,
+            &self.quorum_hash,
+            &self.valid_members,
+            &self.quorum_public_key,
+            &self.quorum_vvec_hash,
+        )
+    }
+
+    /// Returns `true` if this is a null (failed DKG) commitment.
+    pub fn is_null(&self) -> bool {
+        self.signers.count_ones() == 0
+            && self.valid_members.count_ones() == 0
+            && self.quorum_vvec_hash.is_zero()
+    }
+
+    /// Verifies `quorum_sig` against `quorum_public_key` under `scheme`.
+    pub fn verify_quorum_signature(&self, scheme: BlsScheme) -> Result<bool, EvoError> {
+        let pk = BlsPublicKey::from_bytes(&self.quorum_public_key, scheme)?;
+        let sig = BlsSignature::from_bytes(&self.quorum_sig, scheme)?;
+        let hash = self.commitment_hash();
+        Ok(sig.verify(&pk, hash.as_bytes(), scheme)?)
+    }
+
+    /// Verifies `members_sig` against the aggregated BLS public keys of all members
+    /// whose bit is set in `self.signers`.
+    pub fn verify_members_signature(
+        &self,
+        member_pubkeys: &[BlsPublicKey],
+        scheme: BlsScheme,
+    ) -> Result<bool, EvoError> {
+        if member_pubkeys.len() != self.signers.len() {
+            return Err(EvoError::InvalidLlmq(
+                "member_pubkeys length does not match signers bitset",
+            ));
+        }
+        let signing_pks: Vec<BlsPublicKey> = member_pubkeys
+            .iter()
+            .zip(self.signers.0.iter())
+            .filter_map(|(&pk, &signed)| signed.then_some(pk))
+            .collect();
+        if signing_pks.is_empty() {
+            return Ok(false);
+        }
+        let agg_pk = BlsPublicKey::aggregate(&signing_pks);
+        let sig = BlsSignature::from_bytes(&self.members_sig, scheme)?;
+        let hash = self.commitment_hash();
+        Ok(sig.verify(&agg_pk, hash.as_bytes(), scheme)?)
+    }
+}
+
+impl Encodable for FinalCommitment {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = self.version.consensus_encode(writer)?;
+        n += self.llmq_type.to_u8().consensus_encode(writer)?;
+        n += self.quorum_hash.consensus_encode(writer)?;
+        n += self.signers.consensus_encode(writer)?;
+        n += self.valid_members.consensus_encode(writer)?;
+        n += self.quorum_public_key.consensus_encode(writer)?;
+        n += self.quorum_vvec_hash.consensus_encode(writer)?;
+        n += self.quorum_sig.consensus_encode(writer)?;
+        n += self.members_sig.consensus_encode(writer)?;
+        Ok(n)
+    }
+}
+
+impl Decodable for FinalCommitment {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        Ok(Self {
+            version: u16::consensus_decode(reader)?,
+            llmq_type: LlmqType::from_u8(u8::consensus_decode(reader)?),
+            quorum_hash: BlockHash::consensus_decode(reader)?,
+            signers: DynBitSet::consensus_decode(reader)?,
+            valid_members: DynBitSet::consensus_decode(reader)?,
+            quorum_public_key: <[u8; BLS_PUBLIC_KEY_SIZE]>::consensus_decode(reader)?,
+            quorum_vvec_hash: Uint256::consensus_decode(reader)?,
+            quorum_sig: <[u8; BLS_SIGNATURE_SIZE]>::consensus_decode(reader)?,
+            members_sig: <[u8; BLS_SIGNATURE_SIZE]>::consensus_decode(reader)?,
+        })
+    }
+}
+
+/// Quorum Commitment special transaction payload (`CFinalCommitmentTxPayload`, `TxType::QuorumCommitment = 6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuorumCommitmentTx {
+    /// Payload version (`CURRENT_VERSION = 1`).
+    pub version: u16,
+    /// Block height in which this commitment is mined (`nHeight`).
+    pub height: u32,
+    /// Finalized LLMQ commitment.
+    pub commitment: FinalCommitment,
+}
+
+impl QuorumCommitmentTx {
+    /// Current `CFinalCommitmentTxPayload` version (`1`).
+    pub const CURRENT_VERSION: u16 = 1;
+}
+
+impl Encodable for QuorumCommitmentTx {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = self.version.consensus_encode(writer)?;
+        n += self.height.consensus_encode(writer)?;
+        n += self.commitment.consensus_encode(writer)?;
+        Ok(n)
+    }
+}
+
+impl Decodable for QuorumCommitmentTx {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        Ok(Self {
+            version: u16::consensus_decode(reader)?,
+            height: u32::consensus_decode(reader)?,
+            commitment: FinalCommitment::consensus_decode(reader)?,
+        })
+    }
+}
+
+/// ChainLock signature message (`llmq::CChainLockSig`, P2P command `"clsig"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainLockSig {
+    /// Locked block height (`nHeight`).
+    pub height: i32,
+    /// Locked block hash (`blockHash`).
+    pub block_hash: BlockHash,
+    /// 96-byte recovered LLMQ threshold BLS12-381 signature.
+    pub sig: [u8; BLS_SIGNATURE_SIZE],
+}
+
+impl ChainLockSig {
+    /// Computes the ChainLock signing request ID: `SHA256d("clsig" || height)`.
+    pub fn request_id(&self) -> Uint256 {
+        let mut engine = Sha256dEngine::new();
+        let _ = encode_bytes(b"clsig", &mut engine);
+        let _ = self.height.consensus_encode(&mut engine);
+        Uint256::from(engine.finalize())
+    }
+
+    /// Computes the 32-byte BLS signing hash for this ChainLock under `(llmq_type, quorum_hash)`.
+    pub fn sign_hash(&self, llmq_type: LlmqType, quorum_hash: &BlockHash) -> Uint256 {
+        let req_id = self.request_id();
+        let msg_hash = Uint256::from_bytes(*self.block_hash.as_bytes());
+        build_sign_hash(llmq_type, quorum_hash, &req_id, &msg_hash)
+    }
+
+    /// Verifies this ChainLock signature against the active signing quorum's public key.
+    pub fn verify(
+        &self,
+        llmq_type: LlmqType,
+        quorum_hash: &BlockHash,
+        quorum_pubkey: &BlsPublicKey,
+        scheme: BlsScheme,
+    ) -> Result<bool, EvoError> {
+        let sig = BlsSignature::from_bytes(&self.sig, scheme)?;
+        let hash = self.sign_hash(llmq_type, quorum_hash);
+        Ok(sig.verify(quorum_pubkey, hash.as_bytes(), scheme)?)
+    }
+}
+
+impl Encodable for ChainLockSig {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = self.height.consensus_encode(writer)?;
+        n += self.block_hash.consensus_encode(writer)?;
+        n += self.sig.consensus_encode(writer)?;
+        Ok(n)
+    }
+}
+
+impl Decodable for ChainLockSig {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        Ok(Self {
+            height: i32::consensus_decode(reader)?,
+            block_hash: BlockHash::consensus_decode(reader)?,
+            sig: <[u8; BLS_SIGNATURE_SIZE]>::consensus_decode(reader)?,
+        })
+    }
+}
+
+/// InstantSend lock message (`llmq::CInstantSendLock`, P2P command `"islock"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstantSendLock {
+    /// Locked transaction inputs (`inputs`).
+    pub inputs: Vec<OutPoint>,
+    /// Locked transaction ID (`txid`).
+    pub txid: Txid,
+    /// 96-byte recovered LLMQ threshold BLS12-381 signature.
+    pub sig: [u8; BLS_SIGNATURE_SIZE],
+}
+
+impl InstantSendLock {
+    /// Computes the InstantSend signing request ID: `SHA256d("islock" || inputs)`.
+    pub fn request_id(&self) -> Uint256 {
+        let mut engine = Sha256dEngine::new();
+        let _ = encode_bytes(b"islock", &mut engine);
+        let _ = encode_vec(&self.inputs, &mut engine);
+        Uint256::from(engine.finalize())
+    }
+
+    /// Computes the 32-byte BLS signing hash for this InstantSend lock.
+    pub fn sign_hash(&self, llmq_type: LlmqType, quorum_hash: &BlockHash) -> Uint256 {
+        let req_id = self.request_id();
+        let msg_hash = Uint256::from_bytes(*self.txid.as_bytes());
+        build_sign_hash(llmq_type, quorum_hash, &req_id, &msg_hash)
+    }
+
+    /// Verifies this InstantSend lock signature against the active signing quorum's public key.
+    pub fn verify(
+        &self,
+        llmq_type: LlmqType,
+        quorum_hash: &BlockHash,
+        quorum_pubkey: &BlsPublicKey,
+        scheme: BlsScheme,
+    ) -> Result<bool, EvoError> {
+        let sig = BlsSignature::from_bytes(&self.sig, scheme)?;
+        let hash = self.sign_hash(llmq_type, quorum_hash);
+        Ok(sig.verify(quorum_pubkey, hash.as_bytes(), scheme)?)
+    }
+}
+
+impl Encodable for InstantSendLock {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = encode_vec(&self.inputs, writer)?;
+        n += self.txid.consensus_encode(writer)?;
+        n += self.sig.consensus_encode(writer)?;
+        Ok(n)
+    }
+}
+
+impl Decodable for InstantSendLock {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        Ok(Self {
+            inputs: decode_vec(reader)?,
+            txid: Txid::consensus_decode(reader)?,
+            sig: <[u8; BLS_SIGNATURE_SIZE]>::consensus_decode(reader)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use firo_crypto::BlsSecretKey;
+    use firo_primitives::{deserialize, serialize};
+
+    use super::*;
+
+    #[test]
+    fn quorum_commitment_chainlock_and_instantsend_verify() {
+        let quorum_sk = BlsSecretKey::from_bytes([0x55; 32]).unwrap();
+        let quorum_pk = quorum_sk.public_key();
+        let m1_sk = BlsSecretKey::from_bytes([0x11; 32]).unwrap();
+        let m2_sk = BlsSecretKey::from_bytes([0x22; 32]).unwrap();
+        let m3_sk = BlsSecretKey::from_bytes([0x33; 32]).unwrap();
+
+        let quorum_hash = BlockHash::from_bytes([0xab; 32]);
+        let mut fc = FinalCommitment {
+            version: FinalCommitment::CURRENT_VERSION,
+            llmq_type: LlmqType::Llmq50_60,
+            quorum_hash,
+            signers: DynBitSet::new(vec![true, false, true]),
+            valid_members: DynBitSet::new(vec![true, true, true]),
+            quorum_public_key: quorum_pk.to_bytes(BlsScheme::Legacy),
+            quorum_vvec_hash: Uint256::from_bytes([0xcd; 32]),
+            quorum_sig: [0u8; 96],
+            members_sig: [0u8; 96],
+        };
+
+        let chash = fc.commitment_hash();
+        fc.quorum_sig = quorum_sk
+            .sign(chash.as_bytes(), BlsScheme::Legacy)
+            .unwrap()
+            .to_bytes(BlsScheme::Legacy);
+        let s1 = m1_sk.sign(chash.as_bytes(), BlsScheme::Legacy).unwrap();
+        let s3 = m3_sk.sign(chash.as_bytes(), BlsScheme::Legacy).unwrap();
+        fc.members_sig = BlsSignature::aggregate(&[s1, s3]).to_bytes(BlsScheme::Legacy);
+
+        assert!(fc.verify_quorum_signature(BlsScheme::Legacy).unwrap());
+        assert!(
+            fc.verify_members_signature(
+                &[m1_sk.public_key(), m2_sk.public_key(), m3_sk.public_key()],
+                BlsScheme::Legacy,
+            )
+            .unwrap()
+        );
+        assert_eq!(deserialize::<FinalCommitment>(&serialize(&fc)).unwrap(), fc);
+
+        // ChainLock
+        let mut cl = ChainLockSig {
+            height: 900_000,
+            block_hash: BlockHash::from_bytes([0x99; 32]),
+            sig: [0u8; 96],
+        };
+        let cl_hash = cl.sign_hash(LlmqType::Llmq50_60, &quorum_hash);
+        cl.sig = quorum_sk
+            .sign(cl_hash.as_bytes(), BlsScheme::Legacy)
+            .unwrap()
+            .to_bytes(BlsScheme::Legacy);
+        assert!(
+            cl.verify(LlmqType::Llmq50_60, &quorum_hash, &quorum_pk, BlsScheme::Legacy)
+                .unwrap()
+        );
+        assert_eq!(deserialize::<ChainLockSig>(&serialize(&cl)).unwrap(), cl);
+
+        // InstantSendLock
+        let mut islock = InstantSendLock {
+            inputs: vec![OutPoint::new(Txid::from_bytes([0x07; 32]), 1)],
+            txid: Txid::from_bytes([0x08; 32]),
+            sig: [0u8; 96],
+        };
+        let is_hash = islock.sign_hash(LlmqType::Llmq50_60, &quorum_hash);
+        islock.sig = quorum_sk
+            .sign(is_hash.as_bytes(), BlsScheme::Legacy)
+            .unwrap()
+            .to_bytes(BlsScheme::Legacy);
+        assert!(
+            islock
+                .verify(LlmqType::Llmq50_60, &quorum_hash, &quorum_pk, BlsScheme::Legacy)
+                .unwrap()
+        );
+        assert_eq!(
+            deserialize::<InstantSendLock>(&serialize(&islock)).unwrap(),
+            islock
+        );
+    }
+}

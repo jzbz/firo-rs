@@ -6,6 +6,7 @@ members = [
     "crates/firo-crypto",
     "crates/firo-pow",
     "crates/firo-spark",
+    "crates/firo-evo",
     "crates/firo",
 ]
 
@@ -44,6 +45,7 @@ firo-primitives = { version = "0.1.0", path = "crates/firo-primitives", default-
 firo-crypto = { version = "0.1.0", path = "crates/firo-crypto", default-features = false }
 firo-pow = { version = "0.1.0", path = "crates/firo-pow", default-features = false }
 firo-spark = { version = "0.1.0", path = "crates/firo-spark", default-features = false }
+firo-evo = { version = "0.1.0", path = "crates/firo-evo", default-features = false }
 
 sha2 = { version = "0.10", default-features = false }
 sha3 = { version = "0.10", default-features = false }
