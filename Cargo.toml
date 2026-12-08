@@ -9,6 +9,7 @@ members = [
     "crates/firo-evo",
     "crates/firo-p2p",
     "crates/firo-rpc",
+    "crates/firo-wallet",
     "crates/firo",
 ]
 
@@ -50,6 +51,7 @@ firo-spark = { version = "0.1.0", path = "crates/firo-spark", default-features =
 firo-evo = { version = "0.1.0", path = "crates/firo-evo", default-features = false }
 firo-p2p = { version = "0.1.0", path = "crates/firo-p2p" }
 firo-rpc = { version = "0.1.0", path = "crates/firo-rpc" }
+firo-wallet = { version = "0.1.0", path = "crates/firo-wallet" }
 
 sha2 = { version = "0.10", default-features = false }
 sha3 = { version = "0.10", default-features = false }

@@ -1,0 +1,252 @@
+//! Blockchain and transaction scanner for transparent UTXOs and Spark privacy coins.
+
+use firo_hashes::PubkeyHash;
+use firo_primitives::encoding::{encode_vec, serialize};
+use firo_primitives::{Block, Opcode, OutPoint, Transaction, TxType};
+use firo_spark::{
+    Coin, FullViewKey, IncomingViewKey, MintTransaction, Params, SparkPoint, SpendTransaction,
+    SpendTransactionVersion,
+};
+
+use crate::builder::mint_serial_context;
+use crate::error::WalletError;
+use crate::store::{SparkCoinRecord, TransparentUtxo, WalletStore};
+
+/// Summary of wallet-relevant events discovered while scanning a transaction or block.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    /// Number of newly received transparent UTXOs detected.
+    pub transparent_received: usize,
+    /// Number of previously tracked transparent UTXOs marked spent.
+    pub transparent_spent: usize,
+    /// Number of newly received Spark coins (`OP_SPARKMINT` or `OP_SPARKSMINT`) recovered.
+    pub spark_received: usize,
+    /// Number of previously tracked Spark coins marked spent via linking tags.
+    pub spark_spent: usize,
+}
+
+impl ScanReport {
+    /// Accumulates counts from another [`ScanReport`].
+    pub fn merge(&mut self, other: &Self) {
+        self.transparent_received += other.transparent_received;
+        self.transparent_spent += other.transparent_spent;
+        self.spark_received += other.spark_received;
+        self.spark_spent += other.spark_spent;
+    }
+
+    /// Returns `true` if any wallet-relevant event occurred.
+    pub const fn is_relevant(&self) -> bool {
+        self.transparent_received > 0
+            || self.transparent_spent > 0
+            || self.spark_received > 0
+            || self.spark_spent > 0
+    }
+}
+
+/// Extracts spent Spark linking tags `T` from a `TxType::Spark` or `TxType::SparkV2` transaction.
+pub fn extract_spark_spend_tags(
+    tx: &Transaction,
+    params: &Params,
+) -> Result<Vec<SparkPoint>, WalletError> {
+    let version = match tx.tx_type {
+        TxType::Spark => SpendTransactionVersion::V1,
+        TxType::SparkV2 => SpendTransactionVersion::V2,
+        _ => return Ok(Vec::new()),
+    };
+    let expected_outputs = tx
+        .outputs
+        .iter()
+        .filter(|o| o.script_pubkey.as_bytes().first() == Some(&Opcode::OP_SPARKSMINT.to_u8()))
+        .count();
+    let mut cursor = tx.extra_payload.as_slice();
+    let spend = SpendTransaction::decode_payload(&mut cursor, params, version, expected_outputs)?;
+    Ok(spend.tags)
+}
+
+/// Computes the exact Firo Core `serial_context` for any Spark-bearing transaction
+/// (matching `getSerialContext` in `src/spark/state.cpp`):
+/// - For `TxType::Spark` / `TxType::SparkV2`: `encode_vec(&spend.tags)`
+/// - For `OP_SPARKMINT` transactions: concatenated unsigned `TxIn`s
+pub fn transaction_serial_context(
+    tx: &Transaction,
+    params: &Params,
+) -> Result<Vec<u8>, WalletError> {
+    match tx.tx_type {
+        TxType::Spark | TxType::SparkV2 => {
+            let tags = extract_spark_spend_tags(tx, params)?;
+            let mut buf = Vec::new();
+            encode_vec(&tags, &mut buf)?;
+            Ok(buf)
+        }
+        _ => Ok(mint_serial_context(&tx.inputs)),
+    }
+}
+
+/// Extracts all Spark coins (`(vout, Coin)`) carried in `OP_SPARKMINT` or `OP_SPARKSMINT`
+/// outputs of `tx`, attaching each coin's consensus `serial_context`.
+pub fn extract_spark_coins(
+    tx: &Transaction,
+    params: &Params,
+) -> Result<Vec<(u32, Coin)>, WalletError> {
+    let mut mint_indices = Vec::new();
+    let mut mint_streams = Vec::new();
+    let mut spend_coins = Vec::new();
+
+    for (vout, out) in tx.outputs.iter().enumerate() {
+        let bytes = out.script_pubkey.as_bytes();
+        let Some(&first) = bytes.first() else {
+            continue;
+        };
+        if first == Opcode::OP_SPARKMINT.to_u8() {
+            mint_indices.push(vout as u32);
+            mint_streams.push(&bytes[1..]);
+        } else if first == Opcode::OP_SPARKSMINT.to_u8()
+            && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2)
+        {
+            let mut cursor = &bytes[1..];
+            if let Ok(coin) = Coin::decode_with_memo_bytes(&mut cursor, params.memo_bytes) {
+                spend_coins.push((vout as u32, coin));
+            }
+        }
+    }
+
+    if mint_streams.is_empty() && spend_coins.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let serial_context = transaction_serial_context(tx, params)?;
+    let mut result = Vec::with_capacity(mint_streams.len() + spend_coins.len());
+
+    if !mint_streams.is_empty() {
+        if let Ok(mint_tx) = MintTransaction::deserialize_coin_streams(&mint_streams, params.memo_bytes)
+        {
+            for (vout, mut coin) in mint_indices.into_iter().zip(mint_tx.coins) {
+                coin.serial_context.clone_from(&serial_context);
+                result.push((vout, coin));
+            }
+        }
+    }
+
+    for (vout, mut coin) in spend_coins {
+        coin.serial_context.clone_from(&serial_context);
+        result.push((vout, coin));
+    }
+
+    Ok(result)
+}
+
+/// Scans a single [`Transaction`] for transparent and Spark wallet activity, updating `store`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_transaction<S: WalletStore>(
+    tx: &Transaction,
+    height: Option<u32>,
+    cover_set_id: u64,
+    params: &Params,
+    fvk: &FullViewKey,
+    ivk: &IncomingViewKey,
+    store: &mut S,
+) -> Result<ScanReport, WalletError> {
+    let mut report = ScanReport::default();
+    let txid = tx.txid();
+
+    // 1. Mark any spent transparent UTXOs.
+    for inp in &tx.inputs {
+        if !inp.previous_output.is_null() && store.mark_utxo_spent(&inp.previous_output)? {
+            report.transparent_spent += 1;
+        }
+    }
+
+    // 2. Mark any spent Spark coins via linking tags in Spark spend transactions.
+    if matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
+        for tag in extract_spark_spend_tags(tx, params)? {
+            if store.mark_spark_tag_spent(&tag.to_bytes())? {
+                report.spark_spent += 1;
+            }
+        }
+    }
+
+    // 3. Detect incoming transparent P2PKH (and Exchange-prefixed P2PKH) outputs belonging to us.
+    for (vout, out) in tx.outputs.iter().enumerate() {
+        let pkh = out.script_pubkey.p2pkh_pubkey_hash().or_else(|| {
+            // Exchange script: OP_EXCHANGEADDR (0xe0) + 25-byte P2PKH
+            let b = out.script_pubkey.as_bytes();
+            if b.len() == 26
+                && b[0] == Opcode::OP_EXCHANGEADDR.to_u8()
+                && b[1] == Opcode::OP_DUP.to_u8()
+                && b[2] == Opcode::OP_HASH160.to_u8()
+                && b[3] == 20
+                && b[24] == Opcode::OP_EQUALVERIFY.to_u8()
+                && b[25] == Opcode::OP_CHECKSIG.to_u8()
+            {
+                let mut arr = [0u8; 20];
+                arr.copy_from_slice(&b[4..24]);
+                Some(PubkeyHash::from_bytes(arr))
+            } else {
+                None
+            }
+        });
+
+        if let Some(pkh) = pkh {
+            if let Some(tracked) = store.find_address_by_pkh(&pkh) {
+                store.upsert_utxo(TransparentUtxo {
+                    outpoint: OutPoint::new(txid, vout as u32),
+                    value: out.value,
+                    script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
+                    height,
+                    spent: false,
+                    derivation: Some((tracked.change, tracked.index)),
+                })?;
+                report.transparent_received += 1;
+            }
+        }
+    }
+
+    // 4. Identify and recover any Spark coins (`OP_SPARKMINT` and `OP_SPARKSMINT`) belonging to us.
+    for (vout, coin) in extract_spark_coins(tx, params)? {
+        if let Ok(identified) = coin.identify(params, ivk) {
+            let recovered = coin.recover(params, fvk, &identified)?;
+            let coin_bytes = serialize(&coin);
+            let record = SparkCoinRecord {
+                coin_bytes,
+                coin_hash: coin.hash(),
+                txid,
+                vout,
+                cover_set_id,
+                height,
+                diversifier: identified.i,
+                value: identified.v,
+                k_bytes: identified.k.to_bytes(),
+                memo: identified.memo,
+                serial_bytes: recovered.s.to_bytes(),
+                tag_bytes: recovered.tag.to_bytes().to_vec(),
+                spent: false,
+            };
+            store.upsert_spark_coin(record)?;
+            report.spark_received += 1;
+        }
+    }
+
+    Ok(report)
+}
+
+/// Scans every transaction in `block` at `height`, updating `store` and advancing `synced_height`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_block<S: WalletStore>(
+    block: &Block,
+    height: u32,
+    cover_set_id: u64,
+    params: &Params,
+    fvk: &FullViewKey,
+    ivk: &IncomingViewKey,
+    store: &mut S,
+) -> Result<ScanReport, WalletError> {
+    let mut total = ScanReport::default();
+    for tx in &block.transactions {
+        let r = scan_transaction(tx, Some(height), cover_set_id, params, fvk, ivk, store)?;
+        total.merge(&r);
+    }
+    if height > store.synced_height() {
+        store.set_synced_height(height)?;
+    }
+    Ok(total)
+}

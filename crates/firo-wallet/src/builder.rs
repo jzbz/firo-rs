@@ -1,0 +1,574 @@
+//! Coin selection and transaction builders for transparent P2PKH, Spark Mint (`OP_SPARKMINT`),
+//! and Spark Spend V1/V2 (`OP_SPARKSPEND` + `OP_SPARKSMINT`) transactions.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use firo_crypto::sighash::{SighashType, legacy_sighash};
+use firo_hashes::Uint256;
+use firo_primitives::encoding::{Encodable, serialize};
+use firo_primitives::{
+    Amount, FeeRate, Opcode, OutPoint, ScriptBuf, Transaction, TransparentAddress, TxIn, TxOut,
+    TxType,
+};
+use firo_spark::{
+    Coin, CoverSetData, InputCoinData, MintTransaction, MintedCoinData, OutputCoinData, Params,
+    SparkAddress, SpendTransaction, SpendTransactionVersion,
+};
+use rand_core::CryptoRngCore;
+
+use crate::error::WalletError;
+use crate::keys::WalletKeyring;
+use crate::store::{CoverSetSnapshot, SparkCoinRecord, TransparentUtxo};
+
+/// Default dust threshold for transparent change outputs (546 satoshis).
+pub const DUST_THRESHOLD: Amount = Amount::from_sat(546);
+
+/// Approximate byte size of a single signed P2PKH transaction input.
+const ESTIMATED_P2PKH_INPUT_BYTES: usize = 148;
+/// Approximate byte size of a single P2PKH transaction output.
+const ESTIMATED_P2PKH_OUTPUT_BYTES: usize = 34;
+/// Base overhead of a non-witness transaction (version + vin/vout varints + locktime).
+const ESTIMATED_TX_OVERHEAD_BYTES: usize = 12;
+
+/// A transparent payment destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransparentRecipient {
+    /// Destination transparent address (P2PKH, P2SH, or Exchange for transparent txs).
+    pub address: TransparentAddress,
+    /// Amount to send.
+    pub amount: Amount,
+}
+
+/// A private Spark payment destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparkRecipient {
+    /// Destination Spark address.
+    pub address: SparkAddress,
+    /// Amount to send.
+    pub amount: Amount,
+    /// Optional UTF-8 memo (up to `params.memo_bytes`).
+    pub memo: String,
+}
+
+/// Result of deterministic transparent coin selection.
+#[derive(Debug, Clone)]
+pub struct CoinSelection {
+    /// Selected unspent UTXOs.
+    pub selected: Vec<TransparentUtxo>,
+    /// Total input value.
+    pub total_in: Amount,
+    /// Computed transaction fee.
+    pub fee: Amount,
+    /// Change amount returned to the wallet (`Amount::ZERO` if absorbed into fee as dust).
+    pub change: Amount,
+}
+
+/// Computes the exact Firo Core `serial_context` for a Spark Mint transaction:
+/// concatenation of each input serialized with an empty `script_sig` (no leading CompactSize).
+pub fn mint_serial_context(inputs: &[TxIn]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for inp in inputs {
+        let cleared = TxIn {
+            previous_output: inp.previous_output,
+            script_sig: ScriptBuf::new(),
+            sequence: inp.sequence,
+            witness: firo_primitives::Witness::default(),
+        };
+        let _ = cleared.consensus_encode(&mut buf);
+    }
+    buf
+}
+
+/// Selects transparent UTXOs (largest-first) to cover `target_amount` plus fee at `fee_rate`,
+/// given `extra_output_bytes` for non-change outputs.
+pub fn select_utxos(
+    utxos: &[TransparentUtxo],
+    target_amount: Amount,
+    extra_output_bytes: usize,
+    fee_rate: FeeRate,
+) -> Result<CoinSelection, WalletError> {
+    let mut candidates: Vec<TransparentUtxo> =
+        utxos.iter().filter(|u| !u.spent).cloned().collect();
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
+
+    let mut selected = Vec::new();
+    let mut total_sat: u64 = 0;
+    let target_sat = target_amount.to_sat();
+
+    for utxo in candidates {
+        total_sat = total_sat.saturating_add(utxo.value.to_sat());
+        selected.push(utxo);
+
+        let base_size = ESTIMATED_TX_OVERHEAD_BYTES
+            + selected.len() * ESTIMATED_P2PKH_INPUT_BYTES
+            + extra_output_bytes;
+        let fee_with_change = fee_rate.fee_for_bytes(base_size + ESTIMATED_P2PKH_OUTPUT_BYTES).to_sat();
+        let fee_no_change = fee_rate.fee_for_bytes(base_size).to_sat();
+
+        if total_sat >= target_sat.saturating_add(fee_with_change) {
+            let change_sat = total_sat - target_sat - fee_with_change;
+            if change_sat >= DUST_THRESHOLD.to_sat() {
+                return Ok(CoinSelection {
+                    selected,
+                    total_in: Amount::from_sat(total_sat),
+                    fee: Amount::from_sat(fee_with_change),
+                    change: Amount::from_sat(change_sat),
+                });
+            }
+            // Absorb sub-dust change into the fee.
+            return Ok(CoinSelection {
+                selected,
+                total_in: Amount::from_sat(total_sat),
+                fee: Amount::from_sat(total_sat - target_sat),
+                change: Amount::ZERO,
+            });
+        } else if total_sat >= target_sat.saturating_add(fee_no_change) {
+            return Ok(CoinSelection {
+                selected,
+                total_in: Amount::from_sat(total_sat),
+                fee: Amount::from_sat(total_sat - target_sat),
+                change: Amount::ZERO,
+            });
+        }
+    }
+
+    let needed = Amount::from_sat(
+        target_sat.saturating_add(
+            fee_rate
+                .fee_for_bytes(
+                    ESTIMATED_TX_OVERHEAD_BYTES
+                        + selected.len().max(1) * ESTIMATED_P2PKH_INPUT_BYTES
+                        + extra_output_bytes,
+                )
+                .to_sat(),
+        ),
+    );
+    Err(WalletError::InsufficientFunds {
+        needed,
+        available: Amount::from_sat(total_sat),
+    })
+}
+
+/// Selects unspent Spark coins (largest-first) to cover `target_amount` (outputs + fee).
+pub fn select_spark_coins(
+    coins: &[SparkCoinRecord],
+    target_amount: Amount,
+) -> Result<(Vec<SparkCoinRecord>, Amount), WalletError> {
+    let mut candidates: Vec<SparkCoinRecord> =
+        coins.iter().filter(|c| !c.spent).cloned().collect();
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
+
+    let target_sat = target_amount.to_sat();
+    let mut selected = Vec::new();
+    let mut total_sat: u64 = 0;
+
+    for coin in candidates {
+        total_sat = total_sat.saturating_add(coin.value);
+        selected.push(coin);
+        if total_sat >= target_sat {
+            return Ok((selected, Amount::from_sat(total_sat)));
+        }
+    }
+
+    Err(WalletError::InsufficientFunds {
+        needed: target_amount,
+        available: Amount::from_sat(total_sat),
+    })
+}
+
+/// Signs all transparent P2PKH inputs of `tx` using the BIP44 keys in `keyring`.
+fn sign_p2pkh_inputs(
+    tx: &mut Transaction,
+    selected: &[TransparentUtxo],
+    keyring: &WalletKeyring,
+) -> Result<(), WalletError> {
+    for (idx, utxo) in selected.iter().enumerate() {
+        let Some((change, addr_index)) = utxo.derivation else {
+            return Err(WalletError::UnsupportedScript(format!(
+                "missing BIP44 derivation for UTXO {}:{}",
+                utxo.outpoint.txid, utxo.outpoint.vout
+            )));
+        };
+        let (sk, pk, _) = keyring.derive_transparent_key(change, addr_index)?;
+        let script_code = utxo.script_pubkey();
+        let sighash = legacy_sighash(tx, idx, &script_code, SighashType::ALL);
+        let sig = sk.sign_digest(sighash.as_bytes());
+
+        let mut sig_with_hashtype = sig.to_der();
+        sig_with_hashtype.push(SighashType::ALL.to_u8());
+
+        let mut script_sig = ScriptBuf::new();
+        script_sig.push_slice(&sig_with_hashtype);
+        script_sig.push_slice(&pk.to_compressed_bytes());
+        tx.inputs[idx].script_sig = script_sig;
+    }
+    Ok(())
+}
+
+/// Builds and signs a standard transparent P2PKH transaction (`TxType::Normal`).
+pub fn build_transparent_tx(
+    keyring: &WalletKeyring,
+    utxos: &[TransparentUtxo],
+    recipients: &[TransparentRecipient],
+    change_address: &TransparentAddress,
+    fee_rate: FeeRate,
+) -> Result<Transaction, WalletError> {
+    if recipients.is_empty() {
+        return Err(WalletError::InvalidRecipient(
+            "transparent transaction requires at least one recipient".to_string(),
+        ));
+    }
+    if change_address.network() != keyring.network() {
+        return Err(WalletError::NetworkMismatch {
+            expected: keyring.network(),
+            got: change_address.network(),
+        });
+    }
+
+    let mut target_sat: u64 = 0;
+    let mut outputs = Vec::with_capacity(recipients.len() + 1);
+    let mut output_bytes: usize = 0;
+
+    for r in recipients {
+        if r.address.network() != keyring.network() {
+            return Err(WalletError::NetworkMismatch {
+                expected: keyring.network(),
+                got: r.address.network(),
+            });
+        }
+        if r.amount.to_sat() == 0 {
+            return Err(WalletError::InvalidRecipient(
+                "recipient amount must be non-zero".to_string(),
+            ));
+        }
+        target_sat = target_sat
+            .checked_add(r.amount.to_sat())
+            .ok_or_else(|| WalletError::InvalidRecipient("recipient amount overflow".to_string()))?;
+        let script = r.address.script_pubkey();
+        output_bytes += 9 + script.len();
+        outputs.push(TxOut::new(r.amount, script));
+    }
+
+    let selection = select_utxos(utxos, Amount::from_sat(target_sat), output_bytes, fee_rate)?;
+
+    if selection.change.to_sat() > 0 {
+        outputs.push(TxOut::new(selection.change, change_address.script_pubkey()));
+    }
+
+    let inputs: Vec<TxIn> = selection
+        .selected
+        .iter()
+        .map(|u| TxIn {
+            previous_output: u.outpoint,
+            script_sig: ScriptBuf::new(),
+            sequence: u32::MAX - 1,
+            witness: firo_primitives::Witness::default(),
+        })
+        .collect();
+
+    let mut tx = Transaction {
+        version: 2,
+        tx_type: TxType::Normal,
+        inputs,
+        outputs,
+        lock_time: 0,
+        extra_payload: Vec::new(),
+    };
+
+    sign_p2pkh_inputs(&mut tx, &selection.selected, keyring)?;
+    Ok(tx)
+}
+
+/// Builds and signs a consensus Spark Mint transaction (`TxType::Normal` with `OP_SPARKMINT`
+/// outputs bound via `serial_context` to the selected transparent inputs).
+pub fn build_spark_mint_tx_with_rng(
+    keyring: &WalletKeyring,
+    params: &Params,
+    utxos: &[TransparentUtxo],
+    recipients: &[SparkRecipient],
+    change_address: &TransparentAddress,
+    fee_rate: FeeRate,
+    rng: &mut impl CryptoRngCore,
+) -> Result<(Transaction, MintTransaction), WalletError> {
+    if recipients.is_empty() {
+        return Err(WalletError::InvalidRecipient(
+            "Spark mint transaction requires at least one recipient".to_string(),
+        ));
+    }
+    if change_address.network() != keyring.network() {
+        return Err(WalletError::NetworkMismatch {
+            expected: keyring.network(),
+            got: change_address.network(),
+        });
+    }
+
+    let mut target_sat: u64 = 0;
+    let mut mint_data = Vec::with_capacity(recipients.len());
+    for r in recipients {
+        if r.amount.to_sat() == 0 {
+            return Err(WalletError::InvalidRecipient(
+                "Spark mint amount must be non-zero".to_string(),
+            ));
+        }
+        if r.memo.len() > params.memo_bytes {
+            return Err(WalletError::InvalidRecipient(format!(
+                "Spark memo length {} exceeds max {}",
+                r.memo.len(),
+                params.memo_bytes
+            )));
+        }
+        target_sat = target_sat
+            .checked_add(r.amount.to_sat())
+            .ok_or_else(|| WalletError::InvalidRecipient("mint amount overflow".to_string()))?;
+        mint_data.push(MintedCoinData {
+            address: r.address,
+            v: r.amount.to_sat(),
+            memo: r.memo.clone(),
+        });
+    }
+
+    // Approximate serialized size of each OP_SPARKMINT output (~250 B per coin + ~70 B Schnorr proof).
+    let estimated_mint_output_bytes = recipients.len() * 260 + 80;
+    let selection = select_utxos(
+        utxos,
+        Amount::from_sat(target_sat),
+        estimated_mint_output_bytes,
+        fee_rate,
+    )?;
+
+    let inputs: Vec<TxIn> = selection
+        .selected
+        .iter()
+        .map(|u| TxIn {
+            previous_output: u.outpoint,
+            script_sig: ScriptBuf::new(),
+            sequence: u32::MAX - 1,
+            witness: firo_primitives::Witness::default(),
+        })
+        .collect();
+
+    // Exact Firo Core serial_context: concatenated unsigned TxIns.
+    let serial_context = mint_serial_context(&inputs);
+    let mint_tx = MintTransaction::new(params, &mint_data, &serial_context, rng)?;
+    if !mint_tx.verify(params)? {
+        return Err(WalletError::Spark(firo_spark::SparkError::InvalidProof(
+            "Spark mint Schnorr proof verification failed",
+        )));
+    }
+
+    let streams = mint_tx.serialize_coin_streams();
+    let mut outputs = Vec::with_capacity(streams.len() + 1);
+    for (stream, r) in streams.into_iter().zip(recipients.iter()) {
+        let mut script_bytes = Vec::with_capacity(1 + stream.len());
+        script_bytes.push(Opcode::OP_SPARKMINT.to_u8());
+        script_bytes.extend_from_slice(&stream);
+        outputs.push(TxOut::new(r.amount, ScriptBuf::from_bytes(script_bytes)));
+    }
+    if selection.change.to_sat() > 0 {
+        outputs.push(TxOut::new(selection.change, change_address.script_pubkey()));
+    }
+
+    let mut tx = Transaction {
+        version: 2,
+        tx_type: TxType::Normal,
+        inputs,
+        outputs,
+        lock_time: 0,
+        extra_payload: Vec::new(),
+    };
+
+    sign_p2pkh_inputs(&mut tx, &selection.selected, keyring)?;
+    Ok((tx, mint_tx))
+}
+
+/// Builds and proves a consensus Spark Spend transaction (`TxType::Spark` for V1 or
+/// `TxType::SparkV2` for V2), enforcing the Exchange-address safety guardrail.
+///
+/// Any unspent input remainder (`sum(inputs) - sum(outputs) - fee`) is returned as a private
+/// Spark change output to `keyring.spark_change_address()` (diversifier `0x270F`). If there
+/// are no explicit private recipients and zero remainder, a zero-value Spark change output is
+/// appended so V2 Bulletproofs+ range proofs remain structurally valid.
+#[allow(clippy::too_many_arguments)]
+pub fn build_spark_spend_tx_with_rng(
+    keyring: &WalletKeyring,
+    params: &Params,
+    spark_coins: &[SparkCoinRecord],
+    cover_set_lookup: &dyn Fn(u64) -> Option<CoverSetSnapshot>,
+    transparent_outputs: &[TransparentRecipient],
+    private_outputs: &[SparkRecipient],
+    fee: Amount,
+    version: SpendTransactionVersion,
+    rng: &mut impl CryptoRngCore,
+) -> Result<(Transaction, SpendTransaction), WalletError> {
+    if transparent_outputs.is_empty() && private_outputs.is_empty() {
+        return Err(WalletError::InvalidRecipient(
+            "Spark spend requires at least one transparent or private recipient".to_string(),
+        ));
+    }
+
+    // Hard compliance guardrail: NEVER allow a Spark spend to pay an Exchange address.
+    let mut transparent_out_sat: u64 = 0;
+    let mut tx_outputs = Vec::new();
+    for r in transparent_outputs {
+        if r.address.network() != keyring.network() {
+            return Err(WalletError::NetworkMismatch {
+                expected: keyring.network(),
+                got: r.address.network(),
+            });
+        }
+        if r.address.is_exchange() {
+            return Err(WalletError::ExchangeAddressForbidden(r.address));
+        }
+        if r.amount.to_sat() == 0 {
+            return Err(WalletError::InvalidRecipient(
+                "transparent output amount must be non-zero".to_string(),
+            ));
+        }
+        transparent_out_sat = transparent_out_sat
+            .checked_add(r.amount.to_sat())
+            .ok_or_else(|| WalletError::InvalidRecipient("transparent output overflow".to_string()))?;
+        tx_outputs.push(TxOut::new(r.amount, r.address.script_pubkey()));
+    }
+
+    let mut private_out_sat: u64 = 0;
+    let mut priv_output_data = Vec::with_capacity(private_outputs.len() + 1);
+    for r in private_outputs {
+        if r.memo.len() > params.memo_bytes {
+            return Err(WalletError::InvalidRecipient(format!(
+                "Spark memo length {} exceeds max {}",
+                r.memo.len(),
+                params.memo_bytes
+            )));
+        }
+        private_out_sat = private_out_sat
+            .checked_add(r.amount.to_sat())
+            .ok_or_else(|| WalletError::InvalidRecipient("private output overflow".to_string()))?;
+        priv_output_data.push(OutputCoinData {
+            address: r.address,
+            v: r.amount.to_sat(),
+            memo: r.memo.clone(),
+        });
+    }
+
+    let total_needed_sat = transparent_out_sat
+        .checked_add(private_out_sat)
+        .and_then(|v| v.checked_add(fee.to_sat()))
+        .ok_or_else(|| WalletError::InvalidRecipient("spend total overflow".to_string()))?;
+
+    let (selected, total_in) = select_spark_coins(spark_coins, Amount::from_sat(total_needed_sat))?;
+    let change_sat = total_in.to_sat() - total_needed_sat;
+
+    // Add Spark change output when change > 0, or a 0-value output when no private outputs exist
+    // (Bulletproofs+ and V2 require at least 1 private output coin).
+    if change_sat > 0 || priv_output_data.is_empty() {
+        priv_output_data.push(OutputCoinData {
+            address: keyring.spark_change_address()?,
+            v: change_sat,
+            memo: String::new(),
+        });
+    }
+
+    // Construct the pre-proof consensus transaction shell to compute `sig = tx.txid()`.
+    let tx_type = match version {
+        SpendTransactionVersion::V1 => TxType::Spark,
+        SpendTransactionVersion::V2 => TxType::SparkV2,
+    };
+    let mut tx = Transaction {
+        version: 3,
+        tx_type,
+        inputs: vec![TxIn::new(
+            OutPoint::NULL,
+            ScriptBuf::from_bytes(vec![Opcode::OP_SPARKSPEND.to_u8()]),
+        )],
+        outputs: tx_outputs,
+        lock_time: 0,
+        extra_payload: Vec::new(),
+    };
+    let tx_sig_hash = tx.txid();
+
+    // Gather cover sets referenced by selected coins and locate each coin's index.
+    let mut referenced_ids = BTreeSet::new();
+    for c in &selected {
+        referenced_ids.insert(c.cover_set_id);
+    }
+
+    let mut cover_sets: BTreeMap<u64, Vec<Coin>> = BTreeMap::new();
+    let mut cover_set_data: BTreeMap<u64, CoverSetData> = BTreeMap::new();
+    let mut block_hashes: BTreeMap<u64, Uint256> = BTreeMap::new();
+
+    for set_id in referenced_ids {
+        let snapshot = cover_set_lookup(set_id).ok_or(WalletError::MissingCoverSet(set_id))?;
+        let coins = snapshot.decode_coins(params.memo_bytes)?;
+        if coins.len() < 2 {
+            return Err(WalletError::CoverSetTooSmall {
+                cover_set_id: set_id,
+                size: coins.len(),
+            });
+        }
+        // Exact Firo Core cover_set_representation = setHash || tx_sig_hash
+        let mut rep = Vec::with_capacity(64);
+        rep.extend_from_slice(&snapshot.set_hash);
+        rep.extend_from_slice(tx_sig_hash.as_bytes());
+
+        cover_set_data.insert(
+            set_id,
+            CoverSetData {
+                cover_set_size: coins.len(),
+                cover_set_representation: rep,
+            },
+        );
+        cover_sets.insert(set_id, coins);
+        block_hashes.insert(set_id, Uint256::from_bytes(*snapshot.block_hash.as_bytes()));
+    }
+
+    let mut input_data = Vec::with_capacity(selected.len());
+    for rec in &selected {
+        let coin = rec.decode_coin(params.memo_bytes)?;
+        let set_coins = &cover_sets[&rec.cover_set_id];
+        let index = set_coins
+            .iter()
+            .position(|c| c == &coin)
+            .ok_or(WalletError::CoinNotInCoverSet {
+                cover_set_id: rec.cover_set_id,
+            })?;
+        input_data.push(InputCoinData {
+            cover_set_id: rec.cover_set_id,
+            index,
+            s: rec.serial_scalar()?,
+            tag: rec.tag_point()?,
+            v: rec.value,
+            k: rec.k_scalar()?,
+        });
+    }
+
+    let spend_tx = SpendTransaction::prove(
+        params,
+        keyring.spark_full_view_key(),
+        keyring.spark_spend_key(),
+        &input_data,
+        &cover_set_data,
+        &cover_sets,
+        fee.to_sat(),
+        transparent_out_sat,
+        &priv_output_data,
+        version,
+        Uint256::ZERO,
+        block_hashes,
+        rng,
+    )?;
+
+    // Serialize spend proof payload into `tx.extra_payload` and append `OP_SPARKSMINT` outputs.
+    let mut payload_buf = Vec::new();
+    spend_tx.encode_payload(&mut payload_buf)?;
+    tx.extra_payload = payload_buf;
+    for out_coin in &spend_tx.out_coins {
+        let coin_bytes = serialize(out_coin);
+        let mut script_bytes = Vec::with_capacity(1 + coin_bytes.len());
+        script_bytes.push(Opcode::OP_SPARKSMINT.to_u8());
+        script_bytes.extend_from_slice(&coin_bytes);
+        tx.outputs
+            .push(TxOut::new(Amount::ZERO, ScriptBuf::from_bytes(script_bytes)));
+    }
+
+    Ok((tx, spend_tx))
+}

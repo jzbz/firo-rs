@@ -18,6 +18,8 @@ pub use firo_primitives as primitives;
 pub use firo_rpc as rpc;
 #[cfg(feature = "spark")]
 pub use firo_spark as spark;
+#[cfg(feature = "wallet")]
+pub use firo_wallet as wallet;
 
 pub use firo_hashes::{
     BlockHash, Hash160, MerkleRoot, MixHash, PubkeyHash, ScriptHash, Sha256, Sha256d, Txid,

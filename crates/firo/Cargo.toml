@@ -28,6 +28,7 @@ spark = ["dep:firo-spark"]
 evo = ["dep:firo-evo"]
 p2p = ["std", "dep:firo-p2p"]
 rpc = ["std", "dep:firo-rpc"]
+wallet = ["std", "crypto", "spark", "dep:firo-wallet"]
 serde = [
     "firo-hashes/serde",
     "firo-primitives/serde",
@@ -35,7 +36,7 @@ serde = [
     "firo-evo?/serde",
     "firo-p2p?/serde",
 ]
-full = ["std", "crypto", "pow", "spark", "evo", "p2p", "rpc", "serde"]
+full = ["std", "crypto", "pow", "spark", "evo", "p2p", "rpc", "wallet", "serde"]
 
 [dependencies]
 firo-hashes.workspace = true
@@ -46,3 +47,8 @@ firo-spark = { workspace = true, optional = true }
 firo-evo = { workspace = true, optional = true }
 firo-p2p = { workspace = true, optional = true }
 firo-rpc = { workspace = true, optional = true }
+firo-wallet = { workspace = true, optional = true }
+
+[[example]]
+name = "wallet_spark_flow"
+required-features = ["wallet"]

@@ -1,0 +1,549 @@
+//! Pluggable wallet state storage (`WalletStore`), in-memory store, and JSON file store.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use firo_hashes::{BlockHash, PubkeyHash, Txid, Uint256};
+use firo_primitives::encoding::{deserialize, serialize};
+use firo_primitives::{
+    Amount, OutPoint, ScriptBuf, TransparentAddress, TransparentAddressKind,
+};
+use firo_spark::{Coin, SparkPoint, SparkScalar};
+use serde::{Deserialize, Serialize};
+
+use crate::error::WalletError;
+
+/// A transparent address tracked by the wallet along with its BIP44 derivation indices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedAddress {
+    /// Base58Check-encoded transparent address string.
+    pub address: String,
+    /// 20-byte `Hash160(pubkey)`.
+    pub pubkey_hash: PubkeyHash,
+    /// `false` for external receiving chain (`0`), `true` for internal change chain (`1`).
+    pub change: bool,
+    /// BIP44 address index.
+    pub index: u32,
+}
+
+impl TrackedAddress {
+    /// Creates a tracked address entry from a [`TransparentAddress`] and derivation coordinates.
+    pub fn new(addr: &TransparentAddress, change: bool, index: u32) -> Self {
+        let pubkey_hash = match addr.kind() {
+            TransparentAddressKind::P2pkh(h) | TransparentAddressKind::Exchange(h) => h,
+            TransparentAddressKind::P2sh(h) => PubkeyHash::from_bytes(*h.as_bytes()),
+        };
+        Self {
+            address: addr.to_string(),
+            pubkey_hash,
+            change,
+            index,
+        }
+    }
+}
+
+/// A transparent UTXO tracked by the wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransparentUtxo {
+    /// Transaction outpoint (`txid:vout`).
+    pub outpoint: OutPoint,
+    /// Output value.
+    pub value: Amount,
+    /// Locking script (`scriptPubKey` raw bytes).
+    pub script_pubkey_bytes: Vec<u8>,
+    /// Block height where this UTXO was confirmed (`None` if unconfirmed/mempool).
+    pub height: Option<u32>,
+    /// Whether this UTXO has been consumed by a known spending transaction.
+    pub spent: bool,
+    /// BIP44 `(change, index)` derivation path if owned by this wallet's HD tree.
+    pub derivation: Option<(bool, u32)>,
+}
+
+impl TransparentUtxo {
+    /// Returns the parsed [`ScriptBuf`] for this UTXO.
+    pub fn script_pubkey(&self) -> ScriptBuf {
+        ScriptBuf::from_bytes(self.script_pubkey_bytes.clone())
+    }
+}
+
+/// A recovered Spark coin owned by the wallet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkCoinRecord {
+    /// Serialized Spark [`Coin`] wire bytes.
+    pub coin_bytes: Vec<u8>,
+    /// Unique coin hash (`SHA256d(coin_bytes)`).
+    pub coin_hash: Uint256,
+    /// Transaction ID that created this coin.
+    pub txid: Txid,
+    /// Output index (`vout`) within `txid`.
+    pub vout: u32,
+    /// Anonymity cover-set group ID containing this coin.
+    pub cover_set_id: u64,
+    /// Confirmation block height (`None` if unconfirmed).
+    pub height: Option<u32>,
+    /// Diversifier index `i` identifying the receiving Spark address.
+    pub diversifier: u64,
+    /// Recovered coin value in satoshis.
+    pub value: u64,
+    /// Recovered blinding scalar `k` (32 bytes big-endian).
+    pub k_bytes: [u8; 32],
+    /// Decrypted UTF-8 memo string.
+    pub memo: String,
+    /// Recovered serial scalar `s` (32 bytes big-endian).
+    pub serial_bytes: [u8; 32],
+    /// Recovered 34-byte linking tag `T` (used to detect spends on-chain).
+    pub tag_bytes: Vec<u8>,
+    /// Whether this coin's linking tag has been seen in a Spark spend transaction.
+    pub spent: bool,
+}
+
+impl SparkCoinRecord {
+    /// Deserializes the stored Spark [`Coin`] using `memo_bytes`.
+    pub fn decode_coin(&self, memo_bytes: usize) -> Result<Coin, WalletError> {
+        let mut slice = self.coin_bytes.as_slice();
+        Ok(Coin::decode_with_memo_bytes(&mut slice, memo_bytes)?)
+    }
+
+    /// Reconstructs the coin's blinding scalar `k`.
+    pub fn k_scalar(&self) -> Result<SparkScalar, WalletError> {
+        Ok(SparkScalar::from_bytes(&self.k_bytes)?)
+    }
+
+    /// Reconstructs the coin's serial scalar `s`.
+    pub fn serial_scalar(&self) -> Result<SparkScalar, WalletError> {
+        Ok(SparkScalar::from_bytes(&self.serial_bytes)?)
+    }
+
+    /// Reconstructs the coin's linking tag point `T`.
+    pub fn tag_point(&self) -> Result<SparkPoint, WalletError> {
+        if self.tag_bytes.len() != firo_spark::GROUP_ELEMENT_LEN {
+            return Err(WalletError::Storage("invalid stored Spark tag length".to_string()));
+        }
+        let mut arr = [0u8; firo_spark::GROUP_ELEMENT_LEN];
+        arr.copy_from_slice(&self.tag_bytes);
+        Ok(SparkPoint::from_bytes(&arr)?)
+    }
+}
+
+/// Snapshot of a Spark anonymity cover set needed to prove membership during a Spark spend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverSetSnapshot {
+    /// Cover-set group identifier.
+    pub cover_set_id: u64,
+    /// Block hash anchoring this cover set snapshot.
+    pub block_hash: BlockHash,
+    /// Canonical 32-byte cover-set state hash (`setHash`).
+    pub set_hash: [u8; 32],
+    /// Ordered serialized [`Coin`] payloads belonging to this cover set.
+    pub coin_bytes: Vec<Vec<u8>>,
+}
+
+impl CoverSetSnapshot {
+    /// Constructs a cover-set snapshot from decoded [`Coin`] values.
+    pub fn from_coins(
+        cover_set_id: u64,
+        block_hash: BlockHash,
+        set_hash: [u8; 32],
+        coins: &[Coin],
+    ) -> Self {
+        Self {
+            cover_set_id,
+            block_hash,
+            set_hash,
+            coin_bytes: coins.iter().map(serialize).collect(),
+        }
+    }
+
+    /// Decodes all coins in this cover-set snapshot.
+    pub fn decode_coins(&self, memo_bytes: usize) -> Result<Vec<Coin>, WalletError> {
+        let mut out = Vec::with_capacity(self.coin_bytes.len());
+        for raw in &self.coin_bytes {
+            let mut slice = raw.as_slice();
+            out.push(Coin::decode_with_memo_bytes(&mut slice, memo_bytes)?);
+        }
+        Ok(out)
+    }
+}
+
+/// Serializable wallet state snapshot used by [`MemoryStore`] and [`JsonFileStore`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WalletSnapshot {
+    /// Last scanned block height.
+    pub synced_height: u32,
+    /// Next unused external transparent address index.
+    pub next_external_index: u32,
+    /// Next unused internal change transparent address index.
+    pub next_internal_index: u32,
+    /// Next unused Spark diversifier index (starts at `1`; `0` is default address).
+    pub next_spark_diversifier: u64,
+    /// Tracked transparent addresses keyed by `Hash160` hex.
+    pub addresses: BTreeMap<String, TrackedAddress>,
+    /// Transparent UTXOs keyed by `"<txid>:<vout>"`.
+    pub utxos: BTreeMap<String, TransparentUtxo>,
+    /// Recovered Spark coins keyed by `coin_hash` hex.
+    pub spark_coins: BTreeMap<String, SparkCoinRecord>,
+    /// Known Spark cover-set snapshots keyed by `cover_set_id`.
+    pub cover_sets: BTreeMap<u64, CoverSetSnapshot>,
+}
+
+fn outpoint_key(op: &OutPoint) -> String {
+    format!("{}:{}", op.txid, op.vout)
+}
+
+/// Pluggable storage backend for [`crate::Wallet`].
+pub trait WalletStore {
+    /// Returns the highest scanned block height.
+    fn synced_height(&self) -> u32;
+    /// Updates the highest scanned block height.
+    fn set_synced_height(&mut self, height: u32) -> Result<(), WalletError>;
+
+    /// Allocates and returns the next transparent address index for external (`false`) or
+    /// internal (`true`) derivation.
+    fn next_transparent_index(&mut self, change: bool) -> Result<u32, WalletError>;
+    /// Allocates and returns the next Spark diversifier index (skipping `0` and `0x270F`).
+    fn next_spark_diversifier(&mut self) -> Result<u64, WalletError>;
+
+    /// Registers a derived transparent address for UTXO scanning.
+    fn register_address(&mut self, addr: TrackedAddress) -> Result<(), WalletError>;
+    /// Looks up a tracked transparent address by its 20-byte `PubkeyHash`.
+    fn find_address_by_pkh(&self, pkh: &PubkeyHash) -> Option<TrackedAddress>;
+    /// Lists all tracked transparent addresses.
+    fn all_addresses(&self) -> Vec<TrackedAddress>;
+
+    /// Inserts or updates a transparent UTXO.
+    fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError>;
+    /// Marks a transparent UTXO as spent if tracked by the wallet; returns `true` if found.
+    fn mark_utxo_spent(&mut self, outpoint: &OutPoint) -> Result<bool, WalletError>;
+    /// Returns all currently unspent transparent UTXOs.
+    fn unspent_utxos(&self) -> Vec<TransparentUtxo>;
+    /// Returns all transparent UTXOs (spent and unspent).
+    fn all_utxos(&self) -> Vec<TransparentUtxo>;
+
+    /// Inserts or updates a recovered Spark coin.
+    fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError>;
+    /// Marks any tracked Spark coin matching the 34-byte linking tag `tag_bytes` as spent;
+    /// returns `true` if a tracked coin was marked spent.
+    fn mark_spark_tag_spent(&mut self, tag_bytes: &[u8]) -> Result<bool, WalletError>;
+    /// Returns all currently unspent Spark coins.
+    fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord>;
+    /// Returns all tracked Spark coins (spent and unspent).
+    fn all_spark_coins(&self) -> Vec<SparkCoinRecord>;
+
+    /// Stores or replaces a cover-set snapshot for `snapshot.cover_set_id`.
+    fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError>;
+    /// Retrieves a stored cover-set snapshot by group ID.
+    fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot>;
+}
+
+/// In-memory [`WalletStore`] backed by [`WalletSnapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct MemoryStore {
+    snapshot: WalletSnapshot,
+}
+
+impl MemoryStore {
+    /// Creates an empty in-memory wallet store.
+    pub fn new() -> Self {
+        Self {
+            snapshot: WalletSnapshot {
+                next_spark_diversifier: 1,
+                ..WalletSnapshot::default()
+            },
+        }
+    }
+
+    /// Creates a store initialized from an existing [`WalletSnapshot`].
+    pub fn from_snapshot(snapshot: WalletSnapshot) -> Self {
+        Self { snapshot }
+    }
+
+    /// Returns a reference to the underlying [`WalletSnapshot`].
+    #[inline]
+    pub fn snapshot(&self) -> &WalletSnapshot {
+        &self.snapshot
+    }
+}
+
+impl WalletStore for MemoryStore {
+    fn synced_height(&self) -> u32 {
+        self.snapshot.synced_height
+    }
+
+    fn set_synced_height(&mut self, height: u32) -> Result<(), WalletError> {
+        self.snapshot.synced_height = height;
+        Ok(())
+    }
+
+    fn next_transparent_index(&mut self, change: bool) -> Result<u32, WalletError> {
+        let slot = if change {
+            &mut self.snapshot.next_internal_index
+        } else {
+            &mut self.snapshot.next_external_index
+        };
+        let idx = *slot;
+        *slot = idx
+            .checked_add(1)
+            .ok_or_else(|| WalletError::Storage("transparent index overflow".to_string()))?;
+        Ok(idx)
+    }
+
+    fn next_spark_diversifier(&mut self) -> Result<u64, WalletError> {
+        if self.snapshot.next_spark_diversifier == 0 {
+            self.snapshot.next_spark_diversifier = 1;
+        }
+        let mut d = self.snapshot.next_spark_diversifier;
+        if d == crate::keys::SPARK_CHANGE_DIVERSIFIER {
+            d += 1;
+        }
+        self.snapshot.next_spark_diversifier = d + 1;
+        Ok(d)
+    }
+
+    fn register_address(&mut self, addr: TrackedAddress) -> Result<(), WalletError> {
+        self.snapshot
+            .addresses
+            .insert(addr.pubkey_hash.to_string(), addr);
+        Ok(())
+    }
+
+    fn find_address_by_pkh(&self, pkh: &PubkeyHash) -> Option<TrackedAddress> {
+        self.snapshot.addresses.get(&pkh.to_string()).cloned()
+    }
+
+    fn all_addresses(&self) -> Vec<TrackedAddress> {
+        self.snapshot.addresses.values().cloned().collect()
+    }
+
+    fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError> {
+        let key = outpoint_key(&utxo.outpoint);
+        // Preserve spent status if an already-spent UTXO is re-scanned.
+        let already_spent = self
+            .snapshot
+            .utxos
+            .get(&key)
+            .is_some_and(|existing| existing.spent);
+        let mut record = utxo;
+        record.spent |= already_spent;
+        self.snapshot.utxos.insert(key, record);
+        Ok(())
+    }
+
+    fn mark_utxo_spent(&mut self, outpoint: &OutPoint) -> Result<bool, WalletError> {
+        let key = outpoint_key(outpoint);
+        if let Some(u) = self.snapshot.utxos.get_mut(&key) {
+            u.spent = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn unspent_utxos(&self) -> Vec<TransparentUtxo> {
+        self.snapshot
+            .utxos
+            .values()
+            .filter(|u| !u.spent)
+            .cloned()
+            .collect()
+    }
+
+    fn all_utxos(&self) -> Vec<TransparentUtxo> {
+        self.snapshot.utxos.values().cloned().collect()
+    }
+
+    fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
+        let key = coin.coin_hash.to_string();
+        let already_spent = self
+            .snapshot
+            .spark_coins
+            .get(&key)
+            .is_some_and(|existing| existing.spent);
+        let mut record = coin;
+        record.spent |= already_spent;
+        self.snapshot.spark_coins.insert(key, record);
+        Ok(())
+    }
+
+    fn mark_spark_tag_spent(&mut self, tag_bytes: &[u8]) -> Result<bool, WalletError> {
+        let mut found = false;
+        for coin in self.snapshot.spark_coins.values_mut() {
+            if coin.tag_bytes == tag_bytes {
+                coin.spent = true;
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+
+    fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord> {
+        self.snapshot
+            .spark_coins
+            .values()
+            .filter(|c| !c.spent)
+            .cloned()
+            .collect()
+    }
+
+    fn all_spark_coins(&self) -> Vec<SparkCoinRecord> {
+        self.snapshot.spark_coins.values().cloned().collect()
+    }
+
+    fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
+        self.snapshot
+            .cover_sets
+            .insert(snapshot.cover_set_id, snapshot);
+        Ok(())
+    }
+
+    fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
+        self.snapshot.cover_sets.get(&cover_set_id).cloned()
+    }
+}
+
+/// JSON-file-backed [`WalletStore`] with atomic write-and-rename persistence.
+#[derive(Debug)]
+pub struct JsonFileStore {
+    path: PathBuf,
+    inner: MemoryStore,
+}
+
+impl JsonFileStore {
+    /// Opens an existing JSON wallet store at `path`, or initializes a new empty store if the
+    /// file does not yet exist.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, WalletError> {
+        let path = path.into();
+        let inner = if path.exists() {
+            let bytes = std::fs::read(&path)
+                .map_err(|e| WalletError::Storage(format!("failed to read {}: {e}", path.display())))?;
+            let snapshot: WalletSnapshot = serde_json::from_slice(&bytes)
+                .map_err(|e| WalletError::Storage(format!("invalid wallet JSON: {e}")))?;
+            MemoryStore::from_snapshot(snapshot)
+        } else {
+            MemoryStore::new()
+        };
+        Ok(Self { path, inner })
+    }
+
+    /// Returns the filesystem path of this store.
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Flushes the current wallet snapshot atomically to disk.
+    pub fn flush(&self) -> Result<(), WalletError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
+                })?;
+            }
+        }
+        let json = serde_json::to_vec_pretty(self.inner.snapshot())
+            .map_err(|e| WalletError::Storage(format!("failed to serialize wallet JSON: {e}")))?;
+        let tmp_path = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp_path, json).map_err(|e| {
+            WalletError::Storage(format!("failed to write {}: {e}", tmp_path.display()))
+        })?;
+        std::fs::rename(&tmp_path, &self.path).map_err(|e| {
+            WalletError::Storage(format!(
+                "failed to replace {} with {}: {e}",
+                self.path.display(),
+                tmp_path.display()
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+impl WalletStore for JsonFileStore {
+    fn synced_height(&self) -> u32 {
+        self.inner.synced_height()
+    }
+
+    fn set_synced_height(&mut self, height: u32) -> Result<(), WalletError> {
+        self.inner.set_synced_height(height)?;
+        self.flush()
+    }
+
+    fn next_transparent_index(&mut self, change: bool) -> Result<u32, WalletError> {
+        let idx = self.inner.next_transparent_index(change)?;
+        self.flush()?;
+        Ok(idx)
+    }
+
+    fn next_spark_diversifier(&mut self) -> Result<u64, WalletError> {
+        let d = self.inner.next_spark_diversifier()?;
+        self.flush()?;
+        Ok(d)
+    }
+
+    fn register_address(&mut self, addr: TrackedAddress) -> Result<(), WalletError> {
+        self.inner.register_address(addr)?;
+        self.flush()
+    }
+
+    fn find_address_by_pkh(&self, pkh: &PubkeyHash) -> Option<TrackedAddress> {
+        self.inner.find_address_by_pkh(pkh)
+    }
+
+    fn all_addresses(&self) -> Vec<TrackedAddress> {
+        self.inner.all_addresses()
+    }
+
+    fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError> {
+        self.inner.upsert_utxo(utxo)?;
+        self.flush()
+    }
+
+    fn mark_utxo_spent(&mut self, outpoint: &OutPoint) -> Result<bool, WalletError> {
+        let changed = self.inner.mark_utxo_spent(outpoint)?;
+        if changed {
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    fn unspent_utxos(&self) -> Vec<TransparentUtxo> {
+        self.inner.unspent_utxos()
+    }
+
+    fn all_utxos(&self) -> Vec<TransparentUtxo> {
+        self.inner.all_utxos()
+    }
+
+    fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
+        self.inner.upsert_spark_coin(coin)?;
+        self.flush()
+    }
+
+    fn mark_spark_tag_spent(&mut self, tag_bytes: &[u8]) -> Result<bool, WalletError> {
+        let changed = self.inner.mark_spark_tag_spent(tag_bytes)?;
+        if changed {
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord> {
+        self.inner.unspent_spark_coins()
+    }
+
+    fn all_spark_coins(&self) -> Vec<SparkCoinRecord> {
+        self.inner.all_spark_coins()
+    }
+
+    fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
+        self.inner.put_cover_set(snapshot)?;
+        self.flush()
+    }
+
+    fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
+        self.inner.get_cover_set(cover_set_id)
+    }
+}
+
+/// Helper re-export for decoding stored consensus values if needed.
+#[allow(dead_code)]
+pub(crate) fn decode_stored<T: firo_primitives::Decodable>(bytes: &[u8]) -> Result<T, WalletError> {
+    Ok(deserialize(bytes)?)
+}

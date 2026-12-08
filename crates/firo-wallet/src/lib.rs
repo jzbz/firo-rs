@@ -1,0 +1,356 @@
+//! Unified Firo HD wallet crate covering transparent BIP44 and Spark privacy accounts.
+//!
+//! Provides:
+//! - [`WalletKeyring`]: BIP39/BIP32/BIP44 (`m/44'/136'/0'/...`) transparent + Firo Core
+//!   compatible Spark spend/view key derivation (`m/44'/<coin>'/0'/6/<ncount>`)
+//! - [`WalletStore`], [`MemoryStore`], and [`JsonFileStore`]: pluggable UTXO, Spark coin,
+//!   and cover-set state persistence
+//! - Transparent P2PKH, Spark Mint (`OP_SPARKMINT`), and Spark Spend V1/V2 (`OP_SPARKSPEND`
+//!   + `OP_SPARKSMINT`) transaction builders with the Exchange-address safety guardrail
+//! - Block and transaction scanner that tracks transparent UTXOs, recovers Spark coins, and
+//!   detects Spark spends via on-chain linking tags
+
+pub mod builder;
+pub mod error;
+pub mod keys;
+pub mod scanner;
+pub mod store;
+pub mod wallet;
+
+pub use builder::{
+    CoinSelection, DUST_THRESHOLD, SparkRecipient, TransparentRecipient,
+    build_spark_mint_tx_with_rng, build_spark_spend_tx_with_rng, build_transparent_tx,
+    mint_serial_context, select_spark_coins, select_utxos,
+};
+pub use error::WalletError;
+pub use keys::{
+    BIP44_EXTERNAL_CHAIN, BIP44_INTERNAL_CHAIN, BIP44_PURPOSE, BIP44_SPARK_INDEX,
+    BIP44_TEST_COIN_TYPE, DEFAULT_SPARK_NCOUNT, SPARK_CHANGE_DIVERSIFIER, WalletKeyring,
+    bip44_coin_type,
+};
+pub use scanner::{
+    ScanReport, extract_spark_coins, extract_spark_spend_tags, scan_block, scan_transaction,
+    transaction_serial_context,
+};
+pub use store::{
+    CoverSetSnapshot, JsonFileStore, MemoryStore, SparkCoinRecord, TrackedAddress, TransparentUtxo,
+    WalletSnapshot, WalletStore,
+};
+pub use wallet::Wallet;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use firo_crypto::keys::{EcdsaSignature, PublicKey};
+    use firo_crypto::mnemonic::Mnemonic;
+    use firo_crypto::sighash::{SighashType, legacy_sighash};
+    use firo_hashes::{BlockHash, Sha256, Txid};
+    use firo_primitives::{
+        Amount, COIN, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType,
+    };
+    use firo_spark::{Params, SpendTransaction, SpendTransactionVersion};
+    use rand_core::OsRng;
+
+    use super::*;
+
+    fn test_wallet_from_phrase(phrase: &str, network: Network) -> Wallet<MemoryStore> {
+        let mnemonic = Mnemonic::parse(phrase).unwrap();
+        let seed = mnemonic.to_seed("");
+        let keyring = WalletKeyring::from_seed_with_params(
+            &seed,
+            network,
+            Params::test_params(),
+            DEFAULT_SPARK_NCOUNT,
+        )
+        .unwrap();
+        Wallet::new(keyring, MemoryStore::new())
+    }
+
+    #[test]
+    fn hd_key_derivation_is_deterministic_and_network_aware() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let m = Mnemonic::parse(phrase).unwrap();
+        let kr1 = WalletKeyring::from_mnemonic(&m, "", Network::Mainnet).unwrap();
+        let kr2 = WalletKeyring::from_mnemonic(&m, "", Network::Mainnet).unwrap();
+
+        let (_, _, addr1) = kr1.derive_transparent_key(false, 0).unwrap();
+        let (_, _, addr2) = kr2.derive_transparent_key(false, 0).unwrap();
+        assert_eq!(addr1, addr2);
+        assert!(addr1.to_string().starts_with('a') || addr1.to_string().starts_with('Z'));
+
+        let ex = kr1.derive_exchange_address(false, 0).unwrap();
+        assert!(ex.is_exchange());
+        assert!(ex.to_string().starts_with("EXX"));
+
+        let s1 = kr1
+            .encode_spark_address(&kr1.spark_default_address().unwrap())
+            .unwrap();
+        let s2 = kr2
+            .encode_spark_address(&kr2.spark_default_address().unwrap())
+            .unwrap();
+        assert_eq!(s1, s2);
+        assert!(s1.starts_with("sm1"));
+
+        let kr_reg = WalletKeyring::from_mnemonic(&m, "", Network::Regtest).unwrap();
+        let s_reg = kr_reg
+            .encode_spark_address(&kr_reg.spark_default_address().unwrap())
+            .unwrap();
+        assert!(s_reg.starts_with("sr1"));
+    }
+
+    #[test]
+    fn transparent_mint_and_spark_v2_spend_end_to_end() {
+        let alice_phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let bob_phrase = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+        let mut alice = test_wallet_from_phrase(alice_phrase, Network::Regtest);
+        let mut bob = test_wallet_from_phrase(bob_phrase, Network::Regtest);
+
+        // 1. Fund Alice's first transparent receiving address with 10 FIRO.
+        let alice_taddr = alice.new_transparent_address().unwrap();
+        let funding_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 2, 3]))],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(10 * COIN),
+                alice_taddr.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let r_fund = alice.scan_transaction(&funding_tx, Some(100), 1).unwrap();
+        assert_eq!(r_fund.transparent_received, 1);
+        assert_eq!(alice.transparent_balance(), Amount::from_sat(10 * COIN));
+
+        // 2. Alice sends 1 FIRO transparently to Bob and verifies ECDSA signature.
+        let bob_taddr = bob.new_transparent_address().unwrap();
+        let t_tx = alice
+            .create_transparent_tx(
+                &[TransparentRecipient {
+                    address: bob_taddr,
+                    amount: Amount::from_sat(COIN),
+                }],
+                FeeRate::from_sat_per_kb(1_000),
+            )
+            .unwrap();
+        // Verify the P2PKH ECDSA signature against legacy_sighash.
+        let script_sig_bytes = t_tx.inputs[0].script_sig.as_bytes();
+        let sig_len = script_sig_bytes[0] as usize;
+        let der_sig = &script_sig_bytes[1..sig_len]; // excludes trailing sighash byte
+        let sighash_byte = script_sig_bytes[sig_len];
+        assert_eq!(sighash_byte, SighashType::ALL.to_u8());
+        let pk_len = script_sig_bytes[sig_len + 1] as usize;
+        let pk_bytes = &script_sig_bytes[sig_len + 2..sig_len + 2 + pk_len];
+        let pk = PublicKey::from_slice(pk_bytes).unwrap();
+        let sig = EcdsaSignature::from_der(der_sig).unwrap();
+        let sighash = legacy_sighash(&t_tx, 0, &alice_taddr.script_pubkey(), SighashType::ALL);
+        pk.verify_digest(sighash.as_bytes(), &sig).unwrap();
+
+        let r_alice_t = alice.scan_transaction(&t_tx, Some(101), 1).unwrap();
+        assert_eq!(r_alice_t.transparent_spent, 1);
+        assert_eq!(r_alice_t.transparent_received, 1); // change
+        let r_bob_t = bob.scan_transaction(&t_tx, Some(101), 1).unwrap();
+        assert_eq!(r_bob_t.transparent_received, 1);
+        assert_eq!(bob.transparent_balance(), Amount::from_sat(COIN));
+
+        // 3. Alice mints two Spark coins (3 FIRO and 2 FIRO) to herself so the cover set has >= 2 coins.
+        let alice_spark_addr = alice.spark_default_address().unwrap();
+        let mut rng = OsRng;
+        let (mint_tx, spark_mint) = alice
+            .create_spark_mint_tx_with_rng(
+                &[
+                    SparkRecipient {
+                        address: alice_spark_addr,
+                        amount: Amount::from_sat(3 * COIN),
+                        memo: "mint-1".to_string(),
+                    },
+                    SparkRecipient {
+                        address: alice_spark_addr,
+                        amount: Amount::from_sat(2 * COIN),
+                        memo: "mint-2".to_string(),
+                    },
+                ],
+                FeeRate::from_sat_per_kb(1_000),
+                &mut rng,
+            )
+            .unwrap();
+        assert!(spark_mint.verify(alice.keyring().spark_params()).unwrap());
+
+        let r_mint = alice.scan_transaction(&mint_tx, Some(102), 1).unwrap();
+        assert_eq!(r_mint.spark_received, 2);
+        assert_eq!(alice.spark_balance(), Amount::from_sat(5 * COIN));
+
+        // 4. Register cover set snapshot containing the two minted coins.
+        let block_hash = BlockHash::from_bytes([0x33; 32]);
+        let set_hash = *Sha256::hash(b"cover-set-1").as_bytes();
+        let snapshot = CoverSetSnapshot::from_coins(1, block_hash, set_hash, &spark_mint.coins);
+        alice.put_cover_set(snapshot.clone()).unwrap();
+
+        // 5. Exchange-address guardrail MUST reject Spark spend to an Exchange address.
+        let bob_exchange = bob.new_exchange_address().unwrap();
+        assert!(bob_exchange.is_exchange());
+        let err = alice
+            .create_spark_spend_tx_with_rng(
+                &[TransparentRecipient {
+                    address: bob_exchange,
+                    amount: Amount::from_sat(COIN),
+                }],
+                &[],
+                Amount::from_sat(10_000),
+                SpendTransactionVersion::V2,
+                &mut rng,
+            )
+            .unwrap_err();
+        assert!(matches!(err, WalletError::ExchangeAddressForbidden(_)));
+
+        // 6. Alice executes a Spark V2 Spend: 1.5 FIRO private to Bob (with memo) + 0.5 FIRO
+        //    transparent to Bob's P2PKH address + 0.0001 FIRO fee (rest returns as Spark change).
+        let bob_spark_addr = bob.new_spark_address().unwrap();
+        let fee = Amount::from_sat(10_000);
+        let (spend_tx, spend_payload) = alice
+            .create_spark_spend_tx_with_rng(
+                &[TransparentRecipient {
+                    address: bob_taddr,
+                    amount: Amount::from_sat(COIN / 2),
+                }],
+                &[SparkRecipient {
+                    address: bob_spark_addr,
+                    amount: Amount::from_sat(COIN + COIN / 2),
+                    memo: "hi bob".to_string(),
+                }],
+                fee,
+                SpendTransactionVersion::V2,
+                &mut rng,
+            )
+            .unwrap();
+        assert_eq!(spend_tx.version, 3);
+        assert_eq!(spend_tx.tx_type, TxType::SparkV2);
+
+        // Verify the consensus SpendTransaction ZK proof directly!
+        let mut cover_sets = BTreeMap::new();
+        cover_sets.insert(1u64, spark_mint.coins.clone());
+        assert!(
+            SpendTransaction::verify_batch(
+                alice.keyring().spark_params(),
+                &[spend_payload],
+                &cover_sets,
+                false,
+                &mut rng,
+            )
+            .unwrap()
+        );
+
+        // 7. Scan the Spark spend tx into both Alice's and Bob's wallets!
+        let r_alice_spend = alice.scan_transaction(&spend_tx, Some(103), 1).unwrap();
+        assert_eq!(r_alice_spend.spark_spent, 1); // spent the 3 FIRO coin
+        assert_eq!(r_alice_spend.spark_received, 1); // received 0.9999 FIRO Spark change
+        assert_eq!(
+            alice.spark_balance(),
+            Amount::from_sat(5 * COIN - 2 * COIN - fee.to_sat())
+        );
+
+        let r_bob_spend = bob.scan_transaction(&spend_tx, Some(103), 1).unwrap();
+        assert_eq!(r_bob_spend.transparent_received, 1);
+        assert_eq!(r_bob_spend.spark_received, 1);
+        assert_eq!(bob.spark_balance(), Amount::from_sat(COIN + COIN / 2));
+        assert_eq!(bob.unspent_spark_coins()[0].memo, "hi bob");
+        assert_eq!(
+            bob.transparent_balance(),
+            Amount::from_sat(COIN + COIN / 2)
+        );
+
+        // 8. Chained spend: Bob spends his newly received `OP_SPARKSMINT` coin back to Alice
+        //    (verifies `serial_context = encode_vec(&spend.tags)` recovery for Spend coins!).
+        let spend_out_coins: Vec<_> = extract_spark_coins(&spend_tx, bob.keyring().spark_params())
+            .unwrap()
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        let mut combined_set = spark_mint.coins.clone();
+        combined_set.extend(spend_out_coins);
+        let snap2 = CoverSetSnapshot::from_coins(
+            1,
+            BlockHash::from_bytes([0x44; 32]),
+            *Sha256::hash(b"cover-set-1-after-spend").as_bytes(),
+            &combined_set,
+        );
+        bob.put_cover_set(snap2).unwrap();
+
+        let alice_spark_2 = alice.new_spark_address().unwrap();
+        let (chained_tx, chained_payload) = bob
+            .create_spark_spend_tx_with_rng(
+                &[],
+                &[SparkRecipient {
+                    address: alice_spark_2,
+                    amount: Amount::from_sat(COIN),
+                    memo: "chained reply".to_string(),
+                }],
+                fee,
+                SpendTransactionVersion::V2,
+                &mut rng,
+            )
+            .unwrap();
+        let mut cover_sets_2 = BTreeMap::new();
+        cover_sets_2.insert(1u64, combined_set);
+        assert!(
+            SpendTransaction::verify_batch(
+                bob.keyring().spark_params(),
+                &[chained_payload],
+                &cover_sets_2,
+                false,
+                &mut rng,
+            )
+            .unwrap()
+        );
+        let r_alice_chained = alice.scan_transaction(&chained_tx, Some(104), 1).unwrap();
+        assert_eq!(r_alice_chained.spark_received, 1);
+        let r_bob_chained = bob.scan_transaction(&chained_tx, Some(104), 1).unwrap();
+        assert_eq!(r_bob_chained.spark_spent, 1);
+        assert_eq!(r_bob_chained.spark_received, 1); // Bob's change coin
+        assert_eq!(
+            bob.spark_balance(),
+            Amount::from_sat(COIN / 2 - fee.to_sat())
+        );
+    }
+
+    #[test]
+    fn json_file_store_roundtrip_persists_state() {
+        let dir = std::env::temp_dir().join(format!("firo-wallet-test-{}", std::process::id()));
+        let path = dir.join("wallet.json");
+        let _ = std::fs::remove_file(&path);
+
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let m = Mnemonic::parse(phrase).unwrap();
+        let kr = WalletKeyring::from_mnemonic(&m, "", Network::Regtest).unwrap();
+
+        {
+            let store = JsonFileStore::open(&path).unwrap();
+            let mut wallet = Wallet::new(kr.clone(), store);
+            let addr = wallet.new_transparent_address().unwrap();
+            wallet
+                .store_mut()
+                .upsert_utxo(TransparentUtxo {
+                    outpoint: OutPoint::new(Txid::from_bytes([0x11; 32]), 0),
+                    value: Amount::from_sat(5 * COIN),
+                    script_pubkey_bytes: addr.script_pubkey().into_bytes(),
+                    height: Some(50),
+                    spent: false,
+                    derivation: Some((false, 0)),
+                })
+                .unwrap();
+            wallet.store_mut().set_synced_height(50).unwrap();
+        }
+
+        // Reopen from disk and confirm state matches.
+        let reopened = JsonFileStore::open(&path).unwrap();
+        let wallet = Wallet::new(kr, reopened);
+        assert_eq!(wallet.store().synced_height(), 50);
+        assert_eq!(wallet.transparent_balance(), Amount::from_sat(5 * COIN));
+        assert_eq!(wallet.store().all_addresses().len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+}
