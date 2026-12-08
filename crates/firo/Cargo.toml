@@ -1,0 +1,22 @@
+[package]
+name = "firo"
+description = "Full-featured pure-Rust library for the Firo cryptocurrency"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["firo-hashes/std", "firo-primitives/std"]
+serde = ["firo-hashes/serde", "firo-primitives/serde"]
+
+[dependencies]
+firo-hashes.workspace = true
+firo-primitives.workspace = true

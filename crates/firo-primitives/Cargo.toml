@@ -1,0 +1,23 @@
+[package]
+name = "firo-primitives"
+description = "Core consensus data structures, serialization, scripts, and transparent addresses for Firo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["firo-hashes/std", "serde?/std"]
+serde = ["dep:serde", "firo-hashes/serde"]
+
+[dependencies]
+firo-hashes = { workspace = true, features = ["alloc"] }
+bs58.workspace = true
+serde = { workspace = true, optional = true }

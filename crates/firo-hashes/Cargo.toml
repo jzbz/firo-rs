@@ -1,0 +1,24 @@
+[package]
+name = "firo-hashes"
+description = "Cryptographic hash primitives and strongly-typed digest newtypes for Firo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["alloc", "sha2/std", "ripemd/std", "serde?/std"]
+alloc = ["serde?/alloc"]
+serde = ["dep:serde"]
+
+[dependencies]
+sha2.workspace = true
+ripemd.workspace = true
+serde = { workspace = true, optional = true }

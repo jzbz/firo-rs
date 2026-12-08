@@ -1,0 +1,18 @@
+//! Top-level umbrella crate for the **Firo** cryptocurrency library suite (`firo-rs`).
+//!
+//! Re-exports the modular workspace crates behind clean feature flags.
+
+#![no_std]
+
+pub use firo_hashes as hashes;
+pub use firo_primitives as primitives;
+
+pub use firo_hashes::{
+    BlockHash, Hash160, MerkleRoot, MixHash, PubkeyHash, ScriptHash, Sha256, Sha256d, Txid,
+    Uint256, Wtxid,
+};
+pub use firo_primitives::{
+    Amount, Block, BlockHeader, ChainParams, FeeRate, HeaderPow, Network, Opcode, OutPoint,
+    ScriptBuf, Transaction, TransparentAddress, TransparentAddressKind, TxIn, TxOut, TxType,
+    Witness,
+};
