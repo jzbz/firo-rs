@@ -4,6 +4,19 @@
 //! including Dandelion++ (`dandeliontx`), Deterministic Masternode List diffs
 //! (`getmnlistd` / `mnlistdiff`), LLMQ Final Commitments (`qfcommit`), ChainLocks
 //! (`clsig`), InstantSend locks (`islock`), and Masternode Authentication (`mnauth`).
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_p2p::{NetworkMessage, RawMessage};
+//! use firo_primitives::Network;
+//!
+//! let msg = NetworkMessage::Ping(0x1234_5678);
+//! let raw = msg.to_raw(Network::Mainnet).unwrap();
+//! let wire = raw.encode().unwrap();
+//! let (decoded_raw, _) = RawMessage::decode(&wire, Network::Mainnet.magic()).unwrap();
+//! assert_eq!(NetworkMessage::from_raw(&decoded_raw, Network::Mainnet).unwrap(), msg);
+//! ```
 
 pub mod error;
 pub mod frame;

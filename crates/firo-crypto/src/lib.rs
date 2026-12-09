@@ -7,6 +7,26 @@
 //! - Legacy, v3 special-transaction, and SegWit v0 transaction sighash
 //! - Pure-Rust Dash/Firo BLS12-381 (`Legacy` and IETF `Basic` schemes, aggregation,
 //!   and threshold Lagrange recovery)
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_crypto::bls::{BlsScheme, BlsSecretKey};
+//! use firo_crypto::{DerivationPath, ExtendedPrivKey, Mnemonic};
+//! use firo_primitives::Network;
+//!
+//! let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+//! let seed = Mnemonic::parse(phrase).unwrap().to_seed("");
+//! let master = ExtendedPrivKey::from_seed(&seed, Network::Mainnet).unwrap();
+//! let path = DerivationPath::bip44(Network::Mainnet, 0, 0, 0).unwrap();
+//! let child = master.derive_path(&path).unwrap();
+//! let sig = child.secret_key().sign_digest(&[0x42; 32]);
+//! child.secret_key().public_key().verify_digest(&[0x42; 32], &sig).unwrap();
+//!
+//! let bsk = BlsSecretKey::from_bytes_mod_order([0x11; 32]).unwrap();
+//! let bsig = bsk.sign(&[0xaa; 32], BlsScheme::Legacy).unwrap();
+//! assert!(bsig.verify(&bsk.public_key(), &[0xaa; 32], BlsScheme::Legacy).unwrap());
+//! ```
 
 #![no_std]
 

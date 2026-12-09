@@ -9,6 +9,23 @@
 //! - Zero-knowledge proofs: `Schnorr`, `Chaum` (v1 & v2 componentwise), `Grootle`, `BpPlus` (Bulletproofs+)
 //! - `SpendTransaction` (v1 & v2 proving, serialization, and batched verification)
 //! - `SparkNameTxData` (`TRANSACTION_ALIAS` v1 & v2)
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_primitives::Network;
+//! use firo_spark::{FullViewKey, IncomingViewKey, Params, SparkAddress, SparkScalar, SpendKey};
+//!
+//! let params = Params::test_params();
+//! let r = SparkScalar::member_from_seed(&[0x42; 32]).unwrap();
+//! let spend_key = SpendKey::from_r(r).unwrap();
+//! let fvk = FullViewKey::from_spend_key(&spend_key, &params);
+//! let ivk = IncomingViewKey::from_full_view_key(&fvk);
+//! let addr = SparkAddress::from_incoming_view_key(&ivk, 0, &params);
+//! let encoded = addr.encode(Network::Mainnet);
+//! assert!(encoded.starts_with("sm1"));
+//! assert_eq!(SparkAddress::decode_for_network(&encoded, Network::Mainnet).unwrap(), addr);
+//! ```
 
 #![no_std]
 

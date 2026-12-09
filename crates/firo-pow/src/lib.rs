@@ -1,6 +1,17 @@
 //! Pure-Rust FiroPoW (ProgPoW 0.9.4) proof-of-work hashing and block header verification.
 //!
 //! Matches `src/crypto/progpow.cpp` and `src/crypto/progpow/` in `firoorg/firo`.
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_pow::{clamped_epoch_number, compact_bits_to_boundary};
+//! use firo_primitives::Network;
+//!
+//! assert_eq!(clamped_epoch_number(0, Network::Mainnet), 0);
+//! assert!(compact_bits_to_boundary(0x1c00_9e77).is_some());
+//! assert!(compact_bits_to_boundary(0x1d80_0001).is_none()); // negative compact target
+//! ```
 
 #![no_std]
 

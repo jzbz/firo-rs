@@ -97,3 +97,12 @@ jobs:
       - run: cargo doc --workspace --no-deps --all-features
       - run: cargo doc -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-deps --no-default-features
       - run: cargo doc -p firo --no-deps --no-default-features --features crypto,pow,spark,evo
+
+  # Check Cargo.lock against the RustSec advisory database.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

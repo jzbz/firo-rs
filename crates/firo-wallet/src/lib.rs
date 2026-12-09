@@ -9,6 +9,24 @@
 //!   + `OP_SPARKSMINT`) transaction builders with the Exchange-address safety guardrail
 //! - Block and transaction scanner that tracks transparent UTXOs, recovers Spark coins, and
 //!   detects Spark spends via on-chain linking tags
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_crypto::Mnemonic;
+//! use firo_primitives::Network;
+//! use firo_wallet::Wallet;
+//!
+//! let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+//! let mnemonic = Mnemonic::parse(phrase).unwrap();
+//! let mut wallet = Wallet::from_mnemonic_in_memory(&mnemonic, "", Network::Mainnet).unwrap();
+//! let t_addr = wallet.new_transparent_address().unwrap();
+//! let ex_addr = wallet.new_exchange_address().unwrap();
+//! let spark_addr = wallet.spark_default_address().unwrap();
+//! assert!(!t_addr.is_exchange());
+//! assert!(ex_addr.is_exchange());
+//! assert!(wallet.keyring().encode_spark_address(&spark_addr).unwrap().starts_with("sm1"));
+//! ```
 
 pub mod builder;
 pub mod error;

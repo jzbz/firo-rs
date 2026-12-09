@@ -1,6 +1,26 @@
 //! Core Firo consensus primitives, serialization, networks, scripts, and transparent addresses.
 //!
 //! This crate is `no_std + alloc` compatible by default when `default-features = false`.
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_primitives::{Block, Network, TransparentAddress};
+//!
+//! let addr = TransparentAddress::parse_for_network(
+//!     "aFrAVZFr8pva5mG8XKaUH8EXcFVVNxLiuB",
+//!     Network::Mainnet,
+//! )
+//! .unwrap();
+//! assert!(!addr.is_exchange());
+//! assert_eq!(
+//!     TransparentAddress::from_script(&addr.script_pubkey(), Network::Mainnet),
+//!     Some(addr)
+//! );
+//!
+//! let genesis = Block::genesis(Network::Mainnet);
+//! assert_eq!(genesis.block_hash(), Network::Mainnet.params().genesis_hash);
+//! ```
 
 #![no_std]
 

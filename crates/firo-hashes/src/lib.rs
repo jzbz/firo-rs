@@ -8,6 +8,25 @@
 //!   big-endian (byte-reversed) order, matching `uint256::ToString()` in Firo Core.
 //! - `Sha256`, `Hash160`, `PubkeyHash`, and `ScriptHash` display in natural
 //!   (forward) byte order.
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_hashes::{BlockHash, Sha256d};
+//!
+//! let h = Sha256d::hash(b"");
+//! // SHA256d("") wire bytes begin with 0x5df6e0e2, displayed reversed:
+//! assert_eq!(h.as_bytes()[0..4], [0x5d, 0xf6, 0xe0, 0xe2]);
+//!
+//! let genesis: BlockHash =
+//!     "4381deb85b1b2c9843c222944b616d997516dcdd6a964e1eaf0def0830695233"
+//!         .parse()
+//!         .unwrap();
+//! assert_eq!(
+//!     genesis.to_string(),
+//!     "4381deb85b1b2c9843c222944b616d997516dcdd6a964e1eaf0def0830695233"
+//! );
+//! ```
 
 #![no_std]
 

@@ -4,6 +4,17 @@
 //! Firo-specific Evolution (`protx`, `quorum`, `spork`, `znode`), Spark (`mintspark`,
 //! `spendspark`, `getsparkbalance`, light-wallet anonymity set queries), and Spark Names
 //! (`getsparknamedata`, `getsparknames`, `registersparkname`) endpoints.
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_primitives::Network;
+//! use firo_rpc::{FiroRpcClient, RpcAuth};
+//!
+//! let auth = RpcAuth::user_pass("firouser", "firopass");
+//! let client = FiroRpcClient::for_local_network(Network::Mainnet, auth).unwrap();
+//! assert_eq!(client.url(), "http://127.0.0.1:8888");
+//! ```
 
 pub mod auth;
 pub mod client;

@@ -3,6 +3,25 @@
 //! InstantSend (`ISLOCK`).
 //!
 //! This crate is `no_std + alloc` compatible.
+//!
+//! # Examples
+//!
+//! ```
+//! use firo_crypto::bls::{BlsScheme, BlsSecretKey};
+//! use firo_evo::{ChainLockSig, LlmqType};
+//! use firo_hashes::BlockHash;
+//!
+//! let sk = BlsSecretKey::from_bytes_mod_order([0x21; 32]).unwrap();
+//! let quorum_hash = BlockHash::from_bytes([0xaa; 32]);
+//! let mut cl = ChainLockSig {
+//!     height: 900_000,
+//!     block_hash: BlockHash::from_bytes([0xbb; 32]),
+//!     sig: [0u8; 96],
+//! };
+//! let hash = cl.sign_hash(LlmqType::Llmq400_60, &quorum_hash);
+//! cl.sig = sk.sign(hash.as_bytes(), BlsScheme::Legacy).unwrap().to_bytes(BlsScheme::Legacy);
+//! assert!(cl.verify(LlmqType::Llmq400_60, &quorum_hash, &sk.public_key(), BlsScheme::Legacy).unwrap());
+//! ```
 
 #![no_std]
 

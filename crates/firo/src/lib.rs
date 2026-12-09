@@ -1,6 +1,22 @@
 //! Top-level umbrella crate for the **Firo** cryptocurrency library suite (`firo-rs`).
 //!
 //! Re-exports the modular workspace crates behind clean feature flags.
+//!
+//! # Examples
+//!
+//! ```
+//! use firo::{Block, Network, TransparentAddress};
+//!
+//! let genesis = Block::genesis(Network::Mainnet);
+//! assert_eq!(genesis.block_hash(), Network::Mainnet.params().genesis_hash);
+//!
+//! let addr = TransparentAddress::parse_for_network(
+//!     "aFrAVZFr8pva5mG8XKaUH8EXcFVVNxLiuB",
+//!     Network::Mainnet,
+//! )
+//! .unwrap();
+//! assert_eq!(addr.network(), Network::Mainnet);
+//! ```
 
 #![no_std]
 
