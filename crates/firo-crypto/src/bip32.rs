@@ -196,13 +196,21 @@ impl ExtendedPrivKey {
         chain_code.copy_from_slice(&out[32..64]);
         out.zeroize();
 
+        let secret_key = match sk_res {
+            Ok(sk) => sk,
+            Err(e) => {
+                chain_code.zeroize();
+                return Err(e);
+            }
+        };
+
         Ok(Self {
             network,
             depth: 0,
             parent_fingerprint: [0u8; 4],
             child_number: 0,
             chain_code,
-            secret_key: sk_res?,
+            secret_key,
         })
     }
 

@@ -13,9 +13,15 @@ use core::fmt;
 use core::str::FromStr;
 
 use firo_hashes::{PubkeyHash, ScriptHash, sha256d};
+use zeroize::Zeroize;
 
 use crate::network::Network;
 use crate::script::ScriptBuf;
+
+/// Upper bound on Base58Check input length accepted by [`base58check_decode`]
+/// (covers addresses, WIF keys, and BIP32 `xprv`/`xpub` strings while preventing
+/// quadratic-time decoding DoS on oversized untrusted inputs).
+pub const MAX_BASE58_INPUT_LEN: usize = 256;
 
 /// Error returned when decoding or validating a transparent Firo address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,29 +63,44 @@ impl fmt::Display for AddressError {
 impl core::error::Error for AddressError {}
 
 /// Encodes `payload` with a 4-byte `SHA256d` checksum into a Base58Check string.
+///
+/// The temporary payload + checksum buffer is zeroized before returning so callers
+/// encoding WIF or BIP32 private keys do not leave secret bytes behind on the heap.
 pub fn base58check_encode(payload: &[u8]) -> String {
     let checksum = sha256d(payload);
     let mut full = Vec::with_capacity(payload.len() + 4);
     full.extend_from_slice(payload);
     full.extend_from_slice(&checksum.as_bytes()[..4]);
-    bs58::encode(full).into_string()
+    let encoded = bs58::encode(&full).into_string();
+    full.zeroize();
+    encoded
 }
 
 /// Decodes and verifies a Base58Check string, returning the payload without checksum.
+///
+/// Inputs longer than [`MAX_BASE58_INPUT_LEN`] are rejected before decoding, and the
+/// intermediate decoded buffer is zeroized on every exit path.
 pub fn base58check_decode(s: &str) -> Result<Vec<u8>, AddressError> {
-    let raw = bs58::decode(s)
+    if s.len() > MAX_BASE58_INPUT_LEN {
+        return Err(AddressError::InvalidBase58);
+    }
+    let mut raw = bs58::decode(s)
         .into_vec()
         .map_err(|_| AddressError::InvalidBase58)?;
-    if raw.len() < 5 {
-        return Err(AddressError::TooShort);
-    }
-    let split = raw.len() - 4;
-    let (payload, checksum) = raw.split_at(split);
-    let expected = sha256d(payload);
-    if &expected.as_bytes()[..4] != checksum {
-        return Err(AddressError::InvalidChecksum);
-    }
-    Ok(payload.to_vec())
+    let res = (|| {
+        if raw.len() < 5 {
+            return Err(AddressError::TooShort);
+        }
+        let split = raw.len() - 4;
+        let (payload, checksum) = raw.split_at(split);
+        let expected = sha256d(payload);
+        if &expected.as_bytes()[..4] != checksum {
+            return Err(AddressError::InvalidChecksum);
+        }
+        Ok(payload.to_vec())
+    })();
+    raw.zeroize();
+    res
 }
 
 /// Payload variant of a transparent Firo address.
@@ -149,36 +170,40 @@ impl TransparentAddress {
     /// Note that Testnet and Regtest share P2PKH (`65`) and P2SH (`178`) prefixes;
     /// this method resolves that ambiguity using `expected_network`.
     pub fn parse_for_network(s: &str, expected_network: Network) -> Result<Self, AddressError> {
-        let payload = base58check_decode(s)?;
+        let mut payload = base58check_decode(s)?;
         let params = expected_network.params();
 
-        if payload.len() == 21 {
-            let mut hash = [0u8; 20];
-            hash.copy_from_slice(&payload[1..21]);
-            if payload[0] == params.p2pkh_prefix {
-                return Ok(Self::p2pkh(PubkeyHash::from_bytes(hash), expected_network));
+        let res = (|| {
+            if payload.len() == 21 {
+                let mut hash = [0u8; 20];
+                hash.copy_from_slice(&payload[1..21]);
+                if payload[0] == params.p2pkh_prefix {
+                    return Ok(Self::p2pkh(PubkeyHash::from_bytes(hash), expected_network));
+                }
+                if payload[0] == params.p2sh_prefix {
+                    return Ok(Self::p2sh(ScriptHash::from_bytes(hash), expected_network));
+                }
+            } else if payload.len() == 23 && payload[..3] == params.exchange_prefix {
+                let mut hash = [0u8; 20];
+                hash.copy_from_slice(&payload[3..23]);
+                return Ok(Self::exchange(
+                    PubkeyHash::from_bytes(hash),
+                    expected_network,
+                ));
             }
-            if payload[0] == params.p2sh_prefix {
-                return Ok(Self::p2sh(ScriptHash::from_bytes(hash), expected_network));
+
+            // Check if valid on another network to give an informative mismatch error.
+            if let Ok(other) = s.parse::<Self>() {
+                return Err(AddressError::NetworkMismatch {
+                    expected: expected_network,
+                    actual: other.network,
+                });
             }
-        } else if payload.len() == 23 && payload[..3] == params.exchange_prefix {
-            let mut hash = [0u8; 20];
-            hash.copy_from_slice(&payload[3..23]);
-            return Ok(Self::exchange(
-                PubkeyHash::from_bytes(hash),
-                expected_network,
-            ));
-        }
 
-        // Check if valid on another network to give an informative mismatch error.
-        if let Ok(other) = s.parse::<Self>() {
-            return Err(AddressError::NetworkMismatch {
-                expected: expected_network,
-                actual: other.network,
-            });
-        }
-
-        Err(AddressError::UnknownPrefix)
+            Err(AddressError::UnknownPrefix)
+        })();
+        payload.zeroize();
+        res
     }
 
     /// Returns the network associated with this address.
@@ -249,29 +274,33 @@ impl FromStr for TransparentAddress {
     /// resolves to [`Network::Testnet`]; use [`Self::parse_for_network`] when
     /// targeting a specific network.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let payload = base58check_decode(s)?;
-        if payload.len() == 21 {
-            let mut hash = [0u8; 20];
-            hash.copy_from_slice(&payload[1..21]);
-            for net in Network::ALL {
-                let p = net.params();
-                if payload[0] == p.p2pkh_prefix {
-                    return Ok(Self::p2pkh(PubkeyHash::from_bytes(hash), net));
+        let mut payload = base58check_decode(s)?;
+        let res = (|| {
+            if payload.len() == 21 {
+                let mut hash = [0u8; 20];
+                hash.copy_from_slice(&payload[1..21]);
+                for net in Network::ALL {
+                    let p = net.params();
+                    if payload[0] == p.p2pkh_prefix {
+                        return Ok(Self::p2pkh(PubkeyHash::from_bytes(hash), net));
+                    }
+                    if payload[0] == p.p2sh_prefix {
+                        return Ok(Self::p2sh(ScriptHash::from_bytes(hash), net));
+                    }
                 }
-                if payload[0] == p.p2sh_prefix {
-                    return Ok(Self::p2sh(ScriptHash::from_bytes(hash), net));
+            } else if payload.len() == 23 {
+                let mut hash = [0u8; 20];
+                hash.copy_from_slice(&payload[3..23]);
+                for net in Network::ALL {
+                    if payload[..3] == net.params().exchange_prefix {
+                        return Ok(Self::exchange(PubkeyHash::from_bytes(hash), net));
+                    }
                 }
             }
-        } else if payload.len() == 23 {
-            let mut hash = [0u8; 20];
-            hash.copy_from_slice(&payload[3..23]);
-            for net in Network::ALL {
-                if payload[..3] == net.params().exchange_prefix {
-                    return Ok(Self::exchange(PubkeyHash::from_bytes(hash), net));
-                }
-            }
-        }
-        Err(AddressError::UnknownPrefix)
+            Err(AddressError::UnknownPrefix)
+        })();
+        payload.zeroize();
+        res
     }
 }
 

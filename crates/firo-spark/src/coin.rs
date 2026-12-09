@@ -3,6 +3,9 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
+
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use firo_hashes::{Sha256dEngine, Uint256};
 use firo_primitives::encoding::{
@@ -46,7 +49,9 @@ impl CoinType {
 }
 
 /// Decrypted coin fields recovered by an [`IncomingViewKey`] (`IdentifiedCoinData`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Zeroizes the blinding scalar `k` and memo on drop, and redacts `k` in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct IdentifiedCoinData {
     /// Decrypted diversifier index `i`.
     pub i: u64,
@@ -60,13 +65,36 @@ pub struct IdentifiedCoinData {
     pub memo: String,
 }
 
+impl fmt::Debug for IdentifiedCoinData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IdentifiedCoinData")
+            .field("i", &self.i)
+            .field("v", &self.v)
+            .field("k", &"[REDACTED]")
+            .field("memo", &self.memo)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Serial number and linking tag recovered by a [`FullViewKey`] (`RecoveredCoinData`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Zeroizes the secret serial scalar `s` on drop and redacts `s` in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct RecoveredCoinData {
     /// Coin serial scalar `s`.
     pub s: SparkScalar,
     /// Linking tag point `T = (U - D) * s^-1`.
+    #[zeroize(skip)]
     pub tag: SparkPoint,
+}
+
+impl fmt::Debug for RecoveredCoinData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecoveredCoinData")
+            .field("s", &"[REDACTED]")
+            .field("tag", &self.tag)
+            .finish()
+    }
 }
 
 /// Encrypted recipient payload for [`CoinType::Mint`].

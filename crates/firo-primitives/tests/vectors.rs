@@ -88,6 +88,10 @@ fn hostile_consensus_decoder_rejects_malformed_inputs() {
         Err(EncodeError::UnknownTransactionFlags(2))
     );
 
+    // Oversized Base58Check input (> MAX_BASE58_INPUT_LEN) must be rejected before decoding.
+    let huge_b58 = "1".repeat(firo_primitives::address::MAX_BASE58_INPUT_LEN + 1);
+    assert!(firo_primitives::address::base58check_decode(&huge_b58).is_err());
+
     // Truncated transaction must fail with UnexpectedEof.
     assert_eq!(
         deserialize::<Transaction>(&[0x01, 0x00, 0x00, 0x00, 0x01]),

@@ -4,6 +4,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use firo_hashes::Uint256;
 use firo_primitives::encoding::{
@@ -11,7 +12,7 @@ use firo_primitives::encoding::{
     encode_vec, serialize,
 };
 use rand_core::CryptoRngCore;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::bpplus::{BpPlus, BpPlusProof};
 use crate::chaum::{Chaum, ChaumProofV1, ChaumProofV2, ChaumV2Context, MAX_CHAUM_V2_INPUTS};
@@ -40,7 +41,9 @@ pub enum SpendTransactionVersion {
 }
 
 /// Private witness data for one consumed Spark coin (`InputCoinData`).
-#[derive(Debug, Clone)]
+///
+/// Zeroizes secret scalars `s` and `k` on drop and redacts them in [`fmt::Debug`].
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct InputCoinData {
     /// Cover-set group identifier.
     pub cover_set_id: u64,
@@ -49,11 +52,25 @@ pub struct InputCoinData {
     /// Recovered serial scalar `s`.
     pub s: SparkScalar,
     /// Recovered linking tag `T`.
+    #[zeroize(skip)]
     pub tag: SparkPoint,
     /// Coin value in satoshis.
     pub v: u64,
     /// Coin blinding nonce `k`.
     pub k: SparkScalar,
+}
+
+impl fmt::Debug for InputCoinData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputCoinData")
+            .field("cover_set_id", &self.cover_set_id)
+            .field("index", &self.index)
+            .field("s", &"[REDACTED]")
+            .field("tag", &self.tag)
+            .field("v", &self.v)
+            .field("k", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Cover-set metadata required when creating or verifying a spend (`CoverSetData`).

@@ -217,7 +217,7 @@ pub fn scan_transaction<S: WalletStore>(
                 diversifier: identified.i,
                 value: identified.v,
                 k_bytes: identified.k.to_bytes(),
-                memo: identified.memo,
+                memo: identified.memo.clone(),
                 serial_bytes: recovered.s.to_bytes(),
                 tag_bytes: recovered.tag.to_bytes().to_vec(),
                 spent: false,

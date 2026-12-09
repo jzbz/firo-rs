@@ -33,8 +33,8 @@ pub use scanner::{
     transaction_serial_context,
 };
 pub use store::{
-    CoverSetSnapshot, JsonFileStore, MemoryStore, SparkCoinRecord, TrackedAddress, TransparentUtxo,
-    WalletSnapshot, WalletStore,
+    CoverSetSnapshot, DEFAULT_KDF_ITERATIONS, EncryptedFileStore, JsonFileStore, MemoryStore,
+    SparkCoinRecord, TrackedAddress, TransparentUtxo, WalletSnapshot, WalletStore,
 };
 pub use wallet::Wallet;
 
@@ -353,5 +353,89 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn encrypted_file_store_roundtrip_wrong_passphrase_and_tamper() {
+        let dir = std::env::temp_dir().join(format!("firo-wallet-enc-{}", std::process::id()));
+        let path = dir.join("wallet.enc");
+        let _ = std::fs::remove_file(&path);
+
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let m = Mnemonic::parse(phrase).unwrap();
+        let kr = WalletKeyring::from_mnemonic(&m, "", Network::Regtest).unwrap();
+
+        {
+            let store =
+                EncryptedFileStore::open_with_iterations(&path, b"strong-passphrase", 1_000)
+                    .unwrap();
+            let mut wallet = Wallet::new(kr.clone(), store);
+            let addr = wallet.new_transparent_address().unwrap();
+            wallet
+                .store_mut()
+                .upsert_utxo(TransparentUtxo {
+                    outpoint: OutPoint::new(Txid::from_bytes([0x22; 32]), 1),
+                    value: Amount::from_sat(3 * COIN),
+                    script_pubkey_bytes: addr.script_pubkey().into_bytes(),
+                    height: Some(77),
+                    spent: false,
+                    derivation: Some((false, 0)),
+                })
+                .unwrap();
+            wallet.store_mut().set_synced_height(77).unwrap();
+        }
+
+        // Plaintext JSON fields must not appear on disk.
+        let disk_bytes = std::fs::read(&path).unwrap();
+        assert!(disk_bytes.starts_with(b"FIROWAL1"));
+        assert!(!String::from_utf8_lossy(&disk_bytes).contains("synced_height"));
+
+        // Wrong passphrase must fail decryption.
+        assert!(EncryptedFileStore::open(&path, b"wrong-passphrase").is_err());
+
+        // Correct passphrase recovers full wallet state.
+        let reopened = EncryptedFileStore::open(&path, b"strong-passphrase").unwrap();
+        let wallet = Wallet::new(kr, reopened);
+        assert_eq!(wallet.store().synced_height(), 77);
+        assert_eq!(wallet.transparent_balance(), Amount::from_sat(3 * COIN));
+
+        // Tampered header or ciphertext must fail AEAD authentication.
+        let mut tampered = disk_bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(EncryptedFileStore::open(&path, b"strong-passphrase").is_err());
+
+        // Tampered KDF iteration header (bound as AAD) must also fail.
+        let mut tampered_hdr = disk_bytes;
+        tampered_hdr[8] ^= 0x01;
+        std::fs::write(&path, &tampered_hdr).unwrap();
+        assert!(EncryptedFileStore::open(&path, b"strong-passphrase").is_err());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn spark_coin_record_debug_redacts_secrets() {
+        let rec = SparkCoinRecord {
+            coin_bytes: vec![1, 2, 3],
+            coin_hash: firo_hashes::Uint256::ZERO,
+            txid: Txid::from_bytes([0x11; 32]),
+            vout: 0,
+            cover_set_id: 1,
+            height: Some(10),
+            diversifier: 0,
+            value: 500,
+            k_bytes: [0xde; 32],
+            memo: "secret".to_string(),
+            serial_bytes: [0xad; 32],
+            tag_bytes: vec![0u8; 34],
+            spent: false,
+        };
+        let dbg = format!("{rec:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("222")); // 0xde decimal
+        assert!(!dbg.contains("173")); // 0xad decimal
     }
 }

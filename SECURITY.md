@@ -39,20 +39,21 @@ that pin an affected version in `Cargo.lock`.
 
 ### Key material is wiped on drop, not protected in memory
 
-`SecretKey`, `ExtendedPrivKey`, `SpendKey`, `FullViewKey`, `BlsSecretKey`, and
-intermediate BIP39/Spark derivation seeds implement `Zeroize` / `ZeroizeOnDrop`.
-`SecretKey`, `ExtendedPrivKey`, and `SpendKey` redact secrets in `Debug`
-output.
+`SecretKey`, `ExtendedPrivKey`, `SpendKey`, `FullViewKey`, `IncomingViewKey`,
+`BlsSecretKey`, `IdentifiedCoinData`, `RecoveredCoinData`, `InputCoinData`,
+`SparkCoinRecord`, and intermediate BIP39/Spark/Base58Check derivation and
+decode buffers implement `Zeroize` / `ZeroizeOnDrop`. Every secret-bearing type
+redacts secret fields in `Debug` output.
 
 This shrinks the exposure window; it does not close it:
 
 - Values copied by-value before dropping, temporary stack frames inside hash /
-  KDF / elliptic-curve crates, and caller-held serialized strings (such as WIF,
-  `xprv`, or `JsonFileStore` files on disk) remain the caller's responsibility.
-- `JsonFileStore` in `firo-wallet` writes unencrypted JSON (including recovered
-  Spark coin scalars `k` and `s`, though not the BIP39 mnemonic or `SpendKey`).
-  Callers storing wallet state on disk should encrypt at rest or implement a
-  custom encrypted `WalletStore`.
+  KDF / elliptic-curve crates, and caller-held serialized strings (such as WIF
+  or `xprv`) remain the caller's responsibility.
+- `JsonFileStore` in `firo-wallet` writes plaintext JSON for convenience in
+  testing/debugging. For production disk storage, use `EncryptedFileStore`
+  (PBKDF2-HMAC-SHA512 + ChaCha20-Poly1305 AEAD with authenticated header and
+  atomic persistence) or a custom encrypted `WalletStore`.
 
 ### No constant-time guarantees for Firo-specific code
 
@@ -65,6 +66,8 @@ written to be constant-time.
 
 ### Untrusted input
 
+- `base58check_decode` gates input length (`MAX_BASE58_INPUT_LEN = 256`) ahead
+  of quadratic Base58 decoding and wipes its intermediate buffer on every exit.
 - `CompactSize` rejects non-minimal encodings; consensus vector decoding caps
   allocations at 32 MiB (`MAX_VEC_SIZE`), and trailing bytes are rejected.
 - `firo-p2p` validates 4-byte network magic, null-padded ASCII command framing,

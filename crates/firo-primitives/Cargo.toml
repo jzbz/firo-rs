@@ -20,4 +20,5 @@ serde = ["dep:serde", "firo-hashes/serde"]
 [dependencies]
 firo-hashes = { workspace = true, features = ["alloc"] }
 bs58.workspace = true
+zeroize.workspace = true
 serde = { workspace = true, optional = true }

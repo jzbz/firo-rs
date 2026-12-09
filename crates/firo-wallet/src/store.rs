@@ -1,13 +1,20 @@
 //! Pluggable wallet state storage (`WalletStore`), in-memory store, and JSON file store.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use firo_hashes::{BlockHash, PubkeyHash, Txid, Uint256};
 use firo_primitives::encoding::{deserialize, serialize};
 use firo_primitives::{Amount, OutPoint, ScriptBuf, TransparentAddress, TransparentAddressKind};
 use firo_spark::{Coin, SparkPoint, SparkScalar};
+use hmac::{Hmac, Mac};
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::Sha512;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::WalletError;
 
@@ -65,7 +72,9 @@ impl TransparentUtxo {
 }
 
 /// A recovered Spark coin owned by the wallet.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `k_bytes` and `serial_bytes` in [`fmt::Debug`] and zeroizes both on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkCoinRecord {
     /// Serialized Spark [`Coin`] wire bytes.
     pub coin_bytes: Vec<u8>,
@@ -93,6 +102,31 @@ pub struct SparkCoinRecord {
     pub tag_bytes: Vec<u8>,
     /// Whether this coin's linking tag has been seen in a Spark spend transaction.
     pub spent: bool,
+}
+
+impl Drop for SparkCoinRecord {
+    fn drop(&mut self) {
+        self.k_bytes.zeroize();
+        self.serial_bytes.zeroize();
+        self.memo.zeroize();
+    }
+}
+
+impl fmt::Debug for SparkCoinRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SparkCoinRecord")
+            .field("coin_hash", &self.coin_hash)
+            .field("txid", &self.txid)
+            .field("vout", &self.vout)
+            .field("cover_set_id", &self.cover_set_id)
+            .field("height", &self.height)
+            .field("diversifier", &self.diversifier)
+            .field("value", &self.value)
+            .field("k_bytes", &"[REDACTED]")
+            .field("serial_bytes", &"[REDACTED]")
+            .field("spent", &self.spent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SparkCoinRecord {
@@ -457,6 +491,304 @@ impl JsonFileStore {
 }
 
 impl WalletStore for JsonFileStore {
+    fn synced_height(&self) -> u32 {
+        self.inner.synced_height()
+    }
+
+    fn set_synced_height(&mut self, height: u32) -> Result<(), WalletError> {
+        self.inner.set_synced_height(height)?;
+        self.flush()
+    }
+
+    fn next_transparent_index(&mut self, change: bool) -> Result<u32, WalletError> {
+        let idx = self.inner.next_transparent_index(change)?;
+        self.flush()?;
+        Ok(idx)
+    }
+
+    fn next_spark_diversifier(&mut self) -> Result<u64, WalletError> {
+        let d = self.inner.next_spark_diversifier()?;
+        self.flush()?;
+        Ok(d)
+    }
+
+    fn register_address(&mut self, addr: TrackedAddress) -> Result<(), WalletError> {
+        self.inner.register_address(addr)?;
+        self.flush()
+    }
+
+    fn find_address_by_pkh(&self, pkh: &PubkeyHash) -> Option<TrackedAddress> {
+        self.inner.find_address_by_pkh(pkh)
+    }
+
+    fn all_addresses(&self) -> Vec<TrackedAddress> {
+        self.inner.all_addresses()
+    }
+
+    fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError> {
+        self.inner.upsert_utxo(utxo)?;
+        self.flush()
+    }
+
+    fn mark_utxo_spent(&mut self, outpoint: &OutPoint) -> Result<bool, WalletError> {
+        let changed = self.inner.mark_utxo_spent(outpoint)?;
+        if changed {
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    fn unspent_utxos(&self) -> Vec<TransparentUtxo> {
+        self.inner.unspent_utxos()
+    }
+
+    fn all_utxos(&self) -> Vec<TransparentUtxo> {
+        self.inner.all_utxos()
+    }
+
+    fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
+        self.inner.upsert_spark_coin(coin)?;
+        self.flush()
+    }
+
+    fn mark_spark_tag_spent(&mut self, tag_bytes: &[u8]) -> Result<bool, WalletError> {
+        let changed = self.inner.mark_spark_tag_spent(tag_bytes)?;
+        if changed {
+            self.flush()?;
+        }
+        Ok(changed)
+    }
+
+    fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord> {
+        self.inner.unspent_spark_coins()
+    }
+
+    fn all_spark_coins(&self) -> Vec<SparkCoinRecord> {
+        self.inner.all_spark_coins()
+    }
+
+    fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
+        self.inner.put_cover_set(snapshot)?;
+        self.flush()
+    }
+
+    fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
+        self.inner.get_cover_set(cover_set_id)
+    }
+}
+
+/// Magic header for [`EncryptedFileStore`] files (`"FIROWAL1"`).
+const ENCRYPTED_STORE_MAGIC: &[u8; 8] = b"FIROWAL1";
+const ENCRYPTED_STORE_HEADER_LEN: usize = 8 + 4 + 16 + 12;
+
+/// Default PBKDF2-HMAC-SHA512 iteration count for [`EncryptedFileStore`].
+pub const DEFAULT_KDF_ITERATIONS: u32 = 210_000;
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+struct DerivedStoreKey([u8; 32]);
+
+/// PBKDF2-HMAC-SHA512 key derivation (RFC 2898) producing a 32-byte AEAD key.
+fn pbkdf2_hmac_sha512_32(passphrase: &[u8], salt: &[u8], iterations: u32) -> DerivedStoreKey {
+    type HmacSha512 = Hmac<Sha512>;
+
+    let mut mac =
+        <HmacSha512 as Mac>::new_from_slice(passphrase).expect("HMAC accepts any key length");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u: [u8; 64] = mac.finalize().into_bytes().into();
+    let mut t = u;
+
+    for _ in 1..iterations {
+        let mut mac =
+            <HmacSha512 as Mac>::new_from_slice(passphrase).expect("HMAC accepts any key length");
+        mac.update(&u);
+        u = mac.finalize().into_bytes().into();
+        for (tb, ub) in t.iter_mut().zip(u.iter()) {
+            *tb ^= *ub;
+        }
+    }
+
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&t[..32]);
+    u.zeroize();
+    t.zeroize();
+    DerivedStoreKey(key)
+}
+
+/// Encrypted-at-rest [`WalletStore`] backed by PBKDF2-HMAC-SHA512 + ChaCha20-Poly1305 AEAD
+/// with atomic temp-file-and-rename persistence.
+///
+/// File format:
+/// `b"FIROWAL1" (8B) || kdf_iterations (u32 LE) || salt (16B) || nonce (12B) || ciphertext+tag`.
+/// The 40-byte header is bound as AEAD associated data so tampering with KDF parameters,
+/// salt, nonce, or ciphertext fails authentication.
+pub struct EncryptedFileStore {
+    path: PathBuf,
+    kdf_iterations: u32,
+    salt: [u8; 16],
+    key: DerivedStoreKey,
+    inner: MemoryStore,
+}
+
+impl fmt::Debug for EncryptedFileStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptedFileStore")
+            .field("path", &self.path)
+            .field("kdf_iterations", &self.kdf_iterations)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EncryptedFileStore {
+    /// Opens an existing encrypted wallet store at `path` using `passphrase`, or creates a new
+    /// encrypted store with [`DEFAULT_KDF_ITERATIONS`] if `path` does not yet exist.
+    pub fn open(path: impl Into<PathBuf>, passphrase: &[u8]) -> Result<Self, WalletError> {
+        Self::open_with_iterations(path, passphrase, DEFAULT_KDF_ITERATIONS)
+    }
+
+    /// Opens or creates an encrypted wallet store with an explicit PBKDF2 iteration count
+    /// (must be at least `1`). When opening an existing file, the iteration count stored in
+    /// the authenticated file header is used.
+    pub fn open_with_iterations(
+        path: impl Into<PathBuf>,
+        passphrase: &[u8],
+        iterations: u32,
+    ) -> Result<Self, WalletError> {
+        if iterations == 0 {
+            return Err(WalletError::Storage(
+                "KDF iterations must be non-zero".to_string(),
+            ));
+        }
+        let path = path.into();
+        if path.exists() {
+            let blob = std::fs::read(&path).map_err(|e| {
+                WalletError::Storage(format!("failed to read {}: {e}", path.display()))
+            })?;
+            if blob.len() < ENCRYPTED_STORE_HEADER_LEN + 16 {
+                return Err(WalletError::Storage(
+                    "encrypted wallet file is truncated".to_string(),
+                ));
+            }
+            if &blob[0..8] != ENCRYPTED_STORE_MAGIC {
+                return Err(WalletError::Storage(
+                    "invalid encrypted wallet file magic".to_string(),
+                ));
+            }
+            let kdf_iterations = u32::from_le_bytes(blob[8..12].try_into().unwrap());
+            if kdf_iterations == 0 {
+                return Err(WalletError::Storage(
+                    "invalid KDF iteration count in wallet header".to_string(),
+                ));
+            }
+            let mut salt = [0u8; 16];
+            salt.copy_from_slice(&blob[12..28]);
+            let nonce = Nonce::from_slice(&blob[28..40]);
+            let header = &blob[0..ENCRYPTED_STORE_HEADER_LEN];
+            let ciphertext = &blob[ENCRYPTED_STORE_HEADER_LEN..];
+
+            let key = pbkdf2_hmac_sha512_32(passphrase, &salt, kdf_iterations);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&key.0));
+            let mut plaintext = cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: header,
+                    },
+                )
+                .map_err(|_| {
+                    WalletError::Storage(
+                        "failed to decrypt wallet store (wrong passphrase or corrupted file)"
+                            .to_string(),
+                    )
+                })?;
+
+            let snapshot_res = serde_json::from_slice::<WalletSnapshot>(&plaintext)
+                .map_err(|e| WalletError::Storage(format!("invalid decrypted wallet JSON: {e}")));
+            plaintext.zeroize();
+            let snapshot = snapshot_res?;
+
+            Ok(Self {
+                path,
+                kdf_iterations,
+                salt,
+                key,
+                inner: MemoryStore::from_snapshot(snapshot),
+            })
+        } else {
+            let mut salt = [0u8; 16];
+            OsRng.fill_bytes(&mut salt);
+            let key = pbkdf2_hmac_sha512_32(passphrase, &salt, iterations);
+            Ok(Self {
+                path,
+                kdf_iterations: iterations,
+                salt,
+                key,
+                inner: MemoryStore::new(),
+            })
+        }
+    }
+
+    /// Returns the filesystem path of this encrypted store.
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Encrypts the current wallet snapshot with a fresh random 96-bit nonce and writes it
+    /// atomically to disk.
+    pub fn flush(&self) -> Result<(), WalletError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
+                })?;
+            }
+        }
+        let mut plaintext = serde_json::to_vec(self.inner.snapshot())
+            .map_err(|e| WalletError::Storage(format!("failed to serialize wallet JSON: {e}")))?;
+
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+
+        let mut header = [0u8; ENCRYPTED_STORE_HEADER_LEN];
+        header[0..8].copy_from_slice(ENCRYPTED_STORE_MAGIC);
+        header[8..12].copy_from_slice(&self.kdf_iterations.to_le_bytes());
+        header[12..28].copy_from_slice(&self.salt);
+        header[28..40].copy_from_slice(&nonce_bytes);
+
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key.0));
+        let ciphertext_res = cipher.encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &plaintext,
+                aad: &header,
+            },
+        );
+        plaintext.zeroize();
+        let ciphertext = ciphertext_res
+            .map_err(|_| WalletError::Storage("failed to encrypt wallet store".to_string()))?;
+
+        let mut out = Vec::with_capacity(ENCRYPTED_STORE_HEADER_LEN + ciphertext.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&ciphertext);
+
+        let tmp_path = self.path.with_extension("enc.tmp");
+        std::fs::write(&tmp_path, &out).map_err(|e| {
+            WalletError::Storage(format!("failed to write {}: {e}", tmp_path.display()))
+        })?;
+        std::fs::rename(&tmp_path, &self.path).map_err(|e| {
+            WalletError::Storage(format!(
+                "failed to replace {} with {}: {e}",
+                self.path.display(),
+                tmp_path.display()
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+impl WalletStore for EncryptedFileStore {
     fn synced_height(&self) -> u32 {
         self.inner.synced_height()
     }
