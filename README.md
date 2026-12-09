@@ -220,7 +220,7 @@ fn check_progpow_header(header: &BlockHeader, network: Network) -> Result<(), &'
     };
     let epoch = clamped_epoch_number(height, network);
     let ctx = EpochContext::new(epoch);
-    let _pow_hash = verify_header(&ctx, header)?;
+    let _pow_hash = verify_header(header, network, &ctx)?;
     Ok(())
 }
 ```
@@ -292,33 +292,47 @@ client.
 ## Correctness & Verification Status
 
 Every consensus parser, hash, and proof system was written directly against
-`firoorg/firo` and pinned by 66 workspace tests:
+`firoorg/firo` and pinned by unit, vector, adversarial, and real-mainnet
+integration tests:
 
+- **Real mainnet on-chain fixtures** ([mainnet_onchain.rs](crates/firo/tests/mainnet_onchain.rs)):
+  - Mainnet Legacy block `1` and stripped MTP block `120,000`: byte-exact
+    decode, header hash, merkle root, and re-serialization.
+  - Mainnet FiroPoW block `1,426,174`: real mainnet FiroPoW proof-of-work
+    verification (`verify_header` with clamped epoch), v3 `CbTx` coinbase
+    round-trip, and an on-chain P2PKH transaction whose embedded ECDSA
+    signature verifies against our recomputed `legacy_sighash`.
+  - Mainnet `QuorumCommitmentTx` (height `1,426,169`): byte-exact decode and
+    re-serialization.
+  - Mainnet `OP_SPARKMINT` (height `1,426,166`): stream decoding, byte-exact
+    re-serialization, and real mainnet Spark Mint Schnorr proof verification.
+  - Mainnet `TRANSACTION_SPARK_V2` spend (height `1,426,172`, 21.7 KiB
+    payload): byte-exact decode and re-serialization of the full Spark V2
+    payload and `OP_SPARKSMINT` coins, plus verification of the real mainnet
+    Bulletproofs+ range proof and Schnorr value-balance proof.
 - **Genesis blocks & addresses**: Exact `Block::genesis` hashes and merkle
   roots verified against `src/chainparams.cpp` for Mainnet, Testnet, Devnet,
-  and Regtest; real `chainparams.cpp` transparent addresses and all four
-  Exchange prefixes (`EXX`/`EXT`/`EXD`/`EXR`) round-tripped.
-- **Cryptography**: Official BIP32 test vector 1, BIP39 standard vector,
-  Firo Core regtest WIF vectors, legacy v3 `extra_payload` sighash tests,
-  official Dash `Legacy` BLS12-381 threshold signature vector (exact 96-byte
-  share and recovered signature), and IETF `Basic` BLS12-381 test vector.
-- **FiroPoW**: Official `firopow_test_vectors.hpp` full epoch-0 vectors and
-  Mainnet epoch-clamping assertions.
-- **Spark (`V1` & `V2`)**: End-to-end `MintTransaction` and `SpendTransaction`
-  (`V1` and `V2`) proving, wire round-tripping, batched verification
-  (non-power-of-two Grootle and Bulletproofs+ sets), `SparkNameTxData` v2
-  round-trips, and chained Spark V2 spend-of-a-spend recovery through
-  `firo-wallet`.
-- **Evolution, P2P & RPC**: `ProRegTx` / `ProUpServTx` / `CbTx` / `ChainLockSig`
-  / `InstantSendLock` / `MnListDiff` round-trip and signature verification;
-  TCP loopback P2P handshake + `ping`/`getmnlistd`/`clsig` exchange; local mock
-  HTTP server JSON-RPC single, batch, `.cookie`, and raw block decode tests.
+  and Regtest; real `chainparams.cpp` transparent addresses, all four Exchange
+  prefixes (`EXX`/`EXT`/`EXD`/`EXR`), and upstream `base58_keys_invalid.json`
+  rejections.
+- **Cryptography**: Official BIP32 test vectors 1, 2, and 3 (including
+  leading-zero key retention), BIP39 standard vector, 35 diverse rows from
+  `firoorg/firo/src/test/data/sighash.json`, Firo Core regtest WIF vectors,
+  official Dash `Legacy` BLS12-381 threshold signature vector, and IETF
+  `Basic` BLS12-381 test vector.
+- **FiroPoW**: Official `firopow_test_vectors.hpp` full epoch-0 vectors,
+  Mainnet epoch-clamping assertions, and tampered header rejections.
+- **Spark (`V1` & `V2`), Evolution, P2P & RPC**: End-to-end Spark `Mint` and
+  `Spend` (`V1`/`V2`) proving, batched verification, chained Spark V2
+  spend-of-a-spend recovery, tampered-proof negative tests across every ZK
+  component and BLS message, hostile `CompactSize`/`DynBitSet`/`SparkPoint`
+  boundary tests, TCP loopback P2P handshake + Evo message exchange, and local
+  mock HTTP JSON-RPC single/batch/`.cookie`/raw-block tests.
 
-**What has not yet been tested:** Live wire interoperability against a running
-`firod` regtest or mainnet daemon (P2P sync, RPC against live `firod`, and
-broadcasting wallet-built Spark transactions to `firod` for mempool/consensus
-acceptance). Treat cross-client Spark/Evo serialization as pinned to source
-inspection until validated against a live `firod` node.
+**What has not yet been tested:** Live wire sessions against a running `firod`
+regtest or mainnet daemon (live P2P sync, live RPC responses, and submitting
+`firo-wallet`-constructed Spark spends to `firod` for full cover-set Grootle
+and Chaum V2 mempool acceptance).
 
 ## Security Notes
 

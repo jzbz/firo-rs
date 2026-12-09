@@ -52,3 +52,11 @@ firo-wallet = { workspace = true, optional = true }
 [[example]]
 name = "wallet_spark_flow"
 required-features = ["wallet"]
+
+[[test]]
+name = "mainnet_onchain"
+required-features = ["full"]
+
+[dev-dependencies]
+rand_core = { workspace = true, features = ["getrandom"] }
+serde_json.workspace = true
