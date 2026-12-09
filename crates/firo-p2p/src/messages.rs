@@ -432,9 +432,9 @@ impl Decodable for AddrV2Entry {
                 AddrV2::TorV3(bytes)
             }
             AddrV2::NET_I2P => {
-                let bytes: [u8; 32] = raw.try_into().map_err(|_| {
-                    EncodeError::InvalidData("BIP155 I2P address must be 32 bytes")
-                })?;
+                let bytes: [u8; 32] = raw
+                    .try_into()
+                    .map_err(|_| EncodeError::InvalidData("BIP155 I2P address must be 32 bytes"))?;
                 AddrV2::I2p(bytes)
             }
             AddrV2::NET_CJDNS => {

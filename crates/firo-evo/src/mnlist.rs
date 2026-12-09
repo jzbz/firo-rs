@@ -329,7 +329,8 @@ impl SimplifiedMnList {
 
     /// Inserts or replaces an entry.
     pub fn upsert(&mut self, entry: SimplifiedMnListEntry) {
-        self.entries.insert(*entry.pro_reg_tx_hash.as_bytes(), entry);
+        self.entries
+            .insert(*entry.pro_reg_tx_hash.as_bytes(), entry);
     }
 
     /// Removes an entry by `pro_reg_tx_hash`.
