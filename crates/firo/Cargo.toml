@@ -9,7 +9,7 @@ readme.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-include = ["/src/**", "/examples/**", "/tests/**"]
+include = ["/src/**", "/benches/**", "/examples/**", "/tests/**"]
 
 [lints]
 workspace = true
@@ -67,8 +67,14 @@ required-features = ["full"]
 name = "regtest_interop"
 required-features = ["full"]
 
+[[bench]]
+name = "spark_and_pow"
+harness = false
+required-features = ["full"]
+
 [dev-dependencies]
 base64.workspace = true
+criterion.workspace = true
 proptest.workspace = true
 rand_core = { workspace = true, features = ["getrandom"] }
 serde_json.workspace = true

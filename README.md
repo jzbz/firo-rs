@@ -387,6 +387,9 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
 # Optional: live firod -regtest two-way interoperability suite
 FIROD_BIN=/path/to/firod cargo test -p firo --features full --test regtest_interop --release -- --ignored --nocapture
+
+# Criterion benchmarks (FiroPoW header verification & deployed Spark V2 proving/verification)
+cargo bench -p firo --features full --bench spark_and_pow
 ```
 
 ## License
