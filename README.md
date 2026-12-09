@@ -329,10 +329,24 @@ integration tests:
   boundary tests, TCP loopback P2P handshake + Evo message exchange, and local
   mock HTTP JSON-RPC single/batch/`.cookie`/raw-block tests.
 
-**What has not yet been tested:** Live wire sessions against a running `firod`
-regtest or mainnet daemon (live P2P sync, live RPC responses, and submitting
-`firo-wallet`-constructed Spark spends to `firod` for full cover-set Grootle
-and Chaum V2 mempool acceptance).
+- **Live `firod -regtest` interoperability** ([regtest_interop.rs](crates/firo/tests/regtest_interop.rs)):
+  - Verified against official `firod v0.14.18.2` in `-regtest -mobile=1 -txindex=1`:
+    live `.cookie` JSON-RPC (`getblockchaininfo`, `getblock`, `generatetoaddress`,
+    `sendrawtransaction`, `getsparklatestcoinid`, `getsparkanonymityset`), live
+    P2P `version`/`verack` handshake, `ping`/`pong`, and `getheaders` (705
+    headers), plus `firo-wallet`-built transparent P2PKH, `OP_SPARKMINT`, and
+    full deployed-size `TRANSACTION_SPARK_V2` spend (`n=8, m=5` Grootle +
+    `ChaumProofV2` + Schnorr + 64-bit Bulletproofs+) accepted into `firod`'s
+    mempool, mined into regtest blocks, and scanned back into sender and
+    recipient wallets.
+- **Property-based fuzz/round-trip tests** ([proptests.rs](crates/firo/tests/proptests.rs)):
+  - `proptest` panic-freedom suites over arbitrary byte slices and strings for
+    every consensus, address, Spark, Evolution, and P2P decoder, plus round-trip
+    properties for `CompactSize`, `Amount`, `TransparentAddress`, `F4Grumble`,
+    `DynBitSet`, and `RawMessage`.
+
+**What has not yet been tested:** Live mainnet/testnet P2P sync and live LLMQ
+ChainLock / InstantSend / `mnlistdiff` sessions against a masternode network.
 
 ## Security Notes
 
@@ -370,6 +384,9 @@ cargo test --workspace --release --all-features
 cargo check -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+
+# Optional: live firod -regtest two-way interoperability suite
+FIROD_BIN=/path/to/firod cargo test -p firo --features full --test regtest_interop --release -- --ignored --nocapture
 ```
 
 ## License

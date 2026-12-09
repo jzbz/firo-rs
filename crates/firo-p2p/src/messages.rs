@@ -154,7 +154,14 @@ impl Decodable for NetAddr {
     }
 }
 
-/// Timestamped network address (30 bytes, used inside `addr` messages).
+/// Default `CAddress::nTime` initialized by Firo Core (`100_000_000`).
+pub const DEFAULT_CADDR_TIME: u32 = 100_000_000;
+
+/// Timestamped network address (30 bytes, used in `addr` and Firo `version` messages).
+///
+/// Unlike Bitcoin Core (`INIT_PROTO_VERSION = 209 < CADDR_TIME_VERSION = 31402`),
+/// Firo Core sets `INIT_PROTO_VERSION == CADDR_TIME_VERSION == 90013`, so `CAddress`
+/// includes the 4-byte `nTime` field inside `version` messages as well as `addr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TimestampedNetAddr {
@@ -162,6 +169,25 @@ pub struct TimestampedNetAddr {
     pub timestamp: u32,
     /// Network address and services.
     pub addr: NetAddr,
+}
+
+impl TimestampedNetAddr {
+    /// Creates an empty/unspecified `TimestampedNetAddr` with Firo Core's default timestamp.
+    pub const fn empty() -> Self {
+        Self {
+            timestamp: DEFAULT_CADDR_TIME,
+            addr: NetAddr::empty(),
+        }
+    }
+
+    /// Creates a `TimestampedNetAddr` from a standard library [`std::net::SocketAddr`]
+    /// using Firo Core's default `CAddress` timestamp (`100_000_000`).
+    pub fn from_socket_addr(services: ServiceFlags, sock: std::net::SocketAddr) -> Self {
+        Self {
+            timestamp: DEFAULT_CADDR_TIME,
+            addr: NetAddr::from_socket_addr(services, sock),
+        }
+    }
 }
 
 impl Encodable for TimestampedNetAddr {
@@ -180,7 +206,8 @@ impl Decodable for TimestampedNetAddr {
     }
 }
 
-/// `version` handshake message, including Firo's optional trailing `mnauth` challenge.
+/// `version` handshake message, including Firo's timestamped `CAddress` fields and
+/// optional trailing `mnauth` challenge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct VersionMessage {
@@ -190,10 +217,10 @@ pub struct VersionMessage {
     pub services: ServiceFlags,
     /// Sender's current Unix timestamp (seconds).
     pub timestamp: i64,
-    /// Network address of the receiving node.
-    pub receiver: NetAddr,
-    /// Network address of the sending node.
-    pub sender: NetAddr,
+    /// Network address of the receiving node (30-byte Firo `CAddress`).
+    pub receiver: TimestampedNetAddr,
+    /// Network address of the sending node (30-byte Firo `CAddress`).
+    pub sender: TimestampedNetAddr,
     /// Random nonce for self-connection detection.
     pub nonce: u64,
     /// Sub-version / user-agent string (e.g. `"/firo-rs:0.1.0/"`).
@@ -232,8 +259,8 @@ impl Decodable for VersionMessage {
         let version = i32::consensus_decode(reader)?;
         let services = ServiceFlags::consensus_decode(reader)?;
         let timestamp = i64::consensus_decode(reader)?;
-        let receiver = NetAddr::consensus_decode(reader)?;
-        let sender = NetAddr::consensus_decode(reader)?;
+        let receiver = TimestampedNetAddr::consensus_decode(reader)?;
+        let sender = TimestampedNetAddr::consensus_decode(reader)?;
         let nonce = u64::consensus_decode(reader)?;
 
         let ua_len = CompactSize::consensus_decode(reader)?.0 as usize;

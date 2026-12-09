@@ -19,8 +19,9 @@ What "checked against `firoorg/firo`" does and does not mean:
   in the README for exact coverage.
 - **Does not mean:** the library is free of memory-handling, side-channel,
   validation, or logic bugs, that the covered surface is complete, or that
-  anyone has attacked it. Live wire interoperability against a running `firod`
-  node has not yet been tested.
+  anyone has attacked it. Live wire interoperability has been exercised against
+  `firod v0.14.18.2` on regtest, not against mainnet or a live LLMQ masternode
+  network.
 
 ## Reporting a vulnerability
 
@@ -86,9 +87,13 @@ must enforce this rule themselves.
 
 ### Live `firod` interoperability
 
-Cross-implementation wire tests against a running `firod` daemon (P2P sync,
-live RPC, and consensus acceptance of wallet-built Spark transactions) have not
-yet been run.
+The opt-in integration suite `crates/firo/tests/regtest_interop.rs` verifies
+live P2P handshake/`getheaders`, `.cookie` JSON-RPC, and `firod` mempool/block
+acceptance of `firo-wallet`-constructed transparent P2PKH, Spark Mint, and
+deployed-size Spark V2 Spend transactions against `firod v0.14.18.2` on
+regtest. Live mainnet broadcasts and live LLMQ masternode P2P flows
+(`mnlistdiff`, `clsig`, `islock`) have not yet been exercised against a running
+masternode network.
 
 ### Overflow checks are the application's call
 

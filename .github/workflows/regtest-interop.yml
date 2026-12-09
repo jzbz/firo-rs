@@ -1,0 +1,37 @@
+name: Regtest Interop (firod)
+
+on:
+  workflow_dispatch:
+    inputs:
+      firo_version:
+        description: "Firo Core release version (without leading v)"
+        required: false
+        default: "0.14.18.2"
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  regtest-interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download and verify firod binary
+        env:
+          FIRO_VER: ${{ inputs.firo_version || '0.14.18.2' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/firod"
+          cd "$RUNNER_TEMP/firod"
+          curl -fsSL -o SHA256SUMS "https://github.com/firoorg/firo/releases/download/v${FIRO_VER}/SHA256SUMS"
+          curl -fsSL -o "firo-${FIRO_VER}-linux64.tar.gz" "https://github.com/firoorg/firo/releases/download/v${FIRO_VER}/firo-${FIRO_VER}-linux64.tar.gz"
+          grep "firo-${FIRO_VER}-linux64.tar.gz" SHA256SUMS | sha256sum -c -
+          tar -xzf "firo-${FIRO_VER}-linux64.tar.gz"
+          FIROD_BIN="$(find "$RUNNER_TEMP/firod" -maxdepth 3 -name firod -type f | head -n 1)"
+          echo "FIROD_BIN=$FIROD_BIN" >> "$GITHUB_ENV"
+          "$FIROD_BIN" --version | head -n 2
+      - name: Run live firod -regtest interoperability test
+        run: cargo test --locked -p firo --features full --test regtest_interop --release -- --ignored --nocapture

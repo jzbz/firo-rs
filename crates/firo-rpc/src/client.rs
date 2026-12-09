@@ -561,17 +561,22 @@ impl FiroRpcClient {
         self.call_raw("listunspentsparkmints", &[]).await
     }
 
-    /// Calls `getsparkanonymityset <coin_group_id> [start_block_hash]` (mobile/light-wallet RPC).
+    /// Calls `getsparkanonymityset <coin_group_id> <start_block_hash>` (mobile/light-wallet RPC).
+    ///
+    /// Passes an empty string `""` for `start_block_hash` when `None` to fetch the full set.
     pub async fn get_spark_anonymity_set(
         &self,
         coin_group_id: u32,
         start_block_hash: Option<&BlockHash>,
     ) -> Result<Value, RpcError> {
-        let mut params = vec![json!(coin_group_id.to_string())];
-        if let Some(hash) = start_block_hash {
-            params.push(json!(hash.to_string()));
-        }
-        self.call_raw("getsparkanonymityset", &params).await
+        let start = start_block_hash
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        self.call_raw(
+            "getsparkanonymityset",
+            &[json!(coin_group_id.to_string()), json!(start)],
+        )
+        .await
     }
 
     /// Calls `getsparkanonymitysetmeta <coin_group_id>`.

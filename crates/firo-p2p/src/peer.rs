@@ -11,8 +11,8 @@ use tokio::net::TcpStream;
 use crate::error::P2pError;
 use crate::frame::RawMessage;
 use crate::messages::{
-    BlockLocatorMessage, DEFAULT_USER_AGENT, MIN_PEER_PROTO_VERSION, NetAddr, NetworkMessage,
-    PROTOCOL_VERSION, ServiceFlags, VersionMessage,
+    BlockLocatorMessage, DEFAULT_USER_AGENT, MIN_PEER_PROTO_VERSION, NetworkMessage,
+    PROTOCOL_VERSION, ServiceFlags, TimestampedNetAddr, VersionMessage,
 };
 
 /// Configuration for connecting to and handshaking with a Firo P2P peer.
@@ -66,8 +66,8 @@ impl PeerConfig {
             version: self.protocol_version,
             services: self.services,
             timestamp,
-            receiver: NetAddr::from_socket_addr(ServiceFlags::NETWORK, remote),
-            sender: NetAddr::empty(),
+            receiver: TimestampedNetAddr::from_socket_addr(ServiceFlags::NETWORK, remote),
+            sender: TimestampedNetAddr::empty(),
             nonce: self.nonce,
             user_agent: self.user_agent.clone(),
             start_height: self.start_height,

@@ -29,11 +29,11 @@ pub use frame::{
     payload_checksum,
 };
 pub use messages::{
-    BlockLocatorMessage, DEFAULT_USER_AGENT, DMN_PROTO_VERSION, HeadersMessage, InvType, Inventory,
-    LLMQS_PROTO_VERSION, MAX_HEADERS_RESULTS, MAX_INV_SZ, MAX_SUBVERSION_LENGTH,
-    MIN_PEER_PROTO_VERSION, MSG_WITNESS_FLAG, MnAuthMessage, NetAddr, NetworkMessage,
-    PROTOCOL_VERSION, RejectMessage, SendCmpctMessage, ServiceFlags, TimestampedNetAddr,
-    VersionMessage,
+    BlockLocatorMessage, DEFAULT_CADDR_TIME, DEFAULT_USER_AGENT, DMN_PROTO_VERSION, HeadersMessage,
+    InvType, Inventory, LLMQS_PROTO_VERSION, MAX_HEADERS_RESULTS, MAX_INV_SZ,
+    MAX_SUBVERSION_LENGTH, MIN_PEER_PROTO_VERSION, MSG_WITNESS_FLAG, MnAuthMessage, NetAddr,
+    NetworkMessage, PROTOCOL_VERSION, RejectMessage, SendCmpctMessage, ServiceFlags,
+    TimestampedNetAddr, VersionMessage,
 };
 pub use peer::{PeerConfig, PeerConnection};
 
@@ -88,8 +88,8 @@ mod tests {
             version: PROTOCOL_VERSION,
             services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
             timestamp: 1_700_000_000,
-            receiver: NetAddr::empty(),
-            sender: NetAddr::empty(),
+            receiver: TimestampedNetAddr::empty(),
+            sender: TimestampedNetAddr::empty(),
             nonce: 0x0102_0304_0506_0708,
             user_agent: "/Satoshi:0.14.13.0/".to_string(),
             start_height: 950_000,
