@@ -222,6 +222,20 @@ fn bench_spark_v2(c: &mut Criterion) {
         });
     });
 
+    let scan_batch: Vec<_> = (0..256)
+        .map(|i| cover_coins[i % cover_coins.len()].clone())
+        .collect();
+    group.bench_function("coin_identify_batch_256", |b| {
+        b.iter(|| {
+            let found = firo::spark::Coin::identify_batch(
+                black_box(&scan_batch),
+                black_box(&params),
+                black_box(&bob_ivk),
+            );
+            black_box(found)
+        });
+    });
+
     group.bench_function("mint_prove_1_coin", |b| {
         b.iter(|| {
             let tx = MintTransaction::new(

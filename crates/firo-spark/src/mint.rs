@@ -89,6 +89,27 @@ impl MintTransaction {
         schnorr.verify(&value_statement, &self.value_proof)
     }
 
+    /// Verifies a batch of [`MintTransaction`] proofs, using `rayon` parallelism when the
+    /// `parallel` feature is enabled.
+    pub fn verify_batch(txs: &[Self], params: &Params) -> Result<bool, SparkError> {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            txs.par_iter()
+                .try_fold(|| true, |acc, tx| Ok(acc && tx.verify(params)?))
+                .try_reduce(|| true, |a, b| Ok(a && b))
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            for tx in txs {
+                if !tx.verify(params)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+
     /// Serializes each coin payload for `OP_SPARKMINT` outputs, appending `value_proof`
     /// to the first coin stream (matching `MintTransaction::getMintedCoinsSerialized`).
     pub fn serialize_coin_streams(&self) -> Vec<Vec<u8>> {

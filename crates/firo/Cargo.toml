@@ -38,7 +38,8 @@ serde = [
     "firo-evo?/serde",
     "firo-p2p?/serde",
 ]
-full = ["std", "crypto", "pow", "spark", "evo", "p2p", "rpc", "wallet", "serde"]
+parallel = ["std", "firo-spark?/parallel", "firo-wallet?/parallel"]
+full = ["std", "crypto", "pow", "spark", "evo", "p2p", "rpc", "wallet", "serde", "parallel"]
 
 [dependencies]
 firo-hashes.workspace = true

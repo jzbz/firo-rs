@@ -14,6 +14,10 @@ include = ["/src/**"]
 [lints]
 workspace = true
 
+[features]
+default = []
+parallel = ["firo-spark/parallel"]
+
 [dependencies]
 firo-hashes = { workspace = true, features = ["std", "serde"] }
 firo-primitives = { workspace = true, features = ["std", "serde"] }

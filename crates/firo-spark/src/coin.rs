@@ -327,6 +327,37 @@ impl Coin {
         })
     }
 
+    /// Scans a slice of [`Coin`]s with `ivk`, returning `(index, IdentifiedCoinData)` for every
+    /// coin addressed to `ivk` in ascending index order.
+    ///
+    /// Uses `rayon` work-stealing parallelism when the `parallel` crate feature is enabled, and
+    /// falls back to sequential iteration otherwise.
+    pub fn identify_batch(
+        coins: &[Self],
+        params: &Params,
+        ivk: &IncomingViewKey,
+    ) -> Vec<(usize, IdentifiedCoinData)> {
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            let mut found: Vec<(usize, IdentifiedCoinData)> = coins
+                .par_iter()
+                .enumerate()
+                .filter_map(|(idx, coin)| coin.identify(params, ivk).ok().map(|id| (idx, id)))
+                .collect();
+            found.sort_unstable_by_key(|(idx, _)| *idx);
+            found
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            coins
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, coin)| coin.identify(params, ivk).ok().map(|id| (idx, id)))
+                .collect()
+        }
+    }
+
     /// Recovers the coin serial scalar `s` and linking tag `T` using `fvk` (`Coin::recover`).
     pub fn recover(
         &self,
@@ -456,5 +487,43 @@ mod tests {
             // Verify serial commitment relation: s*F + D == S
             assert_eq!(params.f * recovered.s + fvk.d_point(), coin.s);
         }
+    }
+
+    #[test]
+    fn identify_batch_returns_matching_coins_in_order() {
+        let params = Params::test_params();
+        let alice_sk = SpendKey::random(&mut UnwrapErr(SysRng));
+        let alice_ivk = alice_sk.incoming_view_key(&params);
+        let alice_addr = SparkAddress::from_incoming_view_key(&alice_ivk, 3, &params);
+
+        let bob_sk = SpendKey::random(&mut UnwrapErr(SysRng));
+        let bob_ivk = bob_sk.incoming_view_key(&params);
+        let bob_addr = SparkAddress::from_incoming_view_key(&bob_ivk, 1, &params);
+
+        let mut coins = Vec::new();
+        for idx in 0..16u64 {
+            let target = if idx.is_multiple_of(5) {
+                &alice_addr
+            } else {
+                &bob_addr
+            };
+            let coin = Coin::new(
+                &params,
+                CoinType::Mint,
+                SparkScalar::random(&mut UnwrapErr(SysRng)),
+                target,
+                (idx + 1) * 1_000,
+                &alloc::format!("c-{idx}"),
+                b"batch-ctx".to_vec(),
+            )
+            .unwrap();
+            coins.push(coin);
+        }
+
+        let found = Coin::identify_batch(&coins, &params, &alice_ivk);
+        let indices: Vec<usize> = found.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indices, [0, 5, 10, 15]);
+        assert_eq!(found[2].1.memo, "c-10");
+        assert_eq!(found[2].1.v, 11_000);
     }
 }

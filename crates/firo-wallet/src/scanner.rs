@@ -222,15 +222,18 @@ pub fn scan_transaction_view<S: WalletStore>(
     }
 
     // 4. Identify and recover any Spark coins (`OP_SPARKMINT` and `OP_SPARKSMINT`) belonging to us.
-    for (vout, coin) in extract_spark_coins(tx, params)? {
-        if let Ok(identified) = coin.identify(params, ivk) {
+    let extracted = extract_spark_coins(tx, params)?;
+    if !extracted.is_empty() {
+        let coins: Vec<Coin> = extracted.iter().map(|(_, c)| c.clone()).collect();
+        for (idx, identified) in Coin::identify_batch(&coins, params, ivk) {
+            let (vout, ref coin) = extracted[idx];
             let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
                 let recovered = coin.recover(params, fvk, &identified)?;
                 (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
             } else {
                 ([0u8; 32], Vec::new())
             };
-            let coin_bytes = serialize(&coin);
+            let coin_bytes = serialize(coin);
             let record = SparkCoinRecord {
                 coin_bytes,
                 coin_hash: coin.hash(),
@@ -270,6 +273,9 @@ pub fn scan_block<S: WalletStore>(
 }
 
 /// Scans every transaction in `block` at `height` with an optional [`FullViewKey`] (watch-only).
+///
+/// When the `parallel` feature is enabled, all Spark coins across every transaction in `block`
+/// are identified in parallel via `Coin::identify_batch` while store updates remain deterministic.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_block_view<S: WalletStore>(
     block: &Block,
@@ -281,10 +287,126 @@ pub fn scan_block_view<S: WalletStore>(
     store: &mut S,
 ) -> Result<ScanReport, WalletError> {
     let mut total = ScanReport::default();
-    for tx in &block.transactions {
-        let r = scan_transaction_view(tx, Some(height), cover_set_id, params, fvk, ivk, store)?;
-        total.merge(&r);
+
+    // Collect all Spark coins across the entire block so `Coin::identify_batch` can scan the
+    // whole block in parallel when `parallel` is enabled.
+    let mut block_spark_meta: Vec<(usize, firo_hashes::Txid, u32)> = Vec::new();
+    let mut block_spark_coins: Vec<Coin> = Vec::new();
+    let mut tx_ids = Vec::with_capacity(block.transactions.len());
+
+    for (tx_idx, tx) in block.transactions.iter().enumerate() {
+        let txid = tx.txid();
+        tx_ids.push(txid);
+        for (vout, coin) in extract_spark_coins(tx, params)? {
+            block_spark_meta.push((tx_idx, txid, vout));
+            block_spark_coins.push(coin);
+        }
     }
+
+    let mut identified_by_tx: std::collections::BTreeMap<
+        usize,
+        Vec<(usize, firo_spark::IdentifiedCoinData)>,
+    > = std::collections::BTreeMap::new();
+    if !block_spark_coins.is_empty() {
+        for (coin_idx, identified) in Coin::identify_batch(&block_spark_coins, params, ivk) {
+            let (tx_idx, _, _) = block_spark_meta[coin_idx];
+            identified_by_tx
+                .entry(tx_idx)
+                .or_default()
+                .push((coin_idx, identified));
+        }
+    }
+
+    // Apply all transparent and Spark state transitions in deterministic transaction order.
+    for (tx_idx, tx) in block.transactions.iter().enumerate() {
+        let txid = tx_ids[tx_idx];
+        let mut report = ScanReport::default();
+
+        for inp in &tx.inputs {
+            if !inp.previous_output.is_null()
+                && store.mark_utxo_spent(&inp.previous_output, Some(height))?
+            {
+                report.transparent_spent += 1;
+            }
+        }
+
+        if fvk.is_some() && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
+            for tag in extract_spark_spend_tags(tx, params)? {
+                if store.mark_spark_tag_spent(&tag.to_bytes(), Some(height))? {
+                    report.spark_spent += 1;
+                }
+            }
+        }
+
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            let pkh = out.script_pubkey.p2pkh_pubkey_hash().or_else(|| {
+                let b = out.script_pubkey.as_bytes();
+                if b.len() == 26
+                    && b[0] == Opcode::OP_EXCHANGEADDR.to_u8()
+                    && b[1] == Opcode::OP_DUP.to_u8()
+                    && b[2] == Opcode::OP_HASH160.to_u8()
+                    && b[3] == 20
+                    && b[24] == Opcode::OP_EQUALVERIFY.to_u8()
+                    && b[25] == Opcode::OP_CHECKSIG.to_u8()
+                {
+                    let mut arr = [0u8; 20];
+                    arr.copy_from_slice(&b[4..24]);
+                    Some(PubkeyHash::from_bytes(arr))
+                } else {
+                    None
+                }
+            });
+
+            if let Some(pkh) = pkh
+                && let Some(tracked) = store.find_address_by_pkh(&pkh)
+            {
+                store.upsert_utxo(TransparentUtxo {
+                    outpoint: OutPoint::new(txid, vout as u32),
+                    value: out.value,
+                    script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
+                    height: Some(height),
+                    spent: false,
+                    spent_height: None,
+                    derivation: Some((tracked.change, tracked.index)),
+                })?;
+                report.transparent_received += 1;
+            }
+        }
+
+        if let Some(matches) = identified_by_tx.remove(&tx_idx) {
+            for (coin_idx, identified) in matches {
+                let (_, _, vout) = block_spark_meta[coin_idx];
+                let coin = &block_spark_coins[coin_idx];
+                let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
+                    let recovered = coin.recover(params, fvk, &identified)?;
+                    (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
+                } else {
+                    ([0u8; 32], Vec::new())
+                };
+                let record = SparkCoinRecord {
+                    coin_bytes: serialize(coin),
+                    coin_hash: coin.hash(),
+                    txid,
+                    vout,
+                    cover_set_id,
+                    height: Some(height),
+                    diversifier: identified.i,
+                    value: identified.v,
+                    k_bytes: identified.k.to_bytes(),
+                    memo: identified.memo.clone(),
+                    serial_bytes,
+                    tag_bytes,
+                    spent: false,
+                    spent_height: None,
+                };
+                store.upsert_spark_coin(record)?;
+                report.spark_received += 1;
+            }
+        }
+
+        total.merge(&report);
+    }
+
     if height > store.synced_height() {
         store.set_synced_height(height)?;
     }
