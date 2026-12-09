@@ -114,7 +114,7 @@ impl SecretKey {
         let sig: Signature = sk
             .sign_prehash(digest)
             .expect("32-byte prehash signing is infallible");
-        let normalized = sig.normalize_s().unwrap_or(sig);
+        let normalized = sig.normalize_s();
         EcdsaSignature(normalized)
     }
 
@@ -122,9 +122,7 @@ impl SecretKey {
     /// and its recovery ID (0..=3).
     pub fn sign_digest_recoverable(&self, digest: &[u8; 32]) -> (EcdsaSignature, u8) {
         let sk = self.signing_key();
-        let (sig, recid) = sk
-            .sign_prehash_recoverable(digest)
-            .expect("32-byte recoverable prehash signing is infallible");
+        let (sig, recid) = sk.sign_prehash_recoverable(digest);
         // k256's sign_prehash_recoverable already normalizes S to low-S and adjusts recid.
         (EcdsaSignature(sig), recid.to_byte())
     }
@@ -182,7 +180,7 @@ impl PublicKey {
 
     /// Returns the 33-byte compressed SEC1 encoding.
     pub fn to_compressed_bytes(&self) -> [u8; 33] {
-        let ep = self.key.to_encoded_point(true);
+        let ep = self.key.to_sec1_point(true);
         let mut out = [0u8; 33];
         out.copy_from_slice(ep.as_bytes());
         out
@@ -190,7 +188,7 @@ impl PublicKey {
 
     /// Returns the 65-byte uncompressed SEC1 encoding.
     pub fn to_uncompressed_bytes(&self) -> [u8; 65] {
-        let ep = self.key.to_encoded_point(false);
+        let ep = self.key.to_sec1_point(false);
         let mut out = [0u8; 65];
         out.copy_from_slice(ep.as_bytes());
         out
@@ -198,10 +196,7 @@ impl PublicKey {
 
     /// Serializes according to [`Self::is_compressed`].
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.key
-            .to_encoded_point(self.compressed)
-            .as_bytes()
-            .to_vec()
+        self.key.to_sec1_point(self.compressed).as_bytes().to_vec()
     }
 
     /// Computes `Hash160(pubkey)` over the key's canonical serialization.

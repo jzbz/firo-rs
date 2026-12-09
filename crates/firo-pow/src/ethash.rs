@@ -90,7 +90,7 @@ fn is_prime(n: u32) -> bool {
     if n == 2 || n == 3 {
         return true;
     }
-    if n % 2 == 0 || n % 3 == 0 {
+    if n.is_multiple_of(2) || n.is_multiple_of(3) {
         return false;
     }
     let mut d = 5u64;
@@ -109,7 +109,7 @@ pub fn find_largest_prime(mut upper_bound: u32) -> u32 {
     if upper_bound <= 2 {
         return 2;
     }
-    if upper_bound % 2 == 0 {
+    if upper_bound.is_multiple_of(2) {
         upper_bound -= 1;
     }
     while !is_prime(upper_bound) {

@@ -11,9 +11,13 @@ use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
 use k256::elliptic_curve::Group;
+use k256::elliptic_curve::ff::PrimeField;
+use k256::elliptic_curve::hazmat::FieldArithmetic;
 use k256::elliptic_curve::point::AffineCoordinates;
-use k256::elliptic_curve::sec1::ToEncodedPoint;
-use k256::{AffinePoint, FieldElement, ProjectivePoint};
+use k256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+use k256::{AffinePoint, ProjectivePoint, Sec1Point, Secp256k1};
+
+type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
 use crate::error::SparkError;
 use crate::scalar::SparkScalar;
@@ -53,7 +57,7 @@ impl SparkPoint {
             return out;
         }
         let affine = self.0.to_affine();
-        let encoded = affine.to_encoded_point(true);
+        let encoded = affine.to_sec1_point(true);
         let bytes = encoded.as_bytes();
         // SEC1 compressed: bytes[0] is 0x02 (even y) or 0x03 (odd y), bytes[1..33] is x.
         out[0..32].copy_from_slice(&bytes[1..33]);
@@ -75,13 +79,13 @@ impl SparkPoint {
         let x_bytes: [u8; 32] = bytes[0..32].try_into().unwrap();
         // Match secp256k1_fe_set_b32 (reduces x mod p = 2^256 - 0x1000003d1 if x >= p).
         let x = if let Some(fe) =
-            Option::<FieldElement>::from(FieldElement::from_bytes(&x_bytes.into()))
+            Option::<FieldElement>::from(FieldElement::from_repr(x_bytes.into()))
         {
             fe
         } else {
             // p <= x < 2^256 => x - p = (x mod 2^64) + 0x1_0000_03d1 (wrapping 64-bit).
             let lo = u64::from_be_bytes(x_bytes[24..32].try_into().unwrap());
-            FieldElement::from_u64(lo.wrapping_add(0x0000_0001_0000_03d1))
+            FieldElement::from(lo.wrapping_add(0x0000_0001_0000_03d1))
         };
 
         // Compute rhs = x^3 + 7 and check if quadratic residue (secp256k1_ge_set_xquad).
@@ -89,8 +93,7 @@ impl SparkPoint {
         let x3 = x2 * x;
         let rhs = x3 + FieldElement::from(7u64);
         let y_opt: Option<FieldElement> = rhs.sqrt().into();
-        let mut y = y_opt.ok_or(SparkError::InvalidPoint)?;
-        y = y.normalize();
+        let mut y = y_opt.ok_or(SparkError::InvalidPoint)?.normalize();
 
         // Exact match to secp256k1_ge_set_xo_var:
         //   if (secp256k1_fe_is_odd(&r->y) != (int)oddness) { negate(&r->y); }
@@ -104,15 +107,15 @@ impl SparkPoint {
         let final_odd = bool::from(y.is_odd());
         let mut sec1 = [0u8; 33];
         sec1[0] = if final_odd { 0x03 } else { 0x02 };
-        sec1[1..33].copy_from_slice(&x.normalize().to_bytes());
+        sec1[1..33].copy_from_slice(&x.to_repr());
 
-        let affine = k256::EncodedPoint::from_bytes(sec1)
+        let affine = Sec1Point::from_bytes(sec1)
             .ok()
-            .and_then(|ep| Option::<AffinePoint>::from(AffinePoint::from_encoded_point(&ep)))
+            .and_then(|ep| Option::<AffinePoint>::from(AffinePoint::from_sec1_point(&ep)))
             .ok_or(SparkError::InvalidPoint)?;
 
         // Sanity check x matches normalized x.
-        debug_assert_eq!(affine.x().as_slice(), x.normalize().to_bytes().as_slice());
+        debug_assert_eq!(affine.x().as_slice(), x.to_repr().as_slice());
         Ok(Self(ProjectivePoint::from(affine)))
     }
 
@@ -199,7 +202,6 @@ impl SparkPoint {
 }
 
 // Required for `AffinePoint::from_encoded_point`.
-use k256::elliptic_curve::sec1::FromEncodedPoint;
 
 impl Add for SparkPoint {
     type Output = Self;

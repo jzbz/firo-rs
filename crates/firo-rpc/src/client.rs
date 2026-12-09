@@ -646,7 +646,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, RpcError> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(RpcError::HexDecode("odd hex string length".to_string()));
     }
     let bytes = s.as_bytes();

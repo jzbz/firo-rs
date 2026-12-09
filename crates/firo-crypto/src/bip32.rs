@@ -293,7 +293,7 @@ impl ExtendedPrivKey {
         }
 
         let parent_scalar =
-            <Scalar as Reduce<U256>>::reduce_bytes((&self.secret_key.to_bytes()).into());
+            <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(&self.secret_key.to_bytes()));
         let child_scalar = parent_scalar + tweak;
         if bool::from(child_scalar.is_zero()) {
             return Err(CryptoError::InvalidBip32(
@@ -444,7 +444,7 @@ impl ExtendedPubKey {
         let child_point = (ProjectivePoint::GENERATOR * tweak + parent_point).to_affine();
         let verifying = k256::ecdsa::VerifyingKey::from_affine(child_point)
             .map_err(|_| CryptoError::InvalidBip32("derived child point at infinity"))?;
-        let child_pk = PublicKey::from_slice(verifying.to_encoded_point(true).as_bytes())?;
+        let child_pk = PublicKey::from_slice(verifying.to_sec1_point(true).as_bytes())?;
 
         Ok(Self {
             network: self.network,

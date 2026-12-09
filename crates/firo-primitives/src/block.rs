@@ -397,7 +397,7 @@ pub fn compute_merkle_root(txids: &[Txid]) -> (MerkleRoot, bool) {
     let mut mutated = false;
 
     while layer.len() > 1 {
-        if layer.len() % 2 != 0 {
+        if !layer.len().is_multiple_of(2) {
             let last = *layer.last().expect("non-empty layer");
             layer.push(last);
         }

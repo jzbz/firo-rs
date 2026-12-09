@@ -49,7 +49,9 @@ impl SparkScalar {
     /// Parses 32 big-endian bytes, reducing modulo `n` if `>= n`.
     #[inline]
     pub fn from_bytes_mod_order(bytes: &[u8; SCALAR_LEN]) -> Self {
-        Self(<Scalar as Reduce<U256>>::reduce_bytes(bytes.into()))
+        Self(<Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(
+            bytes,
+        )))
     }
 
     /// Serializes to 32 big-endian bytes (matches `Scalar::serialize`).
