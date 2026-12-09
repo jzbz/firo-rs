@@ -1,5 +1,6 @@
 //! Async TCP peer connection and handshake client for Firo P2P nodes.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,7 +12,7 @@ use tokio::net::TcpStream;
 use crate::error::P2pError;
 use crate::frame::RawMessage;
 use crate::messages::{
-    BlockLocatorMessage, DEFAULT_USER_AGENT, MIN_PEER_PROTO_VERSION, NetworkMessage,
+    BlockLocatorMessage, DEFAULT_USER_AGENT, Inventory, MIN_PEER_PROTO_VERSION, NetworkMessage,
     PROTOCOL_VERSION, ServiceFlags, TimestampedNetAddr, VersionMessage,
 };
 
@@ -36,6 +37,13 @@ pub struct PeerConfig {
     pub mnauth_challenge: Option<Uint256>,
     /// Per-operation I/O timeout.
     pub timeout: Duration,
+    /// Minimum remote peer protocol version accepted during outbound handshakes
+    /// (defaults to [`MIN_PEER_PROTO_VERSION`]; set to `0` for crawlers inspecting older peers).
+    pub min_peer_protocol_version: i32,
+    /// Whether to send `sendaddrv2` (BIP155) before `verack` to opt into `addrv2` responses.
+    pub send_addrv2: bool,
+    /// Whether to send `sendheaders` (BIP130) immediately after completing the handshake.
+    pub send_headers: bool,
 }
 
 impl PeerConfig {
@@ -54,11 +62,15 @@ impl PeerConfig {
             nonce,
             mnauth_challenge: None,
             timeout: Duration::from_secs(15),
+            min_peer_protocol_version: MIN_PEER_PROTO_VERSION,
+            send_addrv2: false,
+            send_headers: false,
         }
     }
 
-    /// Builds a [`VersionMessage`] for the given remote peer socket address.
-    pub fn build_version(&self, remote: SocketAddr) -> VersionMessage {
+    /// Builds a [`VersionMessage`] for an explicit `receiver` address (useful for SOCKS5 / Tor
+    /// streams where the socket peer address is the local proxy).
+    pub fn build_version_for(&self, receiver: TimestampedNetAddr) -> VersionMessage {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
@@ -66,7 +78,7 @@ impl PeerConfig {
             version: self.protocol_version,
             services: self.services,
             timestamp,
-            receiver: TimestampedNetAddr::from_socket_addr(ServiceFlags::NETWORK, remote),
+            receiver,
             sender: TimestampedNetAddr::empty(),
             nonce: self.nonce,
             user_agent: self.user_agent.clone(),
@@ -74,6 +86,14 @@ impl PeerConfig {
             relay: self.relay,
             mnauth_challenge: self.mnauth_challenge,
         }
+    }
+
+    /// Builds a [`VersionMessage`] for the given remote peer socket address.
+    pub fn build_version(&self, remote: SocketAddr) -> VersionMessage {
+        self.build_version_for(TimestampedNetAddr::from_socket_addr(
+            ServiceFlags::NETWORK,
+            remote,
+        ))
     }
 }
 
@@ -84,6 +104,8 @@ pub struct PeerConnection {
     network: Network,
     timeout: Duration,
     peer_version: Option<VersionMessage>,
+    peer_supports_addrv2: bool,
+    buffered: VecDeque<NetworkMessage>,
 }
 
 impl PeerConnection {
@@ -104,6 +126,8 @@ impl PeerConnection {
             network,
             timeout,
             peer_version: None,
+            peer_supports_addrv2: false,
+            buffered: VecDeque::new(),
         }
     }
 
@@ -113,15 +137,39 @@ impl PeerConnection {
         self.network
     }
 
+    /// Returns the configured per-operation I/O timeout.
+    #[inline]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Updates the per-operation I/O timeout for subsequent reads and writes.
+    #[inline]
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
     /// Returns the remote peer's `version` message once the handshake has completed.
     #[inline]
     pub fn peer_version(&self) -> Option<&VersionMessage> {
         self.peer_version.as_ref()
     }
 
+    /// Returns `true` if the remote peer sent `sendaddrv2` (BIP155) during handshake.
+    #[inline]
+    pub const fn peer_supports_addrv2(&self) -> bool {
+        self.peer_supports_addrv2
+    }
+
     /// Returns the remote TCP socket address.
     pub fn peer_addr(&self) -> Result<SocketAddr, P2pError> {
         Ok(self.stream.peer_addr()?)
+    }
+
+    /// Consumes this connection and returns the underlying [`TcpStream`].
+    #[inline]
+    pub fn into_inner(self) -> TcpStream {
+        self.stream
     }
 
     /// Sends one typed [`NetworkMessage`] over the TCP stream.
@@ -132,8 +180,8 @@ impl PeerConnection {
             .map_err(|_| P2pError::Timeout)?
     }
 
-    /// Receives and decodes the next [`NetworkMessage`] from the TCP stream.
-    pub async fn recv(&mut self) -> Result<NetworkMessage, P2pError> {
+    /// Reads the next [`NetworkMessage`] directly from the wire, bypassing `self.buffered`.
+    async fn recv_wire(&mut self) -> Result<NetworkMessage, P2pError> {
         let magic = self.network.magic();
         let raw =
             tokio::time::timeout(self.timeout, RawMessage::read_from(&mut self.stream, magic))
@@ -142,25 +190,51 @@ impl PeerConnection {
         NetworkMessage::from_raw(&raw, self.network)
     }
 
-    /// Executes an outbound `version`/`verack` handshake with the remote peer.
+    /// Receives and decodes the next [`NetworkMessage`] from the peer, draining any messages
+    /// buffered during the handshake before reading from the TCP stream.
+    pub async fn recv(&mut self) -> Result<NetworkMessage, P2pError> {
+        if let Some(msg) = self.buffered.pop_front() {
+            return Ok(msg);
+        }
+        self.recv_wire().await
+    }
+
+    /// Executes an outbound `version`/`verack` handshake using the TCP socket's remote address
+    /// as the `receiver` field in `version`.
     pub async fn handshake_outbound(
         &mut self,
         config: &PeerConfig,
     ) -> Result<VersionMessage, P2pError> {
         let remote = self.stream.peer_addr()?;
-        let our_version = config.build_version(remote);
+        let receiver = TimestampedNetAddr::from_socket_addr(ServiceFlags::NETWORK, remote);
+        self.handshake_outbound_with_receiver(config, receiver)
+            .await
+    }
+
+    /// Executes an outbound `version`/`verack` handshake with an explicit `receiver` address
+    /// (for example, [`TimestampedNetAddr::empty()`] when dialing through a SOCKS5 / Tor proxy).
+    ///
+    /// Any non-handshake messages pipelined by the remote peer before `verack` (such as `addr`,
+    /// `addrv2`, `inv`, `spork`, or unknown commands) are buffered and returned by subsequent
+    /// [`Self::recv`] calls.
+    pub async fn handshake_outbound_with_receiver(
+        &mut self,
+        config: &PeerConfig,
+        receiver: TimestampedNetAddr,
+    ) -> Result<VersionMessage, P2pError> {
+        let our_version = config.build_version_for(receiver);
         self.send(&NetworkMessage::Version(our_version)).await?;
 
         let mut got_verack = false;
         let mut peer_version: Option<VersionMessage> = None;
 
         while !(got_verack && peer_version.is_some()) {
-            match self.recv().await? {
+            match self.recv_wire().await? {
                 NetworkMessage::Version(v) => {
-                    if v.version < MIN_PEER_PROTO_VERSION {
+                    if v.version < config.min_peer_protocol_version {
                         return Err(P2pError::HandshakeFailed(format!(
-                            "peer protocol version {} < minimum {MIN_PEER_PROTO_VERSION}",
-                            v.version
+                            "peer protocol version {} < minimum {}",
+                            v.version, config.min_peer_protocol_version
                         )));
                     }
                     if v.nonce == config.nonce {
@@ -169,6 +243,9 @@ impl PeerConnection {
                         ));
                     }
                     peer_version = Some(v);
+                    if config.send_addrv2 {
+                        self.send(&NetworkMessage::SendAddrV2).await?;
+                    }
                     self.send(&NetworkMessage::Verack).await?;
                 }
                 NetworkMessage::Verack => {
@@ -183,21 +260,27 @@ impl PeerConnection {
                         r.message, r.code, r.reason
                     )));
                 }
-                // Firo/Bitcoin peers may pipeline signaling messages (e.g. sendheaders,
-                // sendaddrv2, sendcmpct, mnauth) right after version/verack; ignore during handshake.
+                NetworkMessage::SendAddrV2 => {
+                    self.peer_supports_addrv2 = true;
+                }
+                // Firo/Bitcoin peers may pipeline signaling or early messages (e.g. sendheaders,
+                // sendcmpct, feefilter, mnauth, spork, addr, inv) around version/verack.
+                // Ignore pure signaling frames and buffer data messages for subsequent `recv()`.
                 NetworkMessage::SendHeaders
-                | NetworkMessage::SendAddrV2
                 | NetworkMessage::SendCmpct(_)
                 | NetworkMessage::FeeFilter(_)
                 | NetworkMessage::MnAuth(_)
                 | NetworkMessage::QSendRecSigs(_) => {}
                 other => {
-                    return Err(P2pError::UnexpectedMessage {
-                        expected: "version or verack",
-                        got: other.command().to_string(),
-                    });
+                    if self.buffered.len() < 64 {
+                        self.buffered.push_back(other);
+                    }
                 }
             }
+        }
+
+        if config.send_headers {
+            self.send(&NetworkMessage::SendHeaders).await?;
         }
 
         let v = peer_version.ok_or_else(|| {
@@ -214,7 +297,7 @@ impl PeerConnection {
         config: &PeerConfig,
     ) -> Result<VersionMessage, P2pError> {
         let remote = self.stream.peer_addr()?;
-        let peer_v = match self.recv().await? {
+        let peer_v = match self.recv_wire().await? {
             NetworkMessage::Version(v) => v,
             other => {
                 return Err(P2pError::UnexpectedMessage {
@@ -225,26 +308,34 @@ impl PeerConnection {
         };
         let our_version = config.build_version(remote);
         self.send(&NetworkMessage::Version(our_version)).await?;
+        if config.send_addrv2 {
+            self.send(&NetworkMessage::SendAddrV2).await?;
+        }
         self.send(&NetworkMessage::Verack).await?;
 
         loop {
-            match self.recv().await? {
+            match self.recv_wire().await? {
                 NetworkMessage::Verack => break,
                 NetworkMessage::Ping(nonce) => {
                     self.send(&NetworkMessage::Pong(nonce)).await?;
                 }
+                NetworkMessage::SendAddrV2 => {
+                    self.peer_supports_addrv2 = true;
+                }
                 NetworkMessage::SendHeaders
-                | NetworkMessage::SendAddrV2
                 | NetworkMessage::SendCmpct(_)
                 | NetworkMessage::FeeFilter(_)
-                | NetworkMessage::MnAuth(_) => {}
+                | NetworkMessage::MnAuth(_)
+                | NetworkMessage::QSendRecSigs(_) => {}
                 other => {
-                    return Err(P2pError::UnexpectedMessage {
-                        expected: "verack",
-                        got: other.command().to_string(),
-                    });
+                    if self.buffered.len() < 64 {
+                        self.buffered.push_back(other);
+                    }
                 }
             }
+        }
+        if config.send_headers {
+            self.send(&NetworkMessage::SendHeaders).await?;
         }
         self.peer_version = Some(peer_v.clone());
         Ok(peer_v)
@@ -276,6 +367,21 @@ impl PeerConnection {
             stop_hash,
         )))
         .await
+    }
+
+    /// Sends a `getaddr` request asking the remote peer for known peer addresses.
+    pub async fn request_addr(&mut self) -> Result<(), P2pError> {
+        self.send(&NetworkMessage::GetAddr).await
+    }
+
+    /// Sends a `getdata` request for the specified inventory objects (blocks, transactions, etc.).
+    pub async fn request_data(&mut self, inventory: Vec<Inventory>) -> Result<(), P2pError> {
+        self.send(&NetworkMessage::GetData(inventory)).await
+    }
+
+    /// Sends a BIP35 `mempool` request asking the peer to announce its current mempool inventory.
+    pub async fn request_mempool(&mut self) -> Result<(), P2pError> {
+        self.send(&NetworkMessage::MemPool).await
     }
 
     /// Sends a DIP4 `getmnlistd` request for the Deterministic Masternode List diff between

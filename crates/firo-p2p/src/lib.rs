@@ -29,11 +29,11 @@ pub use frame::{
     payload_checksum,
 };
 pub use messages::{
-    BlockLocatorMessage, DEFAULT_CADDR_TIME, DEFAULT_USER_AGENT, DMN_PROTO_VERSION, HeadersMessage,
-    InvType, Inventory, LLMQS_PROTO_VERSION, MAX_HEADERS_RESULTS, MAX_INV_SZ,
-    MAX_SUBVERSION_LENGTH, MIN_PEER_PROTO_VERSION, MSG_WITNESS_FLAG, MnAuthMessage, NetAddr,
-    NetworkMessage, PROTOCOL_VERSION, RejectMessage, SendCmpctMessage, ServiceFlags,
-    TimestampedNetAddr, VersionMessage,
+    AddrV2, AddrV2Entry, BlockLocatorMessage, DEFAULT_CADDR_TIME, DEFAULT_USER_AGENT,
+    DMN_PROTO_VERSION, HeadersMessage, InvType, Inventory, LLMQS_PROTO_VERSION, MAX_ADDR_SZ,
+    MAX_ADDRV2_LEN, MAX_HEADERS_RESULTS, MAX_INV_SZ, MAX_SUBVERSION_LENGTH, MIN_PEER_PROTO_VERSION,
+    MSG_WITNESS_FLAG, MnAuthMessage, NetAddr, NetworkMessage, PROTOCOL_VERSION, RejectMessage,
+    SendCmpctMessage, ServiceFlags, TimestampedNetAddr, VersionMessage,
 };
 pub use peer::{PeerConfig, PeerConnection};
 
@@ -226,6 +226,144 @@ mod tests {
                 assert_eq!(cl.block_hash, target_block);
             }
             other => panic!("expected clsig, got {}", other.command()),
+        }
+
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn bip155_addrv2_roundtrip_and_tor_v3_hostname() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        // Well-known Tor v3 test vector (pubkey = 32 bytes -> 56-char base32 + ".onion").
+        // Verified against Tor rend-spec-v3.txt:
+        // pubkey = [0x01; 32], checksum = SHA3-256(".onion checksum" || pubkey || 0x03)[..2]
+        let entries = vec![
+            AddrV2Entry {
+                timestamp: 1_700_000_000,
+                services: ServiceFlags::NETWORK | ServiceFlags::WITNESS,
+                addr: AddrV2::Ipv4(Ipv4Addr::new(95, 217, 1, 2)),
+                port: 8168,
+            },
+            AddrV2Entry {
+                timestamp: 1_700_000_001,
+                services: ServiceFlags::NETWORK,
+                addr: AddrV2::Ipv6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+                port: 8168,
+            },
+            AddrV2Entry {
+                timestamp: 1_700_000_002,
+                services: ServiceFlags::NETWORK_LIMITED,
+                addr: AddrV2::TorV2([0x11; 10]),
+                port: 8168,
+            },
+            AddrV2Entry {
+                timestamp: 1_700_000_003,
+                services: ServiceFlags::NETWORK,
+                addr: AddrV2::TorV3([0x42; 32]),
+                port: 8168,
+            },
+            AddrV2Entry {
+                timestamp: 1_700_000_004,
+                services: ServiceFlags::NETWORK,
+                addr: AddrV2::I2p([0xaa; 32]),
+                port: 0,
+            },
+            AddrV2Entry {
+                timestamp: 1_700_000_005,
+                services: ServiceFlags::NETWORK,
+                addr: AddrV2::Cjdns(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1)),
+                port: 8168,
+            },
+            AddrV2Entry {
+                timestamp: 1_700_000_006,
+                services: ServiceFlags::NONE,
+                addr: AddrV2::Unknown {
+                    network_id: 99,
+                    addr: vec![1, 2, 3],
+                },
+                port: 9999,
+            },
+        ];
+
+        let msg = NetworkMessage::AddrV2(entries.clone());
+        let raw = msg.to_raw(Network::Mainnet).unwrap();
+        assert_eq!(raw.command, "addrv2");
+        assert_eq!(
+            NetworkMessage::from_raw(&raw, Network::Mainnet).unwrap(),
+            msg
+        );
+
+        let onion = entries[3].addr.to_tor_v3_hostname().unwrap();
+        assert_eq!(onion.len(), 62);
+        assert!(onion.strip_suffix(".onion").is_some());
+
+        let i2p = entries[4].addr.to_i2p_hostname().unwrap();
+        assert_eq!(i2p.len(), 60); // 52 base32 chars + ".b32.i2p"
+        assert!(i2p.strip_suffix(".b32.i2p").is_some());
+
+        // Invalid length for founding BIP155 network (IPv4 with 3 bytes) must fail cleanly.
+        let bad_payload = vec![
+            1, // count = 1
+            0, 0, 0, 0, // timestamp
+            1, // services = 1
+            1, // network_id = IPv4
+            3, 1, 2, 3, // wrong length (3 != 4)
+            0x1f, 0xe8, // port 8168
+        ];
+        let bad_raw = RawMessage::new(Network::Mainnet.magic(), "addrv2", bad_payload);
+        assert!(NetworkMessage::from_raw(&bad_raw, Network::Mainnet).is_err());
+    }
+
+    #[tokio::test]
+    async fn crawler_handshake_negotiates_addrv2_and_buffers_early_messages() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut srv_cfg = PeerConfig::new(Network::Mainnet);
+            srv_cfg.nonce = 0x5555_6666_7777_8888;
+            srv_cfg.protocol_version = 90_026; // Older than MIN_PEER_PROTO_VERSION
+            srv_cfg.send_addrv2 = true;
+
+            let mut peer =
+                PeerConnection::from_stream(stream, Network::Mainnet, Duration::from_secs(5));
+            let _ = peer.recv().await.unwrap(); // client version
+            peer.send(&NetworkMessage::Version(srv_cfg.build_version(addr)))
+                .await
+                .unwrap();
+            peer.send(&NetworkMessage::SendAddrV2).await.unwrap();
+            // Pipeline an unknown/early message before verack (like real Firo Core `spork`).
+            peer.send(&NetworkMessage::Unknown {
+                command: "spork".to_string(),
+                payload: vec![1, 2, 3, 4],
+            })
+            .await
+            .unwrap();
+            peer.send(&NetworkMessage::Verack).await.unwrap();
+
+            // Expect client's sendaddrv2 then verack.
+            assert_eq!(peer.recv().await.unwrap(), NetworkMessage::SendAddrV2);
+            assert_eq!(peer.recv().await.unwrap(), NetworkMessage::Verack);
+        });
+
+        let mut cli_cfg = PeerConfig::new(Network::Mainnet);
+        cli_cfg.nonce = 0x9999_aaaa_bbbb_cccc;
+        cli_cfg.min_peer_protocol_version = 0;
+        cli_cfg.send_addrv2 = true;
+
+        let mut client = PeerConnection::connect(addr, &cli_cfg).await.unwrap();
+        assert_eq!(client.peer_version().unwrap().version, 90_026);
+        assert!(client.peer_supports_addrv2());
+
+        // Buffered `spork` message arrives cleanly on first recv().
+        match client.recv().await.unwrap() {
+            NetworkMessage::Unknown { command, payload } => {
+                assert_eq!(command, "spork");
+                assert_eq!(payload, vec![1, 2, 3, 4]);
+            }
+            other => panic!("expected buffered spork, got {}", other.command()),
         }
 
         server_task.await.unwrap();

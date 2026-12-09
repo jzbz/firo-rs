@@ -68,6 +68,10 @@ required-features = ["full"]
 name = "regtest_interop"
 required-features = ["full"]
 
+[[test]]
+name = "mainnet_p2p_smoke"
+required-features = ["full"]
+
 [[bench]]
 name = "spark_and_pow"
 harness = false

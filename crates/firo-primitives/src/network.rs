@@ -72,6 +72,12 @@ impl Network {
         self.params().default_rpc_port
     }
 
+    /// Official DNS seed hostnames for initial P2P peer discovery.
+    #[inline]
+    pub const fn dns_seeds(self) -> &'static [&'static str] {
+        self.params().dns_seeds
+    }
+
     /// Base58Check prefix byte for P2PKH transparent addresses.
     #[inline]
     pub const fn p2pkh_prefix(self) -> u8 {
@@ -185,6 +191,8 @@ pub struct ChainParams {
     pub default_p2p_port: u16,
     /// Default JSON-RPC port.
     pub default_rpc_port: u16,
+    /// Official DNS seed hostnames (`vSeeds` in `src/chainparams.cpp`).
+    pub dns_seeds: &'static [&'static str],
     /// Base58Check P2PKH prefix byte.
     pub p2pkh_prefix: u8,
     /// Base58Check P2SH prefix byte.
@@ -263,6 +271,17 @@ pub const MAINNET_PARAMS: ChainParams = ChainParams {
     magic: [0xe3, 0xd9, 0xfe, 0xf1],
     default_p2p_port: 8168,
     default_rpc_port: 8888,
+    dns_seeds: &[
+        "amsterdam.firo.org",
+        "australia.firo.org",
+        "chicago.firo.org",
+        "london.firo.org",
+        "frankfurt.firo.org",
+        "newjersey.firo.org",
+        "sanfrancisco.firo.org",
+        "tokyo.firo.org",
+        "singapore.firo.org",
+    ],
     p2pkh_prefix: 82,
     p2sh_prefix: 7,
     exchange_prefix: [0x01, 0xb9, 0xbb],
@@ -300,6 +319,7 @@ pub const TESTNET_PARAMS: ChainParams = ChainParams {
     magic: [0xcf, 0xfc, 0xbe, 0xea],
     default_p2p_port: 18168,
     default_rpc_port: 18888,
+    dns_seeds: &["evo1.firo.org", "evo2.firo.org"],
     p2pkh_prefix: 65,
     p2sh_prefix: 178,
     exchange_prefix: [0x01, 0xb9, 0xb1],
@@ -337,6 +357,7 @@ pub const DEVNET_PARAMS: ChainParams = ChainParams {
     magic: [0xcf, 0xfc, 0xbe, 0xeb],
     default_p2p_port: 38168,
     default_rpc_port: 38888,
+    dns_seeds: &["devnet1.firo.org", "devnet2.firo.org"],
     p2pkh_prefix: 66,
     p2sh_prefix: 179,
     exchange_prefix: [0x01, 0xb9, 0x8e],
@@ -374,6 +395,7 @@ pub const REGTEST_PARAMS: ChainParams = ChainParams {
     magic: [0xfa, 0xbf, 0xb5, 0xda],
     default_p2p_port: 18444,
     default_rpc_port: 28888,
+    dns_seeds: &[],
     p2pkh_prefix: 65,
     p2sh_prefix: 178,
     exchange_prefix: [0x01, 0xb9, 0xac],

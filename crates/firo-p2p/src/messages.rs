@@ -5,6 +5,7 @@
 //! in `firoorg/firo`.
 
 use core::ops::{BitAnd, BitOr, BitOrAssign};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use firo_crypto::bls::BLS_SIGNATURE_SIZE;
 use firo_evo::{
@@ -15,6 +16,7 @@ use firo_primitives::encoding::{
     CompactSize, Decodable, Encodable, EncodeError, Read, Write, deserialize, serialize,
 };
 use firo_primitives::{Block, BlockHeader, Network, Transaction};
+use sha3::{Digest, Sha3_256};
 
 use crate::error::P2pError;
 use crate::frame::RawMessage;
@@ -36,6 +38,12 @@ pub const DEFAULT_USER_AGENT: &str = "/firo-rs:0.1.0/";
 
 /// Maximum number of entries allowed in a single `inv` / `getdata` / `notfound` message.
 pub const MAX_INV_SZ: usize = 50_000;
+
+/// Maximum number of address entries allowed in a single `addr` or `addrv2` message.
+pub const MAX_ADDR_SZ: usize = 1_000;
+
+/// Maximum raw address byte length allowed by BIP155 `addrv2` (`MAX_ADDRV2_SIZE`).
+pub const MAX_ADDRV2_LEN: usize = 512;
 
 /// Maximum number of headers allowed in a single `headers` message (`MAX_HEADERS_RESULTS`).
 pub const MAX_HEADERS_RESULTS: usize = 2_000;
@@ -203,6 +211,254 @@ impl Decodable for TimestampedNetAddr {
         let timestamp = u32::consensus_decode(reader)?;
         let addr = NetAddr::consensus_decode(reader)?;
         Ok(Self { timestamp, addr })
+    }
+}
+
+/// Encodes `bytes` in lowercase unpadded RFC 4648 base32 (used for `.onion` and `.b32.i2p` hosts).
+fn encode_base32_lower(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let mut buf: u16 = 0;
+    let mut bits: u8 = 0;
+    for &b in bytes {
+        buf = (buf << 8) | u16::from(b);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buf >> bits) & 0x1f) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((buf << (5 - bits)) & 0x1f) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+/// BIP155 network address carried inside an `addrv2` message (`BIP155Network` in `src/netaddress.h`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum AddrV2 {
+    /// IPv4 address (network ID `1`, 4 bytes).
+    Ipv4(Ipv4Addr),
+    /// IPv6 address (network ID `2`, 16 bytes).
+    Ipv6(Ipv6Addr),
+    /// Deprecated Tor v2 onion address (network ID `3`, 10 bytes).
+    TorV2([u8; 10]),
+    /// Tor v3 onion Ed25519 public key (network ID `4`, 32 bytes).
+    TorV3([u8; 32]),
+    /// I2P destination SHA-256 hash (network ID `5`, 32 bytes).
+    I2p([u8; 32]),
+    /// CJDNS IPv6 address starting with `0xfc` (network ID `6`, 16 bytes).
+    Cjdns(Ipv6Addr),
+    /// Unrecognized future BIP155 network ID and raw address bytes (up to [`MAX_ADDRV2_LEN`]).
+    Unknown {
+        /// Raw BIP155 network identifier byte.
+        network_id: u8,
+        /// Raw address payload bytes.
+        addr: Vec<u8>,
+    },
+}
+
+impl AddrV2 {
+    /// BIP155 network ID for IPv4.
+    pub const NET_IPV4: u8 = 1;
+    /// BIP155 network ID for IPv6.
+    pub const NET_IPV6: u8 = 2;
+    /// BIP155 network ID for Tor v2.
+    pub const NET_TORV2: u8 = 3;
+    /// BIP155 network ID for Tor v3.
+    pub const NET_TORV3: u8 = 4;
+    /// BIP155 network ID for I2P.
+    pub const NET_I2P: u8 = 5;
+    /// BIP155 network ID for CJDNS.
+    pub const NET_CJDNS: u8 = 6;
+
+    /// Returns the 1-byte BIP155 network identifier.
+    #[inline]
+    pub const fn network_id(&self) -> u8 {
+        match self {
+            Self::Ipv4(_) => Self::NET_IPV4,
+            Self::Ipv6(_) => Self::NET_IPV6,
+            Self::TorV2(_) => Self::NET_TORV2,
+            Self::TorV3(_) => Self::NET_TORV3,
+            Self::I2p(_) => Self::NET_I2P,
+            Self::Cjdns(_) => Self::NET_CJDNS,
+            Self::Unknown { network_id, .. } => *network_id,
+        }
+    }
+
+    /// Converts an IPv4, IPv6, or CJDNS address to a [`SocketAddr`] with the given TCP `port`.
+    pub fn to_socket_addr(&self, port: u16) -> Option<SocketAddr> {
+        match self {
+            Self::Ipv4(ip) => Some(SocketAddr::V4(SocketAddrV4::new(*ip, port))),
+            Self::Ipv6(ip) | Self::Cjdns(ip) => {
+                Some(SocketAddr::V6(SocketAddrV6::new(*ip, port, 0, 0)))
+            }
+            Self::TorV2(_) | Self::TorV3(_) | Self::I2p(_) | Self::Unknown { .. } => None,
+        }
+    }
+
+    /// Formats a Tor v3 address as its canonical 62-character `<base32>.onion` hostname
+    /// (`base32(pubkey || SHA3_256(".onion checksum" || pubkey || 0x03)[..2] || 0x03) + ".onion"`).
+    pub fn to_tor_v3_hostname(&self) -> Option<String> {
+        let Self::TorV3(pubkey) = self else {
+            return None;
+        };
+        let mut hasher = Sha3_256::new();
+        hasher.update(b".onion checksum");
+        hasher.update(pubkey);
+        hasher.update([0x03u8]);
+        let digest = hasher.finalize();
+
+        let mut payload = [0u8; 35];
+        payload[..32].copy_from_slice(pubkey);
+        payload[32] = digest[0];
+        payload[33] = digest[1];
+        payload[34] = 0x03;
+
+        let mut host = encode_base32_lower(&payload);
+        host.push_str(".onion");
+        Some(host)
+    }
+
+    /// Formats an I2P address as its canonical `<base32>.b32.i2p` hostname.
+    pub fn to_i2p_hostname(&self) -> Option<String> {
+        let Self::I2p(hash) = self else {
+            return None;
+        };
+        let mut host = encode_base32_lower(hash);
+        host.push_str(".b32.i2p");
+        Some(host)
+    }
+
+    /// Returns a human-readable host string for known address types (IP, `.onion`, `.b32.i2p`).
+    pub fn to_host_string(&self) -> Option<String> {
+        match self {
+            Self::Ipv4(ip) => Some(ip.to_string()),
+            Self::Ipv6(ip) | Self::Cjdns(ip) => Some(ip.to_string()),
+            Self::TorV2(raw) => {
+                let mut host = encode_base32_lower(raw);
+                host.push_str(".onion");
+                Some(host)
+            }
+            Self::TorV3(_) => self.to_tor_v3_hostname(),
+            Self::I2p(_) => self.to_i2p_hostname(),
+            Self::Unknown { .. } => None,
+        }
+    }
+}
+
+/// Timestamped BIP155 peer address entry carried inside an `addrv2` message (`CAddress` with `ADDRV2_FORMAT`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AddrV2Entry {
+    /// Unix timestamp (seconds) when the node was last seen active.
+    pub timestamp: u32,
+    /// Services advertised by the node (encoded as `CompactSize` per BIP155).
+    pub services: ServiceFlags,
+    /// Network-typed peer address.
+    pub addr: AddrV2,
+    /// TCP port (serialized big-endian on the wire).
+    pub port: u16,
+}
+
+impl Encodable for AddrV2Entry {
+    fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        let mut n = self.timestamp.consensus_encode(writer)?;
+        n += CompactSize(self.services.0).consensus_encode(writer)?;
+        n += self.addr.network_id().consensus_encode(writer)?;
+        let raw_bytes: Vec<u8> = match &self.addr {
+            AddrV2::Ipv4(ip) => ip.octets().to_vec(),
+            AddrV2::Ipv6(ip) | AddrV2::Cjdns(ip) => ip.octets().to_vec(),
+            AddrV2::TorV2(b) => b.to_vec(),
+            AddrV2::TorV3(b) | AddrV2::I2p(b) => b.to_vec(),
+            AddrV2::Unknown { addr, .. } => {
+                if addr.len() > MAX_ADDRV2_LEN {
+                    return Err(EncodeError::OversizedVector {
+                        len: addr.len() as u64,
+                    });
+                }
+                addr.clone()
+            }
+        };
+        n += CompactSize(raw_bytes.len() as u64).consensus_encode(writer)?;
+        writer.write_all(&raw_bytes)?;
+        n += raw_bytes.len();
+        writer.write_all(&self.port.to_be_bytes())?;
+        n += 2;
+        Ok(n)
+    }
+}
+
+impl Decodable for AddrV2Entry {
+    fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        let timestamp = u32::consensus_decode(reader)?;
+        let services = ServiceFlags(CompactSize::consensus_decode(reader)?.0);
+        let network_id = u8::consensus_decode(reader)?;
+        let addr_len = CompactSize::consensus_decode(reader)?.0 as usize;
+        if addr_len > MAX_ADDRV2_LEN {
+            return Err(EncodeError::OversizedVector {
+                len: addr_len as u64,
+            });
+        }
+        let mut raw = vec![0u8; addr_len];
+        reader.read_exact(&mut raw)?;
+
+        let addr = match network_id {
+            AddrV2::NET_IPV4 => {
+                let octets: [u8; 4] = raw
+                    .try_into()
+                    .map_err(|_| EncodeError::InvalidData("BIP155 IPv4 address must be 4 bytes"))?;
+                AddrV2::Ipv4(Ipv4Addr::from(octets))
+            }
+            AddrV2::NET_IPV6 => {
+                let octets: [u8; 16] = raw.try_into().map_err(|_| {
+                    EncodeError::InvalidData("BIP155 IPv6 address must be 16 bytes")
+                })?;
+                AddrV2::Ipv6(Ipv6Addr::from(octets))
+            }
+            AddrV2::NET_TORV2 => {
+                let bytes: [u8; 10] = raw.try_into().map_err(|_| {
+                    EncodeError::InvalidData("BIP155 TorV2 address must be 10 bytes")
+                })?;
+                AddrV2::TorV2(bytes)
+            }
+            AddrV2::NET_TORV3 => {
+                let bytes: [u8; 32] = raw.try_into().map_err(|_| {
+                    EncodeError::InvalidData("BIP155 TorV3 address must be 32 bytes")
+                })?;
+                AddrV2::TorV3(bytes)
+            }
+            AddrV2::NET_I2P => {
+                let bytes: [u8; 32] = raw.try_into().map_err(|_| {
+                    EncodeError::InvalidData("BIP155 I2P address must be 32 bytes")
+                })?;
+                AddrV2::I2p(bytes)
+            }
+            AddrV2::NET_CJDNS => {
+                let octets: [u8; 16] = raw.try_into().map_err(|_| {
+                    EncodeError::InvalidData("BIP155 CJDNS address must be 16 bytes")
+                })?;
+                AddrV2::Cjdns(Ipv6Addr::from(octets))
+            }
+            other => AddrV2::Unknown {
+                network_id: other,
+                addr: raw,
+            },
+        };
+
+        let mut port_be = [0u8; 2];
+        reader.read_exact(&mut port_be)?;
+        let port = u16::from_be_bytes(port_be);
+
+        Ok(Self {
+            timestamp,
+            services,
+            addr,
+            port,
+        })
     }
 }
 
@@ -666,6 +922,8 @@ pub enum NetworkMessage {
     Verack,
     /// `addr` peer address list.
     Addr(Vec<TimestampedNetAddr>),
+    /// `addrv2` BIP155 peer address list.
+    AddrV2(Vec<AddrV2Entry>),
     /// `sendaddrv2` BIP155 signalling.
     SendAddrV2,
     /// `inv` inventory announcement.
@@ -753,6 +1011,7 @@ impl NetworkMessage {
             Self::Version(_) => "version",
             Self::Verack => "verack",
             Self::Addr(_) => "addr",
+            Self::AddrV2(_) => "addrv2",
             Self::SendAddrV2 => "sendaddrv2",
             Self::Inv(_) => "inv",
             Self::GetData(_) => "getdata",
@@ -790,6 +1049,7 @@ impl NetworkMessage {
                 Vec::new()
             }
             Self::Addr(addrs) => encode_bounded_vec(addrs)?,
+            Self::AddrV2(addrs) => encode_bounded_vec(addrs)?,
             Self::Inv(v) | Self::GetData(v) | Self::NotFound(v) => encode_bounded_vec(v)?,
             Self::GetBlocks(m) | Self::GetHeaders(m) => serialize(m),
             Self::Headers(m) => m.encode_payload()?,
@@ -816,7 +1076,8 @@ impl NetworkMessage {
         let msg = match raw.command.as_str() {
             "version" => Self::Version(deserialize(p)?),
             "verack" => Self::Verack,
-            "addr" => Self::Addr(decode_bounded_vec(p, 1_000)?),
+            "addr" => Self::Addr(decode_bounded_vec(p, MAX_ADDR_SZ)?),
+            "addrv2" => Self::AddrV2(decode_bounded_vec(p, MAX_ADDR_SZ)?),
             "sendaddrv2" => Self::SendAddrV2,
             "inv" => Self::Inv(decode_bounded_vec(p, MAX_INV_SZ)?),
             "getdata" => Self::GetData(decode_bounded_vec(p, MAX_INV_SZ)?),

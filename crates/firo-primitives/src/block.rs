@@ -395,18 +395,20 @@ pub fn compute_merkle_root(txids: &[Txid]) -> (MerkleRoot, bool) {
     let mut mutated = false;
 
     while layer.len() > 1 {
-        if !layer.len().is_multiple_of(2) {
-            let last = *layer.last().expect("non-empty layer");
-            layer.push(last);
-        }
-        let mut next = Vec::with_capacity(layer.len() / 2);
-        for pair in layer.as_chunks::<2>().0 {
-            if pair[0] == pair[1] {
-                mutated = true;
-            }
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+        for chunk in layer.chunks(2) {
+            let left = &chunk[0];
+            let right = if chunk.len() == 2 {
+                if chunk[0] == chunk[1] {
+                    mutated = true;
+                }
+                &chunk[1]
+            } else {
+                left
+            };
             let mut engine = Sha256dEngine::new();
-            engine.input(&pair[0]);
-            engine.input(&pair[1]);
+            engine.input(left);
+            engine.input(right);
             next.push(engine.finalize().to_bytes());
         }
         layer = next;
@@ -525,9 +527,20 @@ mod tests {
     fn merkle_root_detects_duplicate_mutation() {
         let a = Txid::from_bytes([1; 32]);
         let b = Txid::from_bytes([2; 32]);
+        let c = Txid::from_bytes([3; 32]);
         let (root_ok, mut_ok) = compute_merkle_root(&[a, b]);
         assert!(!mut_ok);
         assert!(!root_ok.is_zero());
+
+        // Odd leaf counts duplicate the trailing element without marking mutation.
+        let (root_odd, mut_odd) = compute_merkle_root(&[a, b, c]);
+        assert!(!mut_odd);
+        assert!(!root_odd.is_zero());
+
+        // Explicit duplicate pair with same merkle root as [a, b, c] IS mutated (CVE-2012-2459).
+        let (root_odd_dup, mut_odd_dup) = compute_merkle_root(&[a, b, c, c]);
+        assert!(mut_odd_dup);
+        assert_eq!(root_odd, root_odd_dup);
 
         let (_, mut_dup) = compute_merkle_root(&[a, a]);
         assert!(mut_dup);

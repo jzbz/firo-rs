@@ -294,14 +294,14 @@ impl Decodable for MnListDiff {
 
 /// In-memory Simplified Deterministic Masternode List (`CSimplifiedMNList`).
 ///
-/// Entries are kept canonically ordered by `pro_reg_tx_hash` (unsigned 256-bit
-/// little-endian comparison matching `uint256::Compare` in Firo Core).
+/// Entries are kept canonically ordered by `pro_reg_tx_hash` using raw byte-order
+/// `memcmp` (`*txid.as_bytes()`), matching `base_blob::Compare` in Firo Core.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SimplifiedMnList {
     /// Block hash at which this list is valid.
     pub block_hash: BlockHash,
-    /// Map keyed by big-endian bytes of `pro_reg_tx_hash` so iteration order matches
-    /// Firo Core's `uint256::operator<` (`memcmp` from MSB to LSB).
+    /// Map keyed by raw internal bytes of `pro_reg_tx_hash` so iteration order matches
+    /// Firo Core's `uint256::Compare` (`memcmp(data, other.data, 32)`).
     entries: BTreeMap<[u8; 32], SimplifiedMnListEntry>,
 }
 
@@ -329,18 +329,17 @@ impl SimplifiedMnList {
 
     /// Inserts or replaces an entry.
     pub fn upsert(&mut self, entry: SimplifiedMnListEntry) {
-        self.entries
-            .insert(be_sort_key(&entry.pro_reg_tx_hash), entry);
+        self.entries.insert(*entry.pro_reg_tx_hash.as_bytes(), entry);
     }
 
     /// Removes an entry by `pro_reg_tx_hash`.
     pub fn remove(&mut self, pro_reg_tx_hash: &Txid) -> Option<SimplifiedMnListEntry> {
-        self.entries.remove(&be_sort_key(pro_reg_tx_hash))
+        self.entries.remove(pro_reg_tx_hash.as_bytes())
     }
 
     /// Looks up a masternode entry by `pro_reg_tx_hash`.
     pub fn get(&self, pro_reg_tx_hash: &Txid) -> Option<&SimplifiedMnListEntry> {
-        self.entries.get(&be_sort_key(pro_reg_tx_hash))
+        self.entries.get(pro_reg_tx_hash.as_bytes())
     }
 
     /// Iterates over all entries in canonical `pro_reg_tx_hash` order.
@@ -375,15 +374,6 @@ impl SimplifiedMnList {
         }
         Ok(next)
     }
-}
-
-/// Converts a little-endian `Txid` into big-endian bytes so `BTreeMap` ordering
-/// matches Bitcoin/Firo `uint256::Compare` (most-significant byte first).
-#[inline]
-fn be_sort_key(txid: &Txid) -> [u8; 32] {
-    let mut be = *txid.as_bytes();
-    be.reverse();
-    be
 }
 
 #[cfg(test)]
@@ -447,5 +437,23 @@ mod tests {
         let (root, mutated) = updated.calc_merkle_root();
         assert!(!mutated);
         assert_eq!(root.as_bytes(), e2.calc_hash().as_bytes());
+
+        // Ordering must match `base_blob::Compare` (`memcmp` from byte 0 to byte 31).
+        let mut id_first = [0u8; 32];
+        id_first[0] = 0x01;
+        id_first[31] = 0xff;
+        let mut id_second = [0u8; 32];
+        id_second[0] = 0x02;
+        id_second[31] = 0x00;
+
+        let mut list = SimplifiedMnList::new(BlockHash::ZERO);
+        let mut m1 = e1;
+        m1.pro_reg_tx_hash = Txid::from_bytes(id_first);
+        let mut m2 = e2;
+        m2.pro_reg_tx_hash = Txid::from_bytes(id_second);
+        list.upsert(m2.clone());
+        list.upsert(m1.clone());
+        let ordered: Vec<Txid> = list.iter().map(|e| e.pro_reg_tx_hash).collect();
+        assert_eq!(ordered, vec![m1.pro_reg_tx_hash, m2.pro_reg_tx_hash]);
     }
 }

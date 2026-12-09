@@ -29,6 +29,7 @@ firo-hashes = { workspace = true, features = ["std"] }
 firo-primitives = { workspace = true, features = ["std"] }
 firo-crypto = { workspace = true, features = ["std"] }
 firo-evo = { workspace = true, features = ["std"] }
+sha3 = { workspace = true }
 tokio.workspace = true
 serde = { workspace = true, optional = true }
 

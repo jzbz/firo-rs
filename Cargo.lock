@@ -917,6 +917,7 @@ dependencies = [
  "firo-hashes",
  "firo-primitives",
  "serde",
+ "sha3",
  "tokio",
 ]
 
