@@ -4,7 +4,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec};
+use firo_primitives::encoding::{
+    Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
+};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroize;
 
@@ -298,9 +300,7 @@ impl Chaum {
             || s_pts[0].is_identity()
             || t_pts[0].is_identity()
         {
-            return Err(SparkError::InvalidProof(
-                "bad Chaum single-input semantics",
-            ));
+            return Err(SparkError::InvalidProof("bad Chaum single-input semantics"));
         }
 
         let c = self.challenge_v1(mu, s_pts, t_pts, proof.a1, &proof.a2);
@@ -403,7 +403,9 @@ impl Chaum {
 
         let c = self.challenge_v2(mu, context, s_pts, t_pts, &a1, &a2);
         if c.is_zero() {
-            return Err(SparkError::InvalidProof("unexpected zero Chaum v2 challenge"));
+            return Err(SparkError::InvalidProof(
+                "unexpected zero Chaum v2 challenge",
+            ));
         }
 
         let mut t1 = Vec::with_capacity(n);
@@ -419,13 +421,7 @@ impl Chaum {
         s.zeroize();
         t.zeroize();
 
-        Ok(ChaumProofV2 {
-            a1,
-            a2,
-            t1,
-            t2,
-            t3,
-        })
+        Ok(ChaumProofV2 { a1, a2, t1, t2, t3 })
     }
 
     /// Verifies a componentwise [`ChaumProofV2`] (`Chaum::verify_v2`).
@@ -504,7 +500,11 @@ mod tests {
         let p1 = chaum
             .prove_v1(mu, &xs, &ys, &zs, &s_pts, &t_pts, &mut OsRng)
             .unwrap();
-        assert!(chaum.verify_v1(mu, &s_pts, &t_pts, &p1, &mut OsRng).unwrap());
+        assert!(
+            chaum
+                .verify_v1(mu, &s_pts, &t_pts, &p1, &mut OsRng)
+                .unwrap()
+        );
         assert!(
             !chaum
                 .verify_v1(SparkScalar::from_u64(1), &s_pts, &t_pts, &p1, &mut OsRng)
@@ -513,7 +513,15 @@ mod tests {
 
         // V1 single-input
         let p1_single = chaum
-            .prove_v1(mu, &xs[..1], &ys[..1], &zs[..1], &s_pts[..1], &t_pts[..1], &mut OsRng)
+            .prove_v1(
+                mu,
+                &xs[..1],
+                &ys[..1],
+                &zs[..1],
+                &s_pts[..1],
+                &t_pts[..1],
+                &mut OsRng,
+            )
             .unwrap();
         assert!(
             chaum

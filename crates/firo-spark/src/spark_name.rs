@@ -5,7 +5,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use firo_hashes::Uint256;
-use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, decode_bytes, encode_bytes};
+use firo_primitives::encoding::{
+    Decodable, Encodable, EncodeError, Read, Write, decode_bytes, encode_bytes,
+};
 
 use crate::error::SparkError;
 use crate::keys::OwnershipProof;
@@ -104,7 +106,9 @@ impl SparkNameTxData {
 
     /// Decodes `transfer_ownership_proof` into an [`OwnershipProof`].
     pub fn decode_transfer_ownership_proof(&self) -> Result<OwnershipProof, SparkError> {
-        Ok(firo_primitives::deserialize(&self.transfer_ownership_proof)?)
+        Ok(firo_primitives::deserialize(
+            &self.transfer_ownership_proof,
+        )?)
     }
 }
 
@@ -147,8 +151,9 @@ impl Decodable for SparkNameTxData {
 
         if version >= 2 {
             let op_byte = u8::consensus_decode(reader)?;
-            operation = SparkNameOperation::from_u8(op_byte)
-                .ok_or(EncodeError::InvalidData("invalid Spark Name operation type"))?;
+            operation = SparkNameOperation::from_u8(op_byte).ok_or(EncodeError::InvalidData(
+                "invalid Spark Name operation type",
+            ))?;
             if operation == SparkNameOperation::Transfer {
                 old_spark_address = String::consensus_decode(reader)?;
                 transfer_ownership_proof = decode_bytes(reader)?;

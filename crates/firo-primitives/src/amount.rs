@@ -243,7 +243,10 @@ mod tests {
     fn amount_parsing_and_formatting() {
         assert_eq!(Amount::from_firo_str("0").unwrap(), Amount::ZERO);
         assert_eq!(Amount::from_firo_str("1").unwrap(), Amount::ONE_FIRO);
-        assert_eq!(Amount::from_firo_str("0.00000001").unwrap(), Amount::ONE_SAT);
+        assert_eq!(
+            Amount::from_firo_str("0.00000001").unwrap(),
+            Amount::ONE_SAT
+        );
         assert_eq!(
             Amount::from_firo_str("12.345").unwrap(),
             Amount::from_sat(1_234_500_000)

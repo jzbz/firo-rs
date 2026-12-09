@@ -30,6 +30,8 @@ pub use bls::{
 };
 pub use error::CryptoError;
 pub use keys::{EcdsaSignature, PublicKey, SecretKey};
-pub use message::{FIRO_MESSAGE_MAGIC, message_hash, recover_message_pubkey, sign_message, verify_message};
+pub use message::{
+    FIRO_MESSAGE_MAGIC, message_hash, recover_message_pubkey, sign_message, verify_message,
+};
 pub use mnemonic::Mnemonic;
 pub use sighash::{SighashType, legacy_sighash, segwit_v0_sighash};

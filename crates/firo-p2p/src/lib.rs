@@ -163,7 +163,8 @@ mod tests {
             srv_cfg.nonce = 0x1111_2222_3333_4444;
             srv_cfg.user_agent = "/Satoshi:0.14.13.0/".to_string();
             srv_cfg.start_height = 420;
-            let mut peer = PeerConnection::from_stream(stream, Network::Regtest, Duration::from_secs(5));
+            let mut peer =
+                PeerConnection::from_stream(stream, Network::Regtest, Duration::from_secs(5));
             let client_v = peer.handshake_inbound(&srv_cfg).await.unwrap();
             assert_eq!(client_v.user_agent, DEFAULT_USER_AGENT);
 

@@ -22,13 +22,16 @@ pub struct SecretKey {
 impl SecretKey {
     /// Creates a secret key from 32 raw big-endian scalar bytes.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, CryptoError> {
-        let _ = SigningKey::from_bytes((&bytes).into()).map_err(|_| CryptoError::InvalidSecretKey)?;
+        let _ =
+            SigningKey::from_bytes((&bytes).into()).map_err(|_| CryptoError::InvalidSecretKey)?;
         Ok(Self { bytes })
     }
 
     /// Creates a secret key from a byte slice.
     pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
-        let arr: [u8; 32] = slice.try_into().map_err(|_| CryptoError::InvalidSecretKey)?;
+        let arr: [u8; 32] = slice
+            .try_into()
+            .map_err(|_| CryptoError::InvalidSecretKey)?;
         Self::from_bytes(arr)
     }
 
@@ -166,7 +169,8 @@ impl PublicKey {
             65 => false,
             _ => return Err(CryptoError::InvalidPublicKey),
         };
-        let key = VerifyingKey::from_sec1_bytes(bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
+        let key =
+            VerifyingKey::from_sec1_bytes(bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
         Ok(Self { key, compressed })
     }
 
@@ -194,7 +198,10 @@ impl PublicKey {
 
     /// Serializes according to [`Self::is_compressed`].
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.key.to_encoded_point(self.compressed).as_bytes().to_vec()
+        self.key
+            .to_encoded_point(self.compressed)
+            .as_bytes()
+            .to_vec()
     }
 
     /// Computes `Hash160(pubkey)` over the key's canonical serialization.
@@ -217,7 +224,11 @@ impl PublicKey {
     }
 
     /// Verifies an ECDSA signature against a 32-byte pre-hashed digest.
-    pub fn verify_digest(&self, digest: &[u8; 32], sig: &EcdsaSignature) -> Result<(), CryptoError> {
+    pub fn verify_digest(
+        &self,
+        digest: &[u8; 32],
+        sig: &EcdsaSignature,
+    ) -> Result<(), CryptoError> {
         self.key
             .verify_prehash(digest, &sig.0)
             .map_err(|_| CryptoError::InvalidSignature)

@@ -102,7 +102,8 @@ mod tests {
     #[test]
     fn transparent_mint_and_spark_v2_spend_end_to_end() {
         let alice_phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
-        let bob_phrase = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+        let bob_phrase =
+            "legal winner thank year wave sausage worth useful legal winner thank yellow";
 
         let mut alice = test_wallet_from_phrase(alice_phrase, Network::Regtest);
         let mut bob = test_wallet_from_phrase(bob_phrase, Network::Regtest);
@@ -112,7 +113,10 @@ mod tests {
         let funding_tx = Transaction {
             version: 2,
             tx_type: TxType::Normal,
-            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![1, 2, 3]))],
+            inputs: vec![TxIn::new(
+                OutPoint::NULL,
+                ScriptBuf::from_bytes(vec![1, 2, 3]),
+            )],
             outputs: vec![TxOut::new(
                 Amount::from_sat(10 * COIN),
                 alice_taddr.script_pubkey(),
@@ -256,10 +260,7 @@ mod tests {
         assert_eq!(r_bob_spend.spark_received, 1);
         assert_eq!(bob.spark_balance(), Amount::from_sat(COIN + COIN / 2));
         assert_eq!(bob.unspent_spark_coins()[0].memo, "hi bob");
-        assert_eq!(
-            bob.transparent_balance(),
-            Amount::from_sat(COIN + COIN / 2)
-        );
+        assert_eq!(bob.transparent_balance(), Amount::from_sat(COIN + COIN / 2));
 
         // 8. Chained spend: Bob spends his newly received `OP_SPARKSMINT` coin back to Alice
         //    (verifies `serial_context = encode_vec(&spend.tags)` recovery for Spend coins!).

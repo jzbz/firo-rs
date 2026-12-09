@@ -42,7 +42,9 @@ impl F4Grumble {
     /// Scrambles `input` of length `self.l_m`.
     pub fn encode(&self, input: &[u8]) -> Result<Vec<u8>, SparkError> {
         if input.len() != self.l_m {
-            return Err(SparkError::InvalidAddress("F4Grumble input length mismatch"));
+            return Err(SparkError::InvalidAddress(
+                "F4Grumble input length mismatch",
+            ));
         }
         let a = &input[..self.l_l];
         let b = &input[self.l_l..];
@@ -61,7 +63,9 @@ impl F4Grumble {
     /// Unscrambles `input` of length `self.l_m`.
     pub fn decode(&self, input: &[u8]) -> Result<Vec<u8>, SparkError> {
         if input.len() != self.l_m {
-            return Err(SparkError::InvalidAddress("F4Grumble input length mismatch"));
+            return Err(SparkError::InvalidAddress(
+                "F4Grumble input length mismatch",
+            ));
         }
         let c = &input[..self.l_l];
         let d = &input[self.l_l..];

@@ -258,7 +258,8 @@ impl Decodable for SparkPoint {
     #[inline]
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let bytes = <[u8; GROUP_ELEMENT_LEN]>::consensus_decode(reader)?;
-        Self::from_bytes(&bytes).map_err(|_| EncodeError::InvalidData("invalid Spark group element"))
+        Self::from_bytes(&bytes)
+            .map_err(|_| EncodeError::InvalidData("invalid Spark group element"))
     }
 }
 

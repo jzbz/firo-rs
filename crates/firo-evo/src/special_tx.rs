@@ -95,11 +95,10 @@ impl ProRegTx {
 
     /// Constructs the exact human-readable signing string (`CProRegTx::MakeSignString`).
     pub fn make_sign_string(&self, network: Network) -> String {
-        let payout_str = TransparentAddress::from_script(&self.script_payout, network)
-            .map_or_else(
-                || hex_lower(self.script_payout.as_bytes()),
-                |a| a.to_string(),
-            );
+        let payout_str = TransparentAddress::from_script(&self.script_payout, network).map_or_else(
+            || hex_lower(self.script_payout.as_bytes()),
+            |a| a.to_string(),
+        );
         let owner_addr = TransparentAddress::p2pkh(self.key_id_owner, network);
         let voting_addr = TransparentAddress::p2pkh(self.key_id_voting, network);
         let hash = self.payload_hash_without_sig();
@@ -608,7 +607,9 @@ mod tests {
     #[test]
     fn proreg_proupserv_cbtx_roundtrip_and_signatures() {
         let collateral_sk = SecretKey::from_bytes([0x33; 32]).unwrap();
-        let collateral_addr = collateral_sk.public_key().to_p2pkh_address(Network::Mainnet);
+        let collateral_addr = collateral_sk
+            .public_key()
+            .to_p2pkh_address(Network::Mainnet);
         let op_bls_sk = BlsSecretKey::from_bytes([0x44; 32]).unwrap();
         let op_bls_pk = op_bls_sk.public_key();
 

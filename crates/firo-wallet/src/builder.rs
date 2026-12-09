@@ -87,8 +87,7 @@ pub fn select_utxos(
     extra_output_bytes: usize,
     fee_rate: FeeRate,
 ) -> Result<CoinSelection, WalletError> {
-    let mut candidates: Vec<TransparentUtxo> =
-        utxos.iter().filter(|u| !u.spent).cloned().collect();
+    let mut candidates: Vec<TransparentUtxo> = utxos.iter().filter(|u| !u.spent).cloned().collect();
     candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
 
     let mut selected = Vec::new();
@@ -102,7 +101,9 @@ pub fn select_utxos(
         let base_size = ESTIMATED_TX_OVERHEAD_BYTES
             + selected.len() * ESTIMATED_P2PKH_INPUT_BYTES
             + extra_output_bytes;
-        let fee_with_change = fee_rate.fee_for_bytes(base_size + ESTIMATED_P2PKH_OUTPUT_BYTES).to_sat();
+        let fee_with_change = fee_rate
+            .fee_for_bytes(base_size + ESTIMATED_P2PKH_OUTPUT_BYTES)
+            .to_sat();
         let fee_no_change = fee_rate.fee_for_bytes(base_size).to_sat();
 
         if total_sat >= target_sat.saturating_add(fee_with_change) {
@@ -154,8 +155,7 @@ pub fn select_spark_coins(
     coins: &[SparkCoinRecord],
     target_amount: Amount,
 ) -> Result<(Vec<SparkCoinRecord>, Amount), WalletError> {
-    let mut candidates: Vec<SparkCoinRecord> =
-        coins.iter().filter(|c| !c.spent).cloned().collect();
+    let mut candidates: Vec<SparkCoinRecord> = coins.iter().filter(|c| !c.spent).cloned().collect();
     candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
 
     let target_sat = target_amount.to_sat();
@@ -241,9 +241,9 @@ pub fn build_transparent_tx(
                 "recipient amount must be non-zero".to_string(),
             ));
         }
-        target_sat = target_sat
-            .checked_add(r.amount.to_sat())
-            .ok_or_else(|| WalletError::InvalidRecipient("recipient amount overflow".to_string()))?;
+        target_sat = target_sat.checked_add(r.amount.to_sat()).ok_or_else(|| {
+            WalletError::InvalidRecipient("recipient amount overflow".to_string())
+        })?;
         let script = r.address.script_pubkey();
         output_bytes += 9 + script.len();
         outputs.push(TxOut::new(r.amount, script));
@@ -426,7 +426,9 @@ pub fn build_spark_spend_tx_with_rng(
         }
         transparent_out_sat = transparent_out_sat
             .checked_add(r.amount.to_sat())
-            .ok_or_else(|| WalletError::InvalidRecipient("transparent output overflow".to_string()))?;
+            .ok_or_else(|| {
+                WalletError::InvalidRecipient("transparent output overflow".to_string())
+            })?;
         tx_outputs.push(TxOut::new(r.amount, r.address.script_pubkey()));
     }
 
@@ -525,12 +527,13 @@ pub fn build_spark_spend_tx_with_rng(
     for rec in &selected {
         let coin = rec.decode_coin(params.memo_bytes)?;
         let set_coins = &cover_sets[&rec.cover_set_id];
-        let index = set_coins
-            .iter()
-            .position(|c| c == &coin)
-            .ok_or(WalletError::CoinNotInCoverSet {
-                cover_set_id: rec.cover_set_id,
-            })?;
+        let index =
+            set_coins
+                .iter()
+                .position(|c| c == &coin)
+                .ok_or(WalletError::CoinNotInCoverSet {
+                    cover_set_id: rec.cover_set_id,
+                })?;
         input_data.push(InputCoinData {
             cover_set_id: rec.cover_set_id,
             index,
@@ -566,8 +569,10 @@ pub fn build_spark_spend_tx_with_rng(
         let mut script_bytes = Vec::with_capacity(1 + coin_bytes.len());
         script_bytes.push(Opcode::OP_SPARKSMINT.to_u8());
         script_bytes.extend_from_slice(&coin_bytes);
-        tx.outputs
-            .push(TxOut::new(Amount::ZERO, ScriptBuf::from_bytes(script_bytes)));
+        tx.outputs.push(TxOut::new(
+            Amount::ZERO,
+            ScriptBuf::from_bytes(script_bytes),
+        ));
     }
 
     Ok((tx, spend_tx))

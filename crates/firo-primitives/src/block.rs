@@ -58,7 +58,9 @@ impl Encodable for MtpHashData {
             return Ok(n);
         }
         if self.block_mtp.len() != MTP_L * 2 || self.proof_mtp.len() != MTP_L * 3 {
-            return Err(EncodeError::InvalidData("invalid unstripped MTP hash data dimensions"));
+            return Err(EncodeError::InvalidData(
+                "invalid unstripped MTP hash data dimensions",
+            ));
         }
         for block in &self.block_mtp {
             for word in block {
@@ -67,7 +69,9 @@ impl Encodable for MtpHashData {
         }
         for branch in &self.proof_mtp {
             if branch.len() > u8::MAX as usize {
-                return Err(EncodeError::InvalidData("MTP proof branch exceeds 255 nodes"));
+                return Err(EncodeError::InvalidData(
+                    "MTP proof branch exceeds 255 nodes",
+                ));
             }
             n += (branch.len() as u8).consensus_encode(writer)?;
             for node in branch {

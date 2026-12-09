@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --release --all-features
+      - run: cargo run -p firo --features wallet --example wallet_spark_flow --release
+      - run: cargo check -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
+      - run: cargo check -p firo --no-default-features --features crypto,pow,spark,evo
+      - run: cargo check -p firo-rpc --no-default-features
+
+  # `rust-version` is a promise to every downstream consumer, so verify it
+  # directly across the full feature matrix and a bare-metal no_std target.
+  #
+  # `--locked` throughout, which is why Cargo.lock is committed: resolving
+  # freely would let an upstream dependency raising its own MSRV turn this job
+  # red on an unrelated change. The `test` job above stays unlocked so upstream
+  # breakage is still surfaced early.
+  msrv:
+    name: MSRV build (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.85
+        with:
+          targets: thumbv7em-none-eabihf
+      - run: cargo check --locked --workspace --all-targets --all-features
+      - run: cargo check --locked -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
+      - run: cargo check --locked -p firo-rpc --no-default-features
+      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
+      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo --no-default-features --features crypto,pow,spark,evo
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Pinned rather than floating: `-D warnings` on a channel that adds lints
+      # every six weeks turns unrelated pull requests red. Bump deliberately;
+      # `lint-latest` below previews upcoming lints.
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  lint-latest:
+    name: clippy on latest stable (advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  # Prove the core, crypto, PoW, Spark, and Evolution crates really build
+  # without std by cross-checking a bare-metal target where no std exists.
+  no-std:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf
+      - run: cargo check --target thumbv7em-none-eabihf -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
+      - run: cargo check --target thumbv7em-none-eabihf -p firo --no-default-features --features crypto,pow,spark,evo
+
+  # Catch packaging issues across the entire workspace before publishing.
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo package --workspace --locked
+
+  # docs.rs builds once per published version; check both full and reduced
+  # feature sets on the pinned toolchain so rustdoc warnings never slip in.
+  docs:
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: cargo doc --workspace --no-deps --all-features
+      - run: cargo doc -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-deps --no-default-features
+      - run: cargo doc -p firo --no-deps --no-default-features --features crypto,pow,spark,evo

@@ -116,7 +116,9 @@ impl BlsSecretKey {
     /// Aggregates multiple secret keys (`sum(sk_i) mod r`, matching `CBLSSecretKey::AggregateInsecure`).
     pub fn aggregate(keys: &[Self]) -> Result<Self, CryptoError> {
         if keys.is_empty() {
-            return Err(CryptoError::InvalidBls("cannot aggregate empty secret key list"));
+            return Err(CryptoError::InvalidBls(
+                "cannot aggregate empty secret key list",
+            ));
         }
         let mut acc = Fr::zero();
         for k in keys {
@@ -142,7 +144,9 @@ impl BlsSecretKey {
             x_pow *= x;
         }
         if acc.is_zero() {
-            return Err(CryptoError::InvalidBls("evaluated secret key share is zero"));
+            return Err(CryptoError::InvalidBls(
+                "evaluated secret key share is zero",
+            ));
         }
         Ok(Self::from_scalar(acc))
     }
@@ -357,7 +361,10 @@ fn lagrange_coefficients(ids: &[[u8; BLS_ID_SIZE]]) -> Result<Vec<Fr>, CryptoErr
     if ids.is_empty() {
         return Err(CryptoError::InvalidBls("empty threshold ID list"));
     }
-    let xs: Vec<Fr> = ids.iter().map(|id| Fr::from_be_bytes_mod_order(id)).collect();
+    let xs: Vec<Fr> = ids
+        .iter()
+        .map(|id| Fr::from_be_bytes_mod_order(id))
+        .collect();
     let mut coeffs = Vec::with_capacity(xs.len());
     for (i, xi) in xs.iter().enumerate() {
         let mut num = Fr::one();
@@ -388,7 +395,9 @@ fn fr_from_be_strict(bytes: &[u8; 32]) -> Result<Fr, CryptoError> {
             .flat_map(|b| (0..8).map(move |i| (b >> i) & 1 == 1))
             .collect::<Vec<bool>>(),
     );
-    Fr::from_bigint(bigint).ok_or(CryptoError::InvalidBls("scalar >= BLS12-381 subgroup order"))
+    Fr::from_bigint(bigint).ok_or(CryptoError::InvalidBls(
+        "scalar >= BLS12-381 subgroup order",
+    ))
 }
 
 #[inline]
@@ -409,7 +418,9 @@ fn fq_from_be48_strict(bytes: &[u8; 48]) -> Result<Fq, CryptoError> {
         }
     }
     let bigint = <Fq as PrimeField>::BigInt::from_bits_le(&bits);
-    Fq::from_bigint(bigint).ok_or(CryptoError::InvalidBls("field element >= BLS12-381 prime p"))
+    Fq::from_bigint(bigint).ok_or(CryptoError::InvalidBls(
+        "field element >= BLS12-381 prime p",
+    ))
 }
 
 /// Returns `true` if `f` is lexicographically larger than `-f` (i.e., `f > (p-1)/2`).
@@ -458,7 +469,9 @@ fn deserialize_g1(bytes: &[u8; 48], scheme: BlsScheme) -> Result<G1Affine, Crypt
         if bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0) {
             return Ok(G1Affine::identity());
         }
-        return Err(CryptoError::InvalidBls("non-canonical G1 point at infinity"));
+        return Err(CryptoError::InvalidBls(
+            "non-canonical G1 point at infinity",
+        ));
     }
 
     let want_largest = match scheme {
@@ -526,7 +539,9 @@ fn deserialize_g2(bytes: &[u8; 96], scheme: BlsScheme) -> Result<G2Affine, Crypt
         if bytes[0] == 0xc0 && bytes[1..].iter().all(|&b| b == 0) {
             return Ok(G2Affine::identity());
         }
-        return Err(CryptoError::InvalidBls("non-canonical G2 point at infinity"));
+        return Err(CryptoError::InvalidBls(
+            "non-canonical G2 point at infinity",
+        ));
     }
 
     let (x, want_largest) = match scheme {
@@ -540,7 +555,10 @@ fn deserialize_g2(bytes: &[u8; 96], scheme: BlsScheme) -> Result<G2Affine, Crypt
             c0_bytes[0] &= 0x7f;
             let mut c1_bytes = [0u8; 48];
             c1_bytes.copy_from_slice(&bytes[48..96]);
-            let x = Fq2::new(fq_from_be48_strict(&c0_bytes)?, fq_from_be48_strict(&c1_bytes)?);
+            let x = Fq2::new(
+                fq_from_be48_strict(&c0_bytes)?,
+                fq_from_be48_strict(&c1_bytes)?,
+            );
             (x, want)
         }
         BlsScheme::Basic => {
@@ -553,7 +571,10 @@ fn deserialize_g2(bytes: &[u8; 96], scheme: BlsScheme) -> Result<G2Affine, Crypt
             c1_bytes[0] &= 0x1f;
             let mut c0_bytes = [0u8; 48];
             c0_bytes.copy_from_slice(&bytes[48..96]);
-            let x = Fq2::new(fq_from_be48_strict(&c0_bytes)?, fq_from_be48_strict(&c1_bytes)?);
+            let x = Fq2::new(
+                fq_from_be48_strict(&c0_bytes)?,
+                fq_from_be48_strict(&c1_bytes)?,
+            );
             (x, want)
         }
     };
@@ -847,11 +868,7 @@ mod tests {
         let master_pk = msk[0].public_key();
         let mpk: Vec<BlsPublicKey> = msk.iter().map(BlsSecretKey::public_key).collect();
 
-        let ids: [[u8; 32]; 3] = [
-            [0x10; 32],
-            [0x20; 32],
-            [0x30; 32],
-        ];
+        let ids: [[u8; 32]; 3] = [[0x10; 32], [0x20; 32], [0x30; 32]];
         let msg = [0xab; 32];
 
         let sk_shares: Vec<BlsSecretKey> = ids
@@ -877,7 +894,11 @@ mod tests {
         let recovered_sig = BlsSignature::recover(&sig_shares, &ids).unwrap();
         let direct_sig = msk[0].sign(&msg, BlsScheme::Legacy).unwrap();
         assert_eq!(recovered_sig, direct_sig);
-        assert!(recovered_sig.verify(&master_pk, &msg, BlsScheme::Legacy).unwrap());
+        assert!(
+            recovered_sig
+                .verify(&master_pk, &msg, BlsScheme::Legacy)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -892,12 +913,8 @@ mod tests {
             let s2 = sk2.sign(&m2, scheme).unwrap();
             let agg = BlsSignature::aggregate(&[s1, s2]);
             assert!(
-                agg.verify_aggregate(
-                    &[sk1.public_key(), sk2.public_key()],
-                    &[&m1, &m2],
-                    scheme
-                )
-                .unwrap()
+                agg.verify_aggregate(&[sk1.public_key(), sk2.public_key()], &[&m1, &m2], scheme)
+                    .unwrap()
             );
         }
     }

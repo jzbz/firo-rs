@@ -32,7 +32,9 @@ fn main() {
     .expect("valid keyring");
     let mut wallet = Wallet::new(keyring, MemoryStore::new());
 
-    let t_addr = wallet.new_transparent_address().expect("transparent address");
+    let t_addr = wallet
+        .new_transparent_address()
+        .expect("transparent address");
     let s_addr = wallet.spark_default_address().expect("spark address");
     println!("Transparent address : {t_addr}");
     println!(
@@ -45,12 +47,18 @@ fn main() {
         version: 2,
         tx_type: TxType::Normal,
         inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![0x01]))],
-        outputs: vec![TxOut::new(Amount::from_sat(10 * firo::primitives::COIN), t_addr.script_pubkey())],
+        outputs: vec![TxOut::new(
+            Amount::from_sat(10 * firo::primitives::COIN),
+            t_addr.script_pubkey(),
+        )],
         lock_time: 0,
         extra_payload: Vec::new(),
     };
     wallet.scan_transaction(&funding_tx, Some(1), 1).unwrap();
-    println!("Funded transparent  : {} sat", wallet.transparent_balance().to_sat());
+    println!(
+        "Funded transparent  : {} sat",
+        wallet.transparent_balance().to_sat()
+    );
 
     // Mint two Spark coins (4 FIRO + 3 FIRO) to populate a 2-coin cover set.
     let (mint_tx, mint_payload) = wallet
@@ -71,7 +79,10 @@ fn main() {
         )
         .expect("mint tx");
     wallet.scan_transaction(&mint_tx, Some(2), 1).unwrap();
-    println!("Spark balance       : {} sat", wallet.spark_balance().to_sat());
+    println!(
+        "Spark balance       : {} sat",
+        wallet.spark_balance().to_sat()
+    );
 
     // Register cover-set snapshot and construct a Spark V2 Spend.
     let snapshot = CoverSetSnapshot::from_coins(
@@ -100,6 +111,12 @@ fn main() {
     wallet.scan_transaction(&spend_tx, Some(3), 1).unwrap();
 
     println!("Spark V2 spend txid : {}", spend_tx.txid());
-    println!("Post-spend Spark    : {} sat", wallet.spark_balance().to_sat());
-    println!("Post-spend total    : {} sat", wallet.total_balance().to_sat());
+    println!(
+        "Post-spend Spark    : {} sat",
+        wallet.spark_balance().to_sat()
+    );
+    println!(
+        "Post-spend total    : {} sat",
+        wallet.total_balance().to_sat()
+    );
 }

@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
-use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, decode_bytes, encode_bytes};
+use firo_primitives::encoding::{
+    Decodable, Encodable, EncodeError, Read, Write, decode_bytes, encode_bytes,
+};
 use zeroize::Zeroize;
 
 use crate::error::SparkError;

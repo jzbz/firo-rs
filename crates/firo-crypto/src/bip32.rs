@@ -288,7 +288,9 @@ impl ExtendedPrivKey {
             <Scalar as Reduce<U256>>::reduce_bytes((&self.secret_key.to_bytes()).into());
         let child_scalar = parent_scalar + tweak;
         if bool::from(child_scalar.is_zero()) {
-            return Err(CryptoError::InvalidBip32("derived child secret key is zero"));
+            return Err(CryptoError::InvalidBip32(
+                "derived child secret key is zero",
+            ));
         }
         let mut child_bytes: [u8; 32] = child_scalar.to_bytes().into();
         let child_sk = SecretKey::from_bytes(child_bytes)?;
@@ -526,8 +528,14 @@ mod tests {
         assert_eq!(pub_child, leaf.to_xpub());
 
         // Round-trip encode/decode.
-        assert_eq!(ExtendedPubKey::decode(&pub_child.encode()).unwrap(), pub_child);
-        assert_eq!(ExtendedPrivKey::decode(&leaf.encode()).unwrap().encode(), leaf.encode());
+        assert_eq!(
+            ExtendedPubKey::decode(&pub_child.encode()).unwrap(),
+            pub_child
+        );
+        assert_eq!(
+            ExtendedPrivKey::decode(&leaf.encode()).unwrap().encode(),
+            leaf.encode()
+        );
     }
 
     #[test]

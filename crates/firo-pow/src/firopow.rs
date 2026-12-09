@@ -329,11 +329,7 @@ pub fn firopow_hash(
 }
 
 /// Fast light check (no DAG/cache lookup): computes `final_hash` from a claimed `mix_hash`.
-pub fn firopow_hash_light(
-    header_hash: &[u8; 32],
-    mix_hash: &[u8; 32],
-    nonce: u64,
-) -> [u8; 32] {
+pub fn firopow_hash_light(header_hash: &[u8; 32], mix_hash: &[u8; 32], nonce: u64) -> [u8; 32] {
     let seed_hash = hash_seed(header_hash, nonce);
     hash_final(&seed_hash, mix_hash)
 }
@@ -522,8 +518,14 @@ mod tests {
             let expected_final = hex32(final_hex);
 
             let res = firopow_hash(&ctx, height, &hdr, nonce);
-            assert_eq!(res.mix_hash, expected_mix, "block {height} mix_hash mismatch");
-            assert_eq!(res.final_hash, expected_final, "block {height} final_hash mismatch");
+            assert_eq!(
+                res.mix_hash, expected_mix,
+                "block {height} mix_hash mismatch"
+            );
+            assert_eq!(
+                res.final_hash, expected_final,
+                "block {height} final_hash mismatch"
+            );
             assert!(verify(&ctx, height, &hdr, &expected_mix, nonce, &boundary));
         }
     }

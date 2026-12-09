@@ -135,9 +135,10 @@ impl PeerConnection {
     /// Receives and decodes the next [`NetworkMessage`] from the TCP stream.
     pub async fn recv(&mut self) -> Result<NetworkMessage, P2pError> {
         let magic = self.network.magic();
-        let raw = tokio::time::timeout(self.timeout, RawMessage::read_from(&mut self.stream, magic))
-            .await
-            .map_err(|_| P2pError::Timeout)??;
+        let raw =
+            tokio::time::timeout(self.timeout, RawMessage::read_from(&mut self.stream, magic))
+                .await
+                .map_err(|_| P2pError::Timeout)??;
         NetworkMessage::from_raw(&raw, self.network)
     }
 

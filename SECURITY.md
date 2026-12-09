@@ -1,0 +1,102 @@
+# Security
+
+## This library has not been audited
+
+`firo-rs` has had no independent security audit. It implements Firo's consensus
+wire formats, FiroPoW, BLS12-381, the Spark privacy protocol (`V1` & `V2`),
+Evolution special transactions / LLMQ verification, P2P, RPC, and HD wallet
+logic against `firoorg/firo` source and test vectors. That pins the covered
+formats; it does not make the library safe to hold significant value with. Read
+the code and test on regtest/testnet before trusting it with mainnet funds.
+
+What "checked against `firoorg/firo`" does and does not mean:
+
+- **Does mean:** Genesis blocks, `chainparams.cpp` transparent & Exchange
+  addresses, regtest WIF keys, BIP32/BIP39 vectors, Dash `Legacy` and IETF
+  `Basic` BLS12-381 vectors, official FiroPoW epoch-0 vectors, and Spark V1/V2
+  end-to-end proofs are verified in the test suite. See
+  [Correctness & Verification Status](README.md#correctness--verification-status)
+  in the README for exact coverage.
+- **Does not mean:** the library is free of memory-handling, side-channel,
+  validation, or logic bugs, that the covered surface is complete, or that
+  anyone has attacked it. Live wire interoperability against a running `firod`
+  node has not yet been tested.
+
+## Reporting a vulnerability
+
+Email **jz@jz.bz**. Please do not open a public issue for anything that could
+affect funds or privacy.
+
+There is no bounty and no formal SLA. Expect an acknowledgement within a few
+days.
+
+Once published to crates.io, any defect that could affect funds or privacy is
+fixed in a new release first; affected versions are then yanked and a
+[RustSec](https://rustsec.org) advisory is filed so `cargo audit` flags builds
+that pin an affected version in `Cargo.lock`.
+
+## Threat model and known limits
+
+### Key material is wiped on drop, not protected in memory
+
+`SecretKey`, `ExtendedPrivKey`, `SpendKey`, `FullViewKey`, `BlsSecretKey`, and
+intermediate BIP39/Spark derivation seeds implement `Zeroize` / `ZeroizeOnDrop`.
+`SecretKey`, `ExtendedPrivKey`, and `SpendKey` redact secrets in `Debug`
+output.
+
+This shrinks the exposure window; it does not close it:
+
+- Values copied by-value before dropping, temporary stack frames inside hash /
+  KDF / elliptic-curve crates, and caller-held serialized strings (such as WIF,
+  `xprv`, or `JsonFileStore` files on disk) remain the caller's responsibility.
+- `JsonFileStore` in `firo-wallet` writes unencrypted JSON (including recovered
+  Spark coin scalars `k` and `s`, though not the BIP39 mnemonic or `SpendKey`).
+  Callers storing wallet state on disk should encrypt at rest or implement a
+  custom encrypted `WalletStore`.
+
+### No constant-time guarantees for Firo-specific code
+
+Low-level secp256k1 and BLS12-381 arithmetic is delegated to `k256` and
+`ark-bls12-381`, which document their own side-channel properties. Firo-specific
+glue across this workspace — including Base58Check (`bs58`), Bech32m (`bech32`),
+consensus serialization, Spark proof orchestration (Pippenger MSM bucket
+indexing, Grootle/Bulletproofs+ loops), and wallet coin selection — is **not**
+written to be constant-time.
+
+### Untrusted input
+
+- `CompactSize` rejects non-minimal encodings; consensus vector decoding caps
+  allocations at 32 MiB (`MAX_VEC_SIZE`), and trailing bytes are rejected.
+- `firo-p2p` validates 4-byte network magic, null-padded ASCII command framing,
+  payload length (32 MiB cap matching Firo Core), and 4-byte `SHA256d` checksums
+  before decoding message payloads.
+- Constrained or embedded devices should enforce tighter application-level size
+  limits before passing untrusted buffers into decoders.
+
+### Exchange-address guardrail
+
+`firo-wallet` refuses to build a Spark spend with any transparent output
+targeting an Exchange address (`EXX`/`EXT`/`EXD`/`EXR`), returning
+`WalletError::ExchangeAddressForbidden`. Callers constructing raw
+`SpendTransaction` payloads directly via `firo-spark` bypass `firo-wallet` and
+must enforce this rule themselves.
+
+### Live `firod` interoperability
+
+Cross-implementation wire tests against a running `firod` daemon (P2P sync,
+live RPC, and consensus acceptance of wallet-built Spark transactions) have not
+yet been run.
+
+### Overflow checks are the application's call
+
+Cargo ignores `[profile]` settings in library crates. Build consuming wallet or
+signing binaries with overflow checks enabled in release mode:
+
+```toml
+[profile.release]
+overflow-checks = true
+```
+
+## Supported versions
+
+Pre-1.0: only the latest release receives security fixes.

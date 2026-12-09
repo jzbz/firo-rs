@@ -1,5 +1,7 @@
 # firo-rs
 
+[![CI](https://github.com/jzbz/firo-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jzbz/firo-rs/actions/workflows/ci.yml)
+
 Pure-Rust library suite for the **Firo** cryptocurrency: consensus primitives,
 addresses (P2PKH, P2SH, Exchange, and Bech32m Spark), BIP32/39/44 HD keys,
 low-S ECDSA, Dash/Firo BLS12-381, FiroPoW verification, the **Spark** privacy
@@ -15,8 +17,8 @@ and Evolution crates. MIT licensed.
 > **Not audited.** `firo-rs` has not undergone an independent security audit.
 > Wire formats and cryptographic primitives are pinned against `firoorg/firo`
 > and upstream test vectors, which does not rule out logic, side-channel, or
-> memory-handling bugs. Review the code and test on regtest/testnet before
-> trusting it with mainnet funds.
+> memory-handling bugs. Read [SECURITY.md](SECURITY.md) and test on
+> regtest/testnet before trusting it with mainnet funds.
 
 ## Workspace Crates
 
@@ -320,6 +322,9 @@ inspection until validated against a live `firod` node.
 
 ## Security Notes
 
+See [SECURITY.md](SECURITY.md) for the vulnerability reporting process, threat
+model, and known limits. Highlights:
+
 - **Zeroization**: `SecretKey`, `ExtendedPrivKey`, `SpendKey`, `FullViewKey`,
   and intermediate BIP39/Spark derivation seeds implement `Zeroize` /
   `ZeroizeOnDrop`. `SecretKey`, `SpendKey`, and `ExtendedPrivKey` redact secret
@@ -343,7 +348,8 @@ overflow-checks = true
 
 ## Development
 
-Requires Rust 1.85+ (edition 2024).
+Requires Rust 1.85+ (edition 2024). See [CHANGELOG.md](CHANGELOG.md) for
+release notes.
 
 ```bash
 cargo test --workspace --release --all-features

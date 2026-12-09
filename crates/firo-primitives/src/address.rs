@@ -45,7 +45,10 @@ impl fmt::Display for AddressError {
             Self::InvalidChecksum => write!(f, "invalid Base58Check checksum"),
             Self::UnknownPrefix => write!(f, "unknown Firo address version prefix"),
             Self::NetworkMismatch { expected, actual } => {
-                write!(f, "address network mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "address network mismatch: expected {expected}, got {actual}"
+                )
             }
         }
     }
@@ -283,7 +286,10 @@ mod tests {
         let pkh = PubkeyHash::from_bytes([0x42; 20]);
         let p2pkh = TransparentAddress::p2pkh(pkh, Network::Mainnet);
         let encoded = p2pkh.to_string();
-        assert!(encoded.starts_with('a'), "mainnet P2PKH must start with 'a', got {encoded}");
+        assert!(
+            encoded.starts_with('a'),
+            "mainnet P2PKH must start with 'a', got {encoded}"
+        );
         assert_eq!(
             TransparentAddress::parse_for_network(&encoded, Network::Mainnet).unwrap(),
             p2pkh
@@ -309,10 +315,26 @@ mod tests {
     #[test]
     fn all_network_exchange_prefixes() {
         let pkh = PubkeyHash::from_bytes([0x10; 20]);
-        assert!(TransparentAddress::exchange(pkh, Network::Mainnet).to_string().starts_with("EXX"));
-        assert!(TransparentAddress::exchange(pkh, Network::Testnet).to_string().starts_with("EXT"));
-        assert!(TransparentAddress::exchange(pkh, Network::Devnet).to_string().starts_with("EXD"));
-        assert!(TransparentAddress::exchange(pkh, Network::Regtest).to_string().starts_with("EXR"));
+        assert!(
+            TransparentAddress::exchange(pkh, Network::Mainnet)
+                .to_string()
+                .starts_with("EXX")
+        );
+        assert!(
+            TransparentAddress::exchange(pkh, Network::Testnet)
+                .to_string()
+                .starts_with("EXT")
+        );
+        assert!(
+            TransparentAddress::exchange(pkh, Network::Devnet)
+                .to_string()
+                .starts_with("EXD")
+        );
+        assert!(
+            TransparentAddress::exchange(pkh, Network::Regtest)
+                .to_string()
+                .starts_with("EXR")
+        );
     }
 
     #[test]

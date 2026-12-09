@@ -76,7 +76,9 @@ impl Schnorr {
         rng: &mut impl CryptoRngCore,
     ) -> Result<SchnorrProof, SparkError> {
         if ys.len() != y_points.len() {
-            return Err(SparkError::InvalidProof("mismatched Schnorr statement sizes"));
+            return Err(SparkError::InvalidProof(
+                "mismatched Schnorr statement sizes",
+            ));
         }
         for (&y, &yp) in ys.iter().zip(y_points.iter()) {
             if self.g * y != yp {
@@ -94,7 +96,9 @@ impl Schnorr {
 
         for &y in ys {
             if c_power.is_zero() {
-                return Err(SparkError::InvalidProof("unexpected zero Schnorr challenge"));
+                return Err(SparkError::InvalidProof(
+                    "unexpected zero Schnorr challenge",
+                ));
             }
             t += (-y) * c_power;
             c_power *= c;
@@ -104,15 +108,25 @@ impl Schnorr {
     }
 
     /// Verifies a single-key Schnorr proof.
-    pub fn verify_single(&self, y_point: SparkPoint, proof: &SchnorrProof) -> Result<bool, SparkError> {
+    pub fn verify_single(
+        &self,
+        y_point: SparkPoint,
+        proof: &SchnorrProof,
+    ) -> Result<bool, SparkError> {
         self.verify(&[y_point], proof)
     }
 
     /// Verifies an aggregated Schnorr proof (`t*G - A + sum_i (c^(i+1) * Y_i) == 0`).
-    pub fn verify(&self, y_points: &[SparkPoint], proof: &SchnorrProof) -> Result<bool, SparkError> {
+    pub fn verify(
+        &self,
+        y_points: &[SparkPoint],
+        proof: &SchnorrProof,
+    ) -> Result<bool, SparkError> {
         for yp in y_points {
             if yp.is_identity() {
-                return Err(SparkError::InvalidProof("Schnorr statement contains identity"));
+                return Err(SparkError::InvalidProof(
+                    "Schnorr statement contains identity",
+                ));
             }
         }
 
@@ -127,7 +141,9 @@ impl Schnorr {
         let mut c_power = c;
         for &yp in y_points {
             if c_power.is_zero() {
-                return Err(SparkError::InvalidProof("unexpected zero Schnorr challenge"));
+                return Err(SparkError::InvalidProof(
+                    "unexpected zero Schnorr challenge",
+                ));
             }
             points.push(yp);
             scalars.push(c_power);

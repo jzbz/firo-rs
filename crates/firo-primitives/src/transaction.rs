@@ -493,7 +493,10 @@ mod tests {
             version: Transaction::SPECIAL_VERSION,
             tx_type: TxType::SparkV2,
             inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new_spark_spend())],
-            outputs: vec![TxOut::new(Amount::from_sat(0), ScriptBuf::new_spark_smint(&[0xaa; 8]))],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(0),
+                ScriptBuf::new_spark_smint(&[0xaa; 8]),
+            )],
             lock_time: 0,
             extra_payload: vec![1, 2, 3, 4, 5],
         };

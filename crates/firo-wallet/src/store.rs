@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 
 use firo_hashes::{BlockHash, PubkeyHash, Txid, Uint256};
 use firo_primitives::encoding::{deserialize, serialize};
-use firo_primitives::{
-    Amount, OutPoint, ScriptBuf, TransparentAddress, TransparentAddressKind,
-};
+use firo_primitives::{Amount, OutPoint, ScriptBuf, TransparentAddress, TransparentAddressKind};
 use firo_spark::{Coin, SparkPoint, SparkScalar};
 use serde::{Deserialize, Serialize};
 
@@ -117,7 +115,9 @@ impl SparkCoinRecord {
     /// Reconstructs the coin's linking tag point `T`.
     pub fn tag_point(&self) -> Result<SparkPoint, WalletError> {
         if self.tag_bytes.len() != firo_spark::GROUP_ELEMENT_LEN {
-            return Err(WalletError::Storage("invalid stored Spark tag length".to_string()));
+            return Err(WalletError::Storage(
+                "invalid stored Spark tag length".to_string(),
+            ));
         }
         let mut arr = [0u8; firo_spark::GROUP_ELEMENT_LEN];
         arr.copy_from_slice(&self.tag_bytes);
@@ -412,8 +412,9 @@ impl JsonFileStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, WalletError> {
         let path = path.into();
         let inner = if path.exists() {
-            let bytes = std::fs::read(&path)
-                .map_err(|e| WalletError::Storage(format!("failed to read {}: {e}", path.display())))?;
+            let bytes = std::fs::read(&path).map_err(|e| {
+                WalletError::Storage(format!("failed to read {}: {e}", path.display()))
+            })?;
             let snapshot: WalletSnapshot = serde_json::from_slice(&bytes)
                 .map_err(|e| WalletError::Storage(format!("invalid wallet JSON: {e}")))?;
             MemoryStore::from_snapshot(snapshot)

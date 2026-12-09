@@ -201,11 +201,16 @@ impl SpendTransaction {
             let set = cover_sets
                 .get(&set_id)
                 .ok_or(SparkError::InvalidTransaction("missing cover set"))?;
-            let rep = cover_set_representations
-                .get(&set_id)
-                .ok_or(SparkError::InvalidTransaction("missing cover set representation"))?;
+            let rep =
+                cover_set_representations
+                    .get(&set_id)
+                    .ok_or(SparkError::InvalidTransaction(
+                        "missing cover set representation",
+                    ))?;
             if set.len() > max_set {
-                return Err(SparkError::InvalidTransaction("cover set exceeds parameter capacity"));
+                return Err(SparkError::InvalidTransaction(
+                    "cover set exceeds parameter capacity",
+                ));
             }
 
             let s_vec: Vec<SparkPoint> = set.iter().map(|c| c.s).collect();
@@ -382,11 +387,7 @@ impl SpendTransaction {
     }
 
     /// Computes `SpendTransaction::hash_bind`.
-    pub fn hash_bind(
-        bind_inner: &[u8],
-        out_coins: &[Coin],
-        fee_plus_vout: u64,
-    ) -> SparkScalar {
+    pub fn hash_bind(bind_inner: &[u8], out_coins: &[Coin], fee_plus_vout: u64) -> SparkScalar {
         let mut stream = Vec::new();
         let _ = encode_bytes(bind_inner, &mut stream);
         let _ = encode_vec(out_coins, &mut stream);
@@ -484,7 +485,9 @@ impl SpendTransaction {
                 || tx.grootle_proofs.len() != w
                 || tx.cover_set_sizes.len() != tx.cover_set_representations.len()
             {
-                return Err(SparkError::InvalidTransaction("bad spend transaction semantics"));
+                return Err(SparkError::InvalidTransaction(
+                    "bad spend transaction semantics",
+                ));
             }
 
             range_c_owned.push(tx.out_coins.iter().map(|c| c.c).collect());
@@ -590,10 +593,9 @@ impl SpendTransaction {
                     .cover_set_sizes
                     .get(&set_id)
                     .ok_or(SparkError::InvalidTransaction("cover set size missing"))?;
-                let rep = tx
-                    .cover_set_representations
-                    .get(&set_id)
-                    .ok_or(SparkError::InvalidTransaction("cover set representation missing"))?;
+                let rep = tx.cover_set_representations.get(&set_id).ok_or(
+                    SparkError::InvalidTransaction("cover set representation missing"),
+                )?;
 
                 s1_batch.push(tx.s1[u]);
                 v1_batch.push(tx.c1[u]);
@@ -669,7 +671,9 @@ impl SpendTransaction {
         n += encode_fixed_vec(&self.tags, input_count, writer)?;
 
         if self.grootle_proofs.len() != input_count {
-            return Err(EncodeError::InvalidData("wrong Spark V2 Grootle proof count"));
+            return Err(EncodeError::InvalidData(
+                "wrong Spark V2 Grootle proof count",
+            ));
         }
         for gp in &self.grootle_proofs {
             n += gp.a.consensus_encode(writer)?;
@@ -769,7 +773,9 @@ impl SpendTransaction {
     ) -> Result<Self, EncodeError> {
         let wire_ver = u8::consensus_decode(reader)?;
         if wire_ver != SpendTransactionVersion::V2 as u8 {
-            return Err(EncodeError::InvalidData("unsupported Spark spend proof version"));
+            return Err(EncodeError::InvalidData(
+                "unsupported Spark spend proof version",
+            ));
         }
         let input_count = CompactSize::consensus_decode(reader)?.0 as usize;
         let output_count = CompactSize::consensus_decode(reader)?.0 as usize;
@@ -785,7 +791,9 @@ impl SpendTransaction {
         let cover_set_ids: Vec<u64> = decode_fixed_vec(reader, input_count)?;
         let block_hash_count = CompactSize::consensus_decode(reader)?.0 as usize;
         if block_hash_count > input_count {
-            return Err(EncodeError::InvalidData("too many Spark V2 cover-set hashes"));
+            return Err(EncodeError::InvalidData(
+                "too many Spark V2 cover-set hashes",
+            ));
         }
 
         let mut set_id_block_hash = BTreeMap::new();
@@ -794,12 +802,16 @@ impl SpendTransaction {
             let id = u64::consensus_decode(reader)?;
             let hash = Uint256::consensus_decode(reader)?;
             if (i != 0 && id <= prev_id) || set_id_block_hash.insert(id, hash).is_some() {
-                return Err(EncodeError::InvalidData("non-canonical Spark V2 cover-set map"));
+                return Err(EncodeError::InvalidData(
+                    "non-canonical Spark V2 cover-set map",
+                ));
             }
             prev_id = id;
         }
         if !set_id_block_hash.keys().all(|k| cover_set_ids.contains(k))
-            || !cover_set_ids.iter().all(|id| set_id_block_hash.contains_key(id))
+            || !cover_set_ids
+                .iter()
+                .all(|id| set_id_block_hash.contains_key(id))
         {
             return Err(EncodeError::InvalidData("Spark V2 cover-set hash mismatch"));
         }
@@ -993,7 +1005,11 @@ mod tests {
             &mut OsRng,
         )
         .unwrap();
-        assert!(tx_v1.verify(&params, &cover_sets, true, &mut OsRng).unwrap());
+        assert!(
+            tx_v1
+                .verify(&params, &cover_sets, true, &mut OsRng)
+                .unwrap()
+        );
 
         // Round-trip V1 wire payload
         let mut raw_v1 = Vec::new();
@@ -1011,7 +1027,11 @@ mod tests {
         dec_v1.cover_set_sizes = tx_v1.cover_set_sizes.clone();
         dec_v1.cover_set_representations = tx_v1.cover_set_representations.clone();
         dec_v1.vout = tx_v1.vout;
-        assert!(dec_v1.verify(&params, &cover_sets, true, &mut OsRng).unwrap());
+        assert!(
+            dec_v1
+                .verify(&params, &cover_sets, true, &mut OsRng)
+                .unwrap()
+        );
 
         // 2) V2 multi-input spend (300M + 200M = 500M -> 200M + 290M spark + 10M fee)
         let v2_outputs = [
@@ -1042,7 +1062,11 @@ mod tests {
             &mut OsRng,
         )
         .unwrap();
-        assert!(tx_v2.verify(&params, &cover_sets, true, &mut OsRng).unwrap());
+        assert!(
+            tx_v2
+                .verify(&params, &cover_sets, true, &mut OsRng)
+                .unwrap()
+        );
 
         // Round-trip V2 wire payload
         let mut raw_v2 = Vec::new();
@@ -1060,12 +1084,22 @@ mod tests {
         dec_v2.cover_set_sizes = tx_v2.cover_set_sizes.clone();
         dec_v2.cover_set_representations = tx_v2.cover_set_representations.clone();
         dec_v2.vout = tx_v2.vout;
-        assert!(dec_v2.verify(&params, &cover_sets, true, &mut OsRng).unwrap());
+        assert!(
+            dec_v2
+                .verify(&params, &cover_sets, true, &mut OsRng)
+                .unwrap()
+        );
 
         // Batch verify V1 + V2 together!
         assert!(
-            SpendTransaction::verify_batch(&params, &[dec_v1, dec_v2], &cover_sets, true, &mut OsRng)
-                .unwrap()
+            SpendTransaction::verify_batch(
+                &params,
+                &[dec_v1, dec_v2],
+                &cover_sets,
+                true,
+                &mut OsRng
+            )
+            .unwrap()
         );
     }
 }

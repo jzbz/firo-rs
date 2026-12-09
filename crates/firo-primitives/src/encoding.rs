@@ -48,7 +48,10 @@ impl fmt::Display for EncodeError {
             Self::UnexpectedEof => write!(f, "unexpected end of input"),
             Self::NonMinimalCompactSize => write!(f, "non-minimal CompactSize encoding"),
             Self::OversizedVector { len } => {
-                write!(f, "decoded vector length {len} exceeds maximum {MAX_VEC_SIZE}")
+                write!(
+                    f,
+                    "decoded vector length {len} exceeds maximum {MAX_VEC_SIZE}"
+                )
             }
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 string"),
             Self::UnknownTransactionFlags(flags) => {
@@ -429,16 +432,7 @@ macro_rules! impl_hash_codec {
 }
 
 impl_hash_codec!(
-    Uint256,
-    Sha256,
-    Sha256d,
-    Hash160,
-    BlockHash,
-    Txid,
-    Wtxid,
-    MerkleRoot,
-    MixHash,
-    PubkeyHash,
+    Uint256, Sha256, Sha256d, Hash160, BlockHash, Txid, Wtxid, MerkleRoot, MixHash, PubkeyHash,
     ScriptHash,
 );
 

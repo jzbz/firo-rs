@@ -172,7 +172,9 @@ impl Decodable for DynBitSet {
         if rem != 0 {
             let mask = !((1u8 << rem) - 1);
             if (packed[byte_len - 1] & mask) != 0 {
-                return Err(EncodeError::InvalidData("non-zero padding bits in DYNBITSET"));
+                return Err(EncodeError::InvalidData(
+                    "non-zero padding bits in DYNBITSET",
+                ));
             }
         }
 
@@ -198,7 +200,9 @@ mod tests {
         assert_eq!(&raw[16..18], &8168u16.to_be_bytes());
         assert_eq!(deserialize::<ServiceAddr>(&raw).unwrap(), svc);
 
-        let bs = DynBitSet::new(vec![true, false, true, true, false, false, false, false, true]);
+        let bs = DynBitSet::new(vec![
+            true, false, true, true, false, false, false, false, true,
+        ]);
         let raw_bs = serialize(&bs);
         assert_eq!(raw_bs, vec![9, 0b0000_1101, 0b0000_0001]);
         assert_eq!(deserialize::<DynBitSet>(&raw_bs).unwrap(), bs);

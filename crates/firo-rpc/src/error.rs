@@ -59,7 +59,10 @@ impl fmt::Display for RpcError {
             Self::ConsensusDecode(e) => write!(f, "consensus decode error: {e}"),
             Self::MissingResult => write!(f, "JSON-RPC response missing result field"),
             Self::BatchLengthMismatch { expected, got } => {
-                write!(f, "JSON-RPC batch length mismatch: expected {expected}, got {got}")
+                write!(
+                    f,
+                    "JSON-RPC batch length mismatch: expected {expected}, got {got}"
+                )
             }
         }
     }

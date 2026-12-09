@@ -86,7 +86,10 @@ impl fmt::Display for WalletError {
                 )
             }
             Self::CoinNotInCoverSet { cover_set_id } => {
-                write!(f, "selected Spark coin not found in cover set {cover_set_id}")
+                write!(
+                    f,
+                    "selected Spark coin not found in cover set {cover_set_id}"
+                )
             }
             Self::InvalidRecipient(msg) => write!(f, "invalid recipient: {msg}"),
             Self::UnsupportedScript(msg) => write!(f, "unsupported script or missing key: {msg}"),

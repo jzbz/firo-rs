@@ -4,7 +4,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec};
+use firo_primitives::encoding::{
+    Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
+};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroize;
 
@@ -247,7 +249,9 @@ impl Grootle {
         let mut x_pow = SparkScalar::ONE;
         for j in 0..self.m {
             if x_pow.is_zero() {
-                return Err(SparkError::InvalidProof("unexpected zero Grootle challenge"));
+                return Err(SparkError::InvalidProof(
+                    "unexpected zero Grootle challenge",
+                ));
             }
             sum_s += rho_s[j] * x_pow;
             sum_v += rho_v[j] * x_pow;
@@ -508,7 +512,12 @@ fn convolve(x_1: SparkScalar, x_0: SparkScalar, coeffs: &mut Vec<SparkScalar>) {
     coeffs[0] *= x_0;
 }
 
-fn compute_fs(proof: &GrootleProof, x: SparkScalar, n: usize, m: usize) -> Option<Vec<SparkScalar>> {
+fn compute_fs(
+    proof: &GrootleProof,
+    x: SparkScalar,
+    n: usize,
+    m: usize,
+) -> Option<Vec<SparkScalar>> {
     for &fj in &proof.f {
         if fj == x {
             return None;
@@ -605,11 +614,20 @@ mod tests {
         let root = b"cover-set-root";
 
         let proof = grootle
-            .prove(l, s_blind, &s_set, s1, v_blind, &v_set, v1, root, &mut OsRng)
+            .prove(
+                l, s_blind, &s_set, s1, v_blind, &v_set, v1, root, &mut OsRng,
+            )
             .unwrap();
         assert!(grootle.verify_single(&s_set, s1, &v_set, v1, root, size, &proof, &mut OsRng));
-        assert!(
-            !grootle.verify_single(&s_set, s1, &v_set, v1, b"wrong-root", size, &proof, &mut OsRng)
-        );
+        assert!(!grootle.verify_single(
+            &s_set,
+            s1,
+            &v_set,
+            v1,
+            b"wrong-root",
+            size,
+            &proof,
+            &mut OsRng
+        ));
     }
 }

@@ -4,7 +4,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec};
+use firo_primitives::encoding::{
+    Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
+};
 use rand_core::CryptoRngCore;
 use zeroize::Zeroize;
 
@@ -146,7 +148,9 @@ impl BpPlus {
         let n = self.bit_len;
         let nm = n * m;
         if nm > self.gi.len() {
-            return Err(SparkError::InvalidProof("BPPlus exceeds generator capacity"));
+            return Err(SparkError::InvalidProof(
+                "BPPlus exceeds generator capacity",
+            ));
         }
 
         let mut tr = Transcript::new(LABEL_TRANSCRIPT_BPPLUS);
@@ -166,7 +170,9 @@ impl BpPlus {
 
         for j in 0..m {
             if self.g * v[j] + self.h * r[j] != c[j] {
-                return Err(SparkError::InvalidProof("invalid BPPlus witness commitment"));
+                return Err(SparkError::InvalidProof(
+                    "invalid BPPlus witness commitment",
+                ));
             }
         }
 

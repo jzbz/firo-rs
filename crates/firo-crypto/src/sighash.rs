@@ -76,12 +76,8 @@ fn strip_code_separators(script: &[u8]) -> alloc::vec::Vec<u8> {
                 n
             }
             0x4e if i + 4 <= script.len() => {
-                let n = u32::from_le_bytes([
-                    script[i],
-                    script[i + 1],
-                    script[i + 2],
-                    script[i + 3],
-                ]) as usize;
+                let n = u32::from_le_bytes([script[i], script[i + 1], script[i + 2], script[i + 3]])
+                    as usize;
                 out.extend_from_slice(&script[i..i + 4]);
                 i += 4;
                 n
@@ -275,10 +271,7 @@ mod tests {
         let tx = Transaction {
             version: 2,
             tx_type: TxType::Normal,
-            inputs: vec![
-                TxIn::default(),
-                TxIn::default(),
-            ],
+            inputs: vec![TxIn::default(), TxIn::default()],
             outputs: vec![TxOut::new(Amount::ONE_FIRO, ScriptBuf::new())],
             lock_time: 0,
             extra_payload: vec![],

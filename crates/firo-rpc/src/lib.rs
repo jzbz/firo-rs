@@ -63,7 +63,8 @@ mod tests {
                     assert!(
                         headers_str
                             .lines()
-                            .any(|l| l.eq_ignore_ascii_case(&format!("authorization: {expected_auth}"))),
+                            .any(|l| l
+                                .eq_ignore_ascii_case(&format!("authorization: {expected_auth}"))),
                         "missing/mismatched auth header: {headers_str}"
                     );
                     let content_len: usize = headers_str
@@ -90,7 +91,11 @@ mod tests {
                         serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
                     let (status, resp_json) = handler(req_json);
                     let body = serde_json::to_vec(&resp_json).unwrap();
-                    let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+                    let reason = if status == 200 {
+                        "OK"
+                    } else {
+                        "Internal Server Error"
+                    };
                     let reply = format!(
                         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()

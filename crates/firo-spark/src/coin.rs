@@ -282,9 +282,10 @@ impl Coin {
             return Err(SparkError::InvalidCoin("value commitment C mismatch"));
         }
         let i = ivk.get_diversifier(&d)?;
-        let expected_s =
-            params.f * (hash_ser(nonce_k, &self.serial_context) + hash_q2(ivk.s1(), SparkScalar::from_u64(i)))
-                + ivk.p2();
+        let expected_s = params.f
+            * (hash_ser(nonce_k, &self.serial_context)
+                + hash_q2(ivk.s1(), SparkScalar::from_u64(i)))
+            + ivk.p2();
         if expected_s != self.s {
             return Err(SparkError::InvalidCoin("serial commitment S mismatch"));
         }
@@ -398,7 +399,16 @@ mod tests {
 
         for coin_type in [CoinType::Mint, CoinType::Spend] {
             let k = SparkScalar::random(&mut OsRng);
-            let coin = Coin::new(&params, coin_type, k, &addr, 500_000_000, "hello spark", ctx.clone()).unwrap();
+            let coin = Coin::new(
+                &params,
+                coin_type,
+                k,
+                &addr,
+                500_000_000,
+                "hello spark",
+                ctx.clone(),
+            )
+            .unwrap();
 
             let raw = serialize(&coin);
             let mut decoded: Coin = deserialize(&raw).unwrap();

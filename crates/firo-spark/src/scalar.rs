@@ -4,9 +4,9 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
 use k256::Scalar;
+use k256::U256;
 use k256::elliptic_curve::PrimeField;
 use k256::elliptic_curve::ops::Reduce;
-use k256::U256;
 use rand_core::CryptoRngCore;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;

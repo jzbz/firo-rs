@@ -237,7 +237,10 @@ impl FiroRpcClient {
     }
 
     /// Calls `getblockheader <hash> true` and returns verbose header metadata.
-    pub async fn get_block_header_info(&self, hash: &BlockHash) -> Result<BlockHeaderInfo, RpcError> {
+    pub async fn get_block_header_info(
+        &self,
+        hash: &BlockHash,
+    ) -> Result<BlockHeaderInfo, RpcError> {
         self.call("getblockheader", &[json!(hash.to_string()), json!(true)])
             .await
     }
@@ -308,8 +311,11 @@ impl FiroRpcClient {
 
     /// Calls `getrawtransaction <txid> false` and returns the hex-encoded transaction.
     pub async fn get_raw_transaction_hex(&self, txid: &Txid) -> Result<String, RpcError> {
-        self.call("getrawtransaction", &[json!(txid.to_string()), json!(false)])
-            .await
+        self.call(
+            "getrawtransaction",
+            &[json!(txid.to_string()), json!(false)],
+        )
+        .await
     }
 
     /// Calls `getrawtransaction <txid> false` and decodes the consensus [`Transaction`].
@@ -325,8 +331,11 @@ impl FiroRpcClient {
         tx_hex: &str,
         allow_high_fees: bool,
     ) -> Result<Txid, RpcError> {
-        self.call("sendrawtransaction", &[json!(tx_hex), json!(allow_high_fees)])
-            .await
+        self.call(
+            "sendrawtransaction",
+            &[json!(tx_hex), json!(allow_high_fees)],
+        )
+        .await
     }
 
     /// Serializes `tx` and broadcasts it via `sendrawtransaction`.
@@ -336,7 +345,8 @@ impl FiroRpcClient {
         allow_high_fees: bool,
     ) -> Result<Txid, RpcError> {
         let tx_hex = encode_hex(&serialize(tx));
-        self.send_raw_transaction_hex(&tx_hex, allow_high_fees).await
+        self.send_raw_transaction_hex(&tx_hex, allow_high_fees)
+            .await
     }
 
     // -------------------------------------------------------------------------
@@ -421,8 +431,11 @@ impl FiroRpcClient {
 
     /// Calls `protx diff <base_height> <block_height>`.
     pub async fn protx_diff(&self, base_height: u32, block_height: u32) -> Result<Value, RpcError> {
-        self.call_raw("protx", &[json!("diff"), json!(base_height), json!(block_height)])
-            .await
+        self.call_raw(
+            "protx",
+            &[json!("diff"), json!(base_height), json!(block_height)],
+        )
+        .await
     }
 
     /// Calls `quorum list [count]`.
@@ -562,9 +575,15 @@ impl FiroRpcClient {
     }
 
     /// Calls `getsparkanonymitysetmeta <coin_group_id>`.
-    pub async fn get_spark_anonymity_set_meta(&self, coin_group_id: u32) -> Result<Value, RpcError> {
-        self.call_raw("getsparkanonymitysetmeta", &[json!(coin_group_id.to_string())])
-            .await
+    pub async fn get_spark_anonymity_set_meta(
+        &self,
+        coin_group_id: u32,
+    ) -> Result<Value, RpcError> {
+        self.call_raw(
+            "getsparkanonymitysetmeta",
+            &[json!(coin_group_id.to_string())],
+        )
+        .await
     }
 
     /// Calls `getsparklatestcoinid`.

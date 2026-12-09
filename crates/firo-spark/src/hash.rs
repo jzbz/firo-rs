@@ -116,7 +116,9 @@ impl SparkKdf {
     /// Creates a KDF with `label` producing `derived_len` bytes (`<= 64`).
     pub fn new(label: &str, derived_len: usize) -> Result<Self, SparkError> {
         if derived_len > 64 {
-            return Err(SparkError::AeadError("requested KDF output exceeds 64 bytes"));
+            return Err(SparkError::AeadError(
+                "requested KDF output exceeds 64 bytes",
+            ));
         }
         let mut state = Sha512::new();
         state.update(LABEL_PROTOCOL);

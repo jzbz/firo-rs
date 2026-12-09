@@ -53,17 +53,26 @@ impl fmt::Display for P2pError {
             Self::Io(e) => write!(f, "I/O error: {e}"),
             Self::Encode(e) => write!(f, "consensus codec error: {e}"),
             Self::InvalidMagic { expected, got } => {
-                write!(f, "invalid network magic: expected {expected:02x?}, got {got:02x?}")
+                write!(
+                    f,
+                    "invalid network magic: expected {expected:02x?}, got {got:02x?}"
+                )
             }
             Self::PayloadTooLarge { size, max } => {
                 write!(f, "P2P payload too large: {size} bytes (max {max})")
             }
             Self::InvalidChecksum { expected, got } => {
-                write!(f, "invalid P2P checksum: expected {expected:02x?}, got {got:02x?}")
+                write!(
+                    f,
+                    "invalid P2P checksum: expected {expected:02x?}, got {got:02x?}"
+                )
             }
             Self::InvalidCommand(cmd) => write!(f, "invalid P2P command: {cmd:?}"),
             Self::UnexpectedMessage { expected, got } => {
-                write!(f, "unexpected P2P message: expected {expected:?}, got {got:?}")
+                write!(
+                    f,
+                    "unexpected P2P message: expected {expected:?}, got {got:?}"
+                )
             }
             Self::HandshakeFailed(msg) => write!(f, "P2P handshake failed: {msg}"),
             Self::Timeout => write!(f, "P2P operation timed out"),

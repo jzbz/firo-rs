@@ -46,10 +46,16 @@ impl fmt::Display for HexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::InvalidLength { expected, got } => {
-                write!(f, "invalid hex length: expected {expected} chars, got {got}")
+                write!(
+                    f,
+                    "invalid hex length: expected {expected} chars, got {got}"
+                )
             }
             Self::InvalidChar { index, byte } => {
-                write!(f, "invalid hex character 0x{byte:02x} at byte index {index}")
+                write!(
+                    f,
+                    "invalid hex character 0x{byte:02x} at byte index {index}"
+                )
             }
         }
     }
@@ -68,7 +74,10 @@ const fn decode_nibble(b: u8) -> Option<u8> {
 }
 
 fn parse_hex_array<const N: usize>(s: &str, reversed: bool) -> Result<[u8; N], HexError> {
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let s = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     let raw = s.as_bytes();
     if raw.len() != N * 2 {
         return Err(HexError::InvalidLength {
@@ -102,7 +111,11 @@ fn fmt_hex(bytes: &[u8], reversed: bool, f: &mut fmt::Formatter<'_>) -> fmt::Res
     debug_assert!(bytes.len() <= 32);
     let len = bytes.len();
     for i in 0..len {
-        let b = if reversed { bytes[len - 1 - i] } else { bytes[i] };
+        let b = if reversed {
+            bytes[len - 1 - i]
+        } else {
+            bytes[i]
+        };
         buf[i * 2] = LUT[(b >> 4) as usize];
         buf[i * 2 + 1] = LUT[(b & 0x0f) as usize];
     }

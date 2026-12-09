@@ -75,7 +75,9 @@ impl PartialMerkleTree {
 
         if height == 0 || !parent_of_match {
             if *hashes_used >= self.hashes.len() {
-                return Err(EvoError::InvalidMnList("partial merkle tree hash underflow"));
+                return Err(EvoError::InvalidMnList(
+                    "partial merkle tree hash underflow",
+                ));
             }
             let h = self.hashes[*hashes_used];
             *hashes_used += 1;
@@ -85,7 +87,8 @@ impl PartialMerkleTree {
             return Ok(h);
         }
 
-        let left = self.traverse_and_extract(height - 1, pos * 2, bits_used, hashes_used, matches)?;
+        let left =
+            self.traverse_and_extract(height - 1, pos * 2, bits_used, hashes_used, matches)?;
         let width = calc_tree_width(self.total_transactions, height - 1);
         let right = if pos * 2 + 1 < width {
             let r = self.traverse_and_extract(
@@ -96,7 +99,9 @@ impl PartialMerkleTree {
                 matches,
             )?;
             if r == left {
-                return Err(EvoError::InvalidMnList("duplicate sibling in partial merkle tree"));
+                return Err(EvoError::InvalidMnList(
+                    "duplicate sibling in partial merkle tree",
+                ));
             }
             r
         } else {
@@ -324,7 +329,8 @@ impl SimplifiedMnList {
 
     /// Inserts or replaces an entry.
     pub fn upsert(&mut self, entry: SimplifiedMnListEntry) {
-        self.entries.insert(be_sort_key(&entry.pro_reg_tx_hash), entry);
+        self.entries
+            .insert(be_sort_key(&entry.pro_reg_tx_hash), entry);
     }
 
     /// Removes an entry by `pro_reg_tx_hash`.

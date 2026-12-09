@@ -70,14 +70,24 @@ impl WalletKeyring {
         network: Network,
     ) -> Result<Self, WalletError> {
         let mut seed = mnemonic.to_seed(passphrase);
-        let res = Self::from_seed_with_params(&seed, network, Params::default_params(), DEFAULT_SPARK_NCOUNT);
+        let res = Self::from_seed_with_params(
+            &seed,
+            network,
+            Params::default_params(),
+            DEFAULT_SPARK_NCOUNT,
+        );
         seed.zeroize();
         res
     }
 
     /// Derives a complete Firo keyring from a raw BIP32 master seed using default Spark parameters.
     pub fn from_seed(seed: &[u8], network: Network) -> Result<Self, WalletError> {
-        Self::from_seed_with_params(seed, network, Params::default_params(), DEFAULT_SPARK_NCOUNT)
+        Self::from_seed_with_params(
+            seed,
+            network,
+            Params::default_params(),
+            DEFAULT_SPARK_NCOUNT,
+        )
     }
 
     /// Derives a keyring from `seed` with custom Spark [`Params`] (e.g. [`Params::test_params`]

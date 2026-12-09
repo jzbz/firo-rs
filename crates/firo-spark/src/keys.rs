@@ -292,11 +292,12 @@ impl SparkAddress {
     pub fn encode(&self, network: Network) -> String {
         let mut raw = [0u8; SPARK_ADDRESS_RAW_LEN];
         raw[0..AES_BLOCK_SIZE].copy_from_slice(&self.d);
-        raw[AES_BLOCK_SIZE..AES_BLOCK_SIZE + GROUP_ELEMENT_LEN].copy_from_slice(&self.q1.to_bytes());
+        raw[AES_BLOCK_SIZE..AES_BLOCK_SIZE + GROUP_ELEMENT_LEN]
+            .copy_from_slice(&self.q1.to_bytes());
         raw[AES_BLOCK_SIZE + GROUP_ELEMENT_LEN..].copy_from_slice(&self.q2.to_bytes());
 
-        let fg = F4Grumble::new(network.spark_network_byte(), SPARK_ADDRESS_RAW_LEN)
-            .expect("84 <= 128");
+        let fg =
+            F4Grumble::new(network.spark_network_byte(), SPARK_ADDRESS_RAW_LEN).expect("84 <= 128");
         let scrambled = fg.encode(&raw).expect("exact 84 bytes");
 
         let hrp = Hrp::parse(network.spark_hrp()).expect("valid static Spark HRP");
@@ -388,15 +389,16 @@ impl SparkAddress {
 
         let x = self.ownership_challenge(params, m, a_pt, h_div);
         if x.is_zero() {
-            return Err(SparkError::InvalidProof("unexpected zero ownership challenge"));
+            return Err(SparkError::InvalidProof(
+                "unexpected zero ownership challenge",
+            ));
         }
         let x_sqr = x.square();
 
         let i = ivk.get_diversifier(&self.d)?;
         let t1 = a_rand + x * spend_key.s1;
         let t2 = b_rand + x_sqr * spend_key.r;
-        let t3 = c_rand
-            + x_sqr * (hash_q2(spend_key.s1, SparkScalar::from_u64(i)) + spend_key.s2);
+        let t3 = c_rand + x_sqr * (hash_q2(spend_key.s1, SparkScalar::from_u64(i)) + spend_key.s2);
 
         a_rand.zeroize();
         b_rand.zeroize();
@@ -466,6 +468,10 @@ mod tests {
             .prove_ownership(&params, m, &sk1, &ivk, &mut OsRng)
             .unwrap();
         assert!(addr.verify_ownership(&params, m, &proof).unwrap());
-        assert!(!addr.verify_ownership(&params, SparkScalar::from_u64(1000), &proof).unwrap());
+        assert!(
+            !addr
+                .verify_ownership(&params, SparkScalar::from_u64(1000), &proof)
+                .unwrap()
+        );
     }
 }

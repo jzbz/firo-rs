@@ -118,7 +118,8 @@ pub fn extract_spark_coins(
     let mut result = Vec::with_capacity(mint_streams.len() + spend_coins.len());
 
     if !mint_streams.is_empty() {
-        if let Ok(mint_tx) = MintTransaction::deserialize_coin_streams(&mint_streams, params.memo_bytes)
+        if let Ok(mint_tx) =
+            MintTransaction::deserialize_coin_streams(&mint_streams, params.memo_bytes)
         {
             for (vout, mut coin) in mint_indices.into_iter().zip(mint_tx.coins) {
                 coin.serial_context.clone_from(&serial_context);

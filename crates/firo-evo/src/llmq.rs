@@ -425,8 +425,13 @@ mod tests {
             .unwrap()
             .to_bytes(BlsScheme::Legacy);
         assert!(
-            cl.verify(LlmqType::Llmq50_60, &quorum_hash, &quorum_pk, BlsScheme::Legacy)
-                .unwrap()
+            cl.verify(
+                LlmqType::Llmq50_60,
+                &quorum_hash,
+                &quorum_pk,
+                BlsScheme::Legacy
+            )
+            .unwrap()
         );
         assert_eq!(deserialize::<ChainLockSig>(&serialize(&cl)).unwrap(), cl);
 
@@ -443,7 +448,12 @@ mod tests {
             .to_bytes(BlsScheme::Legacy);
         assert!(
             islock
-                .verify(LlmqType::Llmq50_60, &quorum_hash, &quorum_pk, BlsScheme::Legacy)
+                .verify(
+                    LlmqType::Llmq50_60,
+                    &quorum_hash,
+                    &quorum_pk,
+                    BlsScheme::Legacy
+                )
                 .unwrap()
         );
         assert_eq!(
