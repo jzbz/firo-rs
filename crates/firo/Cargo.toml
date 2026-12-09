@@ -59,6 +59,11 @@ required-features = ["wallet"]
 name = "mainnet_onchain"
 required-features = ["full"]
 
+[[test]]
+name = "proptests"
+required-features = ["full"]
+
 [dev-dependencies]
+proptest.workspace = true
 rand_core = { workspace = true, features = ["getrandom"] }
 serde_json.workspace = true
