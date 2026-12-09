@@ -12,8 +12,10 @@ use crate::builder::{
     build_spark_spend_tx_with_rng, build_transparent_tx,
 };
 use crate::error::WalletError;
-use crate::keys::WalletKeyring;
-use crate::scanner::{ScanReport, scan_block, scan_transaction};
+use crate::keys::{ViewKeyring, WalletKeyring};
+use crate::scanner::{
+    ScanReport, scan_block, scan_block_view, scan_transaction, scan_transaction_view,
+};
 use crate::store::{
     CoverSetSnapshot, MemoryStore, ReorgReport, SparkCoinRecord, TrackedAddress, TransparentUtxo,
     WalletStore,
@@ -258,6 +260,16 @@ impl<S: WalletStore> Wallet<S> {
         )
     }
 
+    /// Exports a full-view watch-only [`ViewKeyring`] (account `xpub` + Spark `FullViewKey`).
+    pub fn export_view_keyring(&self) -> ViewKeyring {
+        self.keyring.to_view_keyring()
+    }
+
+    /// Exports an incoming-only watch-only [`ViewKeyring`] (account `xpub` + Spark `IncomingViewKey`).
+    pub fn export_incoming_view_keyring(&self) -> ViewKeyring {
+        self.keyring.to_incoming_view_keyring()
+    }
+
     /// Builds and proves a Spark Spend transaction (`V1` or `V2`) using a caller-supplied RNG.
     pub fn create_spark_spend_tx_with_rng(
         &self,
@@ -280,5 +292,180 @@ impl<S: WalletStore> Wallet<S> {
             version,
             rng,
         )
+    }
+}
+
+/// Watch-only Firo transparent + Spark wallet backed by a [`ViewKeyring`] and [`WalletStore`].
+///
+/// Derives receive/change/Exchange/Spark addresses, scans blocks and transactions, decrypts
+/// Spark memos, tracks balances (including outgoing Spark spends when initialized with a
+/// [`firo_spark::FullViewKey`]), and handles chain-reorg rollbacks — without ever holding a
+/// private `SpendKey` or `ExtendedPrivKey`.
+#[derive(Debug)]
+pub struct ViewWallet<S: WalletStore = MemoryStore> {
+    keyring: ViewKeyring,
+    store: S,
+}
+
+impl ViewWallet<MemoryStore> {
+    /// Creates an in-memory watch-only wallet from a [`ViewKeyring`].
+    pub fn in_memory(keyring: ViewKeyring) -> Self {
+        Self::new(keyring, MemoryStore::new())
+    }
+}
+
+impl<S: WalletStore> ViewWallet<S> {
+    /// Constructs a watch-only wallet from a [`ViewKeyring`] and storage backend `store`.
+    pub fn new(keyring: ViewKeyring, store: S) -> Self {
+        Self { keyring, store }
+    }
+
+    /// Returns the Firo [`Network`] of this watch-only wallet.
+    #[inline]
+    pub const fn network(&self) -> Network {
+        self.keyring.network()
+    }
+
+    /// Returns a reference to the wallet's [`ViewKeyring`].
+    #[inline]
+    pub fn keyring(&self) -> &ViewKeyring {
+        &self.keyring
+    }
+
+    /// Returns a reference to the underlying [`WalletStore`].
+    #[inline]
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Returns a mutable reference to the underlying [`WalletStore`].
+    #[inline]
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Derives, registers, and returns the next external transparent P2PKH receiving address.
+    pub fn new_transparent_address(&mut self) -> Result<TransparentAddress, WalletError> {
+        let idx = self.store.next_transparent_index(false)?;
+        let (_, addr) = self.keyring.derive_transparent_pubkey(false, idx)?;
+        self.store
+            .register_address(TrackedAddress::new(&addr, false, idx))?;
+        Ok(addr)
+    }
+
+    /// Derives, registers, and returns the next internal transparent P2PKH change address.
+    pub fn new_change_address(&mut self) -> Result<TransparentAddress, WalletError> {
+        let idx = self.store.next_transparent_index(true)?;
+        let (_, addr) = self.keyring.derive_transparent_pubkey(true, idx)?;
+        self.store
+            .register_address(TrackedAddress::new(&addr, true, idx))?;
+        Ok(addr)
+    }
+
+    /// Derives, registers, and returns a new Firo Exchange address (`EXX`/`EXT`/`EXD`/`EXR`).
+    pub fn new_exchange_address(&mut self) -> Result<TransparentAddress, WalletError> {
+        let idx = self.store.next_transparent_index(false)?;
+        let addr = self.keyring.derive_exchange_address(false, idx)?;
+        self.store
+            .register_address(TrackedAddress::new(&addr, false, idx))?;
+        Ok(addr)
+    }
+
+    /// Returns the wallet's default Spark receiving address (diversifier `0`).
+    pub fn spark_default_address(&self) -> Result<SparkAddress, WalletError> {
+        self.keyring.spark_default_address()
+    }
+
+    /// Returns the wallet's dedicated Spark change address (diversifier `0x270F`).
+    pub fn spark_change_address(&self) -> Result<SparkAddress, WalletError> {
+        self.keyring.spark_change_address()
+    }
+
+    /// Allocates a fresh Spark diversifier index and returns the derived [`SparkAddress`].
+    pub fn new_spark_address(&mut self) -> Result<SparkAddress, WalletError> {
+        let d = self.store.next_spark_diversifier()?;
+        self.keyring.spark_address(d)
+    }
+
+    /// Returns total unspent transparent balance.
+    pub fn transparent_balance(&self) -> Amount {
+        let sat: u64 = self
+            .store
+            .unspent_utxos()
+            .iter()
+            .map(|u| u.value.to_sat())
+            .sum();
+        Amount::from_sat(sat)
+    }
+
+    /// Returns total unspent Spark balance (incoming-only wallets do not link Spark spends).
+    pub fn spark_balance(&self) -> Amount {
+        let sat: u64 = self
+            .store
+            .unspent_spark_coins()
+            .iter()
+            .map(|c| c.value)
+            .sum();
+        Amount::from_sat(sat)
+    }
+
+    /// Returns combined transparent + Spark balance.
+    pub fn total_balance(&self) -> Amount {
+        Amount::from_sat(
+            self.transparent_balance()
+                .to_sat()
+                .saturating_add(self.spark_balance().to_sat()),
+        )
+    }
+
+    /// Lists all unspent transparent UTXOs.
+    pub fn unspent_utxos(&self) -> Vec<TransparentUtxo> {
+        self.store.unspent_utxos()
+    }
+
+    /// Lists all unspent Spark coins.
+    pub fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord> {
+        self.store.unspent_spark_coins()
+    }
+
+    /// Scans a single transaction and updates the wallet store.
+    pub fn scan_transaction(
+        &mut self,
+        tx: &Transaction,
+        height: Option<u32>,
+        cover_set_id: u64,
+    ) -> Result<ScanReport, WalletError> {
+        scan_transaction_view(
+            tx,
+            height,
+            cover_set_id,
+            self.keyring.spark_params(),
+            self.keyring.spark_full_view_key(),
+            self.keyring.spark_incoming_view_key(),
+            &mut self.store,
+        )
+    }
+
+    /// Scans an entire block at `height` and updates the wallet store.
+    pub fn scan_block(
+        &mut self,
+        block: &Block,
+        height: u32,
+        cover_set_id: u64,
+    ) -> Result<ScanReport, WalletError> {
+        scan_block_view(
+            block,
+            height,
+            cover_set_id,
+            self.keyring.spark_params(),
+            self.keyring.spark_full_view_key(),
+            self.keyring.spark_incoming_view_key(),
+            &mut self.store,
+        )
+    }
+
+    /// Rewinds watch-only wallet state back to `height` after a chain reorganization.
+    pub fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
+        self.store.revert_to_height(height)
     }
 }

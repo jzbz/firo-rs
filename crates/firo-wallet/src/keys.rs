@@ -230,4 +230,211 @@ impl WalletKeyring {
     pub fn encode_spark_address(&self, address: &SparkAddress) -> Result<String, WalletError> {
         Ok(address.encode(self.network))
     }
+
+    /// Exports a full-view watch-only [`ViewKeyring`] containing the account `xpub` and Spark
+    /// [`FullViewKey`] (can derive addresses, decrypt incoming Spark coins, and detect spends,
+    /// without holding any private spending keys).
+    pub fn to_view_keyring(&self) -> ViewKeyring {
+        ViewKeyring {
+            network: self.network,
+            account_xpub: self.account_xpub(),
+            spark_fvk: Some(self.spark_fvk.clone()),
+            spark_ivk: self.spark_ivk.clone(),
+            spark_params: self.spark_params.clone(),
+        }
+    }
+
+    /// Exports an incoming-only watch-only [`ViewKeyring`] containing only the account `xpub` and
+    /// Spark [`IncomingViewKey`] (can derive addresses and decrypt incoming Spark coins, but
+    /// cannot link outgoing Spark spends or spend funds).
+    pub fn to_incoming_view_keyring(&self) -> ViewKeyring {
+        ViewKeyring {
+            network: self.network,
+            account_xpub: self.account_xpub(),
+            spark_fvk: None,
+            spark_ivk: self.spark_ivk.clone(),
+            spark_params: self.spark_params.clone(),
+        }
+    }
+}
+
+/// Watch-only keyring holding a BIP44 account [`ExtendedPubKey`] and Spark view key(s)
+/// (`FullViewKey` or incoming-only `IncomingViewKey`), with no private spending keys.
+#[derive(Debug, Clone)]
+pub struct ViewKeyring {
+    network: Network,
+    account_xpub: ExtendedPubKey,
+    spark_fvk: Option<FullViewKey>,
+    spark_ivk: IncomingViewKey,
+    spark_params: Params,
+}
+
+impl ViewKeyring {
+    /// Creates a full-view watch-only keyring using [`Params::default_params`].
+    ///
+    /// Returns [`WalletError::NetworkMismatch`] if `account_xpub` belongs to a different network.
+    pub fn from_full_view_key(
+        network: Network,
+        account_xpub: ExtendedPubKey,
+        spark_fvk: FullViewKey,
+    ) -> Result<Self, WalletError> {
+        Self::from_full_view_key_with_params(
+            network,
+            account_xpub,
+            spark_fvk,
+            Params::default_params(),
+        )
+    }
+
+    /// Creates a full-view watch-only keyring with explicit Spark [`Params`].
+    pub fn from_full_view_key_with_params(
+        network: Network,
+        account_xpub: ExtendedPubKey,
+        spark_fvk: FullViewKey,
+        spark_params: Params,
+    ) -> Result<Self, WalletError> {
+        if account_xpub.network() != network {
+            return Err(WalletError::NetworkMismatch {
+                expected: network,
+                got: account_xpub.network(),
+            });
+        }
+        let spark_ivk = IncomingViewKey::from_full_view_key(&spark_fvk);
+        Ok(Self {
+            network,
+            account_xpub,
+            spark_fvk: Some(spark_fvk),
+            spark_ivk,
+            spark_params,
+        })
+    }
+
+    /// Creates an incoming-only watch-only keyring using [`Params::default_params`].
+    ///
+    /// Incoming-only keyrings can derive addresses and identify incoming Spark coins, but cannot
+    /// recover linking tags or detect when Spark coins are spent.
+    pub fn from_incoming_view_key(
+        network: Network,
+        account_xpub: ExtendedPubKey,
+        spark_ivk: IncomingViewKey,
+    ) -> Result<Self, WalletError> {
+        Self::from_incoming_view_key_with_params(
+            network,
+            account_xpub,
+            spark_ivk,
+            Params::default_params(),
+        )
+    }
+
+    /// Creates an incoming-only watch-only keyring with explicit Spark [`Params`].
+    pub fn from_incoming_view_key_with_params(
+        network: Network,
+        account_xpub: ExtendedPubKey,
+        spark_ivk: IncomingViewKey,
+        spark_params: Params,
+    ) -> Result<Self, WalletError> {
+        if account_xpub.network() != network {
+            return Err(WalletError::NetworkMismatch {
+                expected: network,
+                got: account_xpub.network(),
+            });
+        }
+        Ok(Self {
+            network,
+            account_xpub,
+            spark_fvk: None,
+            spark_ivk,
+            spark_params,
+        })
+    }
+
+    /// Returns the Firo network this view keyring targets.
+    #[inline]
+    pub const fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Returns the BIP44 account-level extended public key.
+    #[inline]
+    pub fn account_xpub(&self) -> &ExtendedPubKey {
+        &self.account_xpub
+    }
+
+    /// Returns the Spark parameter set bound to this view keyring.
+    #[inline]
+    pub fn spark_params(&self) -> &Params {
+        &self.spark_params
+    }
+
+    /// Returns the Spark [`FullViewKey`] if this is a full-view keyring, or `None` if incoming-only.
+    #[inline]
+    pub fn spark_full_view_key(&self) -> Option<&FullViewKey> {
+        self.spark_fvk.as_ref()
+    }
+
+    /// Returns the Spark [`IncomingViewKey`].
+    #[inline]
+    pub fn spark_incoming_view_key(&self) -> &IncomingViewKey {
+        &self.spark_ivk
+    }
+
+    /// Returns `true` if this view keyring holds a [`FullViewKey`] and can detect Spark spends.
+    #[inline]
+    pub const fn can_detect_spark_spends(&self) -> bool {
+        self.spark_fvk.is_some()
+    }
+
+    /// Derives the transparent public key and P2PKH address at `<account_xpub>/<change>/<index>`.
+    pub fn derive_transparent_pubkey(
+        &self,
+        change: bool,
+        index: u32,
+    ) -> Result<(PublicKey, TransparentAddress), WalletError> {
+        let chain = if change {
+            BIP44_INTERNAL_CHAIN
+        } else {
+            BIP44_EXTERNAL_CHAIN
+        };
+        let child = self
+            .account_xpub
+            .derive_child(ChildNumber::normal(chain)?)?
+            .derive_child(ChildNumber::normal(index)?)?;
+        let pk = child.public_key();
+        let addr = TransparentAddress::p2pkh(pk.pubkey_hash(), self.network);
+        Ok((pk, addr))
+    }
+
+    /// Derives a Firo Exchange address (`EXX`/`EXT`/`EXD`/`EXR`) at the given BIP44 index.
+    pub fn derive_exchange_address(
+        &self,
+        change: bool,
+        index: u32,
+    ) -> Result<TransparentAddress, WalletError> {
+        let (pk, _) = self.derive_transparent_pubkey(change, index)?;
+        Ok(TransparentAddress::exchange(pk.pubkey_hash(), self.network))
+    }
+
+    /// Derives the Spark address for diversifier index `d`.
+    pub fn spark_address(&self, diversifier: u64) -> Result<SparkAddress, WalletError> {
+        Ok(SparkAddress::from_incoming_view_key(
+            &self.spark_ivk,
+            diversifier,
+            &self.spark_params,
+        ))
+    }
+
+    /// Returns the default Spark receiving address (diversifier `0`).
+    pub fn spark_default_address(&self) -> Result<SparkAddress, WalletError> {
+        self.spark_address(0)
+    }
+
+    /// Returns the dedicated Spark change address (diversifier [`SPARK_CHANGE_DIVERSIFIER`]).
+    pub fn spark_change_address(&self) -> Result<SparkAddress, WalletError> {
+        self.spark_address(SPARK_CHANGE_DIVERSIFIER)
+    }
+
+    /// Encodes a [`SparkAddress`] into its Bech32m string for this keyring's network.
+    pub fn encode_spark_address(&self, address: &SparkAddress) -> Result<String, WalletError> {
+        Ok(address.encode(self.network))
+    }
 }

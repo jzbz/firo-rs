@@ -43,18 +43,18 @@ pub use builder::{
 pub use error::WalletError;
 pub use keys::{
     BIP44_EXTERNAL_CHAIN, BIP44_INTERNAL_CHAIN, BIP44_PURPOSE, BIP44_SPARK_INDEX,
-    BIP44_TEST_COIN_TYPE, DEFAULT_SPARK_NCOUNT, SPARK_CHANGE_DIVERSIFIER, WalletKeyring,
-    bip44_coin_type,
+    BIP44_TEST_COIN_TYPE, DEFAULT_SPARK_NCOUNT, SPARK_CHANGE_DIVERSIFIER, ViewKeyring,
+    WalletKeyring, bip44_coin_type,
 };
 pub use scanner::{
-    ScanReport, extract_spark_coins, extract_spark_spend_tags, scan_block, scan_transaction,
-    transaction_serial_context,
+    ScanReport, extract_spark_coins, extract_spark_spend_tags, scan_block, scan_block_view,
+    scan_transaction, scan_transaction_view, transaction_serial_context,
 };
 pub use store::{
     CoverSetSnapshot, DEFAULT_KDF_ITERATIONS, EncryptedFileStore, JsonFileStore, MemoryStore,
     ReorgReport, SparkCoinRecord, TrackedAddress, TransparentUtxo, WalletSnapshot, WalletStore,
 };
-pub use wallet::Wallet;
+pub use wallet::{ViewWallet, Wallet};
 
 #[cfg(test)]
 mod tests {
@@ -587,5 +587,157 @@ mod tests {
         assert_eq!(alice.store().synced_height(), 100);
         assert_eq!(alice.transparent_balance(), Amount::from_sat(10 * COIN));
         assert_eq!(alice.spark_balance(), Amount::ZERO);
+    }
+
+    #[test]
+    fn watch_only_view_wallet_tracks_full_and_incoming_activity() {
+        let mut alice = test_wallet_from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            Network::Regtest,
+        );
+        let bob = test_wallet_from_phrase(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            Network::Regtest,
+        );
+
+        let mut full_watch = ViewWallet::in_memory(alice.export_view_keyring());
+        let mut incoming_watch = ViewWallet::in_memory(alice.export_incoming_view_keyring());
+        assert!(full_watch.keyring().can_detect_spark_spends());
+        assert!(!incoming_watch.keyring().can_detect_spark_spends());
+
+        // Network mismatch must be rejected on construction.
+        let wrong_net = ViewKeyring::from_full_view_key(
+            Network::Mainnet,
+            alice.keyring().account_xpub(),
+            alice.keyring().spark_full_view_key().clone(),
+        );
+        assert!(matches!(
+            wrong_net,
+            Err(WalletError::NetworkMismatch { .. })
+        ));
+
+        // Address derivation via xpub + view keys matches full Wallet bit-for-bit.
+        let alice_taddr = alice.new_transparent_address().unwrap();
+        assert_eq!(full_watch.new_transparent_address().unwrap(), alice_taddr);
+        assert_eq!(
+            incoming_watch.new_transparent_address().unwrap(),
+            alice_taddr
+        );
+        // Also pre-register internal change index 0 on both watch-only wallets (used by mint).
+        let alice_spark = alice.spark_default_address().unwrap();
+        assert_eq!(full_watch.spark_default_address().unwrap(), alice_spark);
+        assert_eq!(incoming_watch.spark_default_address().unwrap(), alice_spark);
+
+        let fund_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::NULL,
+                script_sig: ScriptBuf::from_bytes(vec![0x01, 0x0a]),
+                sequence: u32::MAX,
+                witness: firo_primitives::Witness::default(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(10 * COIN),
+                script_pubkey: alice_taddr.script_pubkey(),
+            }],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        alice.scan_transaction(&fund_tx, Some(10), 1).unwrap();
+        full_watch.scan_transaction(&fund_tx, Some(10), 1).unwrap();
+        incoming_watch
+            .scan_transaction(&fund_tx, Some(10), 1)
+            .unwrap();
+        assert_eq!(
+            full_watch.transparent_balance(),
+            Amount::from_sat(10 * COIN)
+        );
+        assert_eq!(
+            incoming_watch.transparent_balance(),
+            Amount::from_sat(10 * COIN)
+        );
+
+        let (mint_tx, mint_proof) = alice
+            .create_spark_mint_tx(
+                &[
+                    SparkRecipient {
+                        address: alice_spark,
+                        amount: Amount::from_sat(4 * COIN),
+                        memo: "watch-m1".to_string(),
+                    },
+                    SparkRecipient {
+                        address: alice_spark,
+                        amount: Amount::from_sat(3 * COIN),
+                        memo: "watch-m2".to_string(),
+                    },
+                ],
+                FeeRate::from_sat_per_kb(1_000),
+            )
+            .unwrap();
+        // Register change address 0 on watch wallets so transparent change is also tracked.
+        let _ = full_watch.new_change_address().unwrap();
+        let _ = incoming_watch.new_change_address().unwrap();
+
+        alice.scan_transaction(&mint_tx, Some(11), 1).unwrap();
+        full_watch.scan_transaction(&mint_tx, Some(11), 1).unwrap();
+        incoming_watch
+            .scan_transaction(&mint_tx, Some(11), 1)
+            .unwrap();
+        assert_eq!(
+            full_watch.transparent_balance(),
+            alice.transparent_balance()
+        );
+        assert_eq!(full_watch.spark_balance(), Amount::from_sat(7 * COIN));
+        assert_eq!(incoming_watch.spark_balance(), Amount::from_sat(7 * COIN));
+        assert!(
+            incoming_watch
+                .unspent_spark_coins()
+                .iter()
+                .any(|c| c.memo == "watch-m1")
+        );
+
+        // Spend a Spark coin to Bob and confirm full_watch detects the spend while
+        // incoming_watch only sees incoming change (cannot link outgoing spend tags).
+        alice
+            .put_cover_set(CoverSetSnapshot::from_coins(
+                1,
+                BlockHash::from_bytes([0xaa; 32]),
+                [0xbb; 32],
+                &mint_proof.coins,
+            ))
+            .unwrap();
+        let fee = Amount::from_sat(10_000);
+        let (spend_tx, _) = alice
+            .create_spark_spend_tx(
+                &[],
+                &[SparkRecipient {
+                    address: bob.spark_default_address().unwrap(),
+                    amount: Amount::from_sat(2 * COIN),
+                    memo: "to-bob".to_string(),
+                }],
+                fee,
+                SpendTransactionVersion::V2,
+            )
+            .unwrap();
+
+        alice.scan_transaction(&spend_tx, Some(12), 1).unwrap();
+        let fw_r = full_watch.scan_transaction(&spend_tx, Some(12), 1).unwrap();
+        let iv_r = incoming_watch
+            .scan_transaction(&spend_tx, Some(12), 1)
+            .unwrap();
+
+        assert_eq!(fw_r.spark_spent, 1);
+        assert_eq!(fw_r.spark_received, 1);
+        assert_eq!(full_watch.spark_balance(), alice.spark_balance());
+
+        assert_eq!(iv_r.spark_spent, 0);
+        assert_eq!(iv_r.spark_received, 1);
+
+        // Reorg rollback works identically on watch-only ViewWallet.
+        let rev = full_watch.revert_to_height(11).unwrap();
+        assert_eq!(rev.spark_removed, 1);
+        assert_eq!(rev.spark_restored, 1);
+        assert_eq!(full_watch.spark_balance(), Amount::from_sat(7 * COIN));
     }
 }

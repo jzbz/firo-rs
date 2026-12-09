@@ -135,7 +135,8 @@ pub fn extract_spark_coins(
     Ok(result)
 }
 
-/// Scans a single [`Transaction`] for transparent and Spark wallet activity, updating `store`.
+/// Scans a single [`Transaction`] for transparent and Spark wallet activity using a full view
+/// key, updating `store`.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_transaction<S: WalletStore>(
     tx: &Transaction,
@@ -143,6 +144,24 @@ pub fn scan_transaction<S: WalletStore>(
     cover_set_id: u64,
     params: &Params,
     fvk: &FullViewKey,
+    ivk: &IncomingViewKey,
+    store: &mut S,
+) -> Result<ScanReport, WalletError> {
+    scan_transaction_view(tx, height, cover_set_id, params, Some(fvk), ivk, store)
+}
+
+/// Scans a single [`Transaction`] with an optional [`FullViewKey`] (watch-only / incoming-only).
+///
+/// When `fvk` is `Some`, Spark serial scalars and linking tags are recovered and outgoing Spark
+/// spends are detected. When `fvk` is `None`, incoming Spark coins and memos are still decrypted
+/// and tracked, while outgoing Spark spends cannot be linked.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_transaction_view<S: WalletStore>(
+    tx: &Transaction,
+    height: Option<u32>,
+    cover_set_id: u64,
+    params: &Params,
+    fvk: Option<&FullViewKey>,
     ivk: &IncomingViewKey,
     store: &mut S,
 ) -> Result<ScanReport, WalletError> {
@@ -156,8 +175,8 @@ pub fn scan_transaction<S: WalletStore>(
         }
     }
 
-    // 2. Mark any spent Spark coins via linking tags in Spark spend transactions.
-    if matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
+    // 2. Mark any spent Spark coins via linking tags in Spark spend transactions (requires FVK).
+    if fvk.is_some() && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
         for tag in extract_spark_spend_tags(tx, params)? {
             if store.mark_spark_tag_spent(&tag.to_bytes(), height)? {
                 report.spark_spent += 1;
@@ -205,7 +224,12 @@ pub fn scan_transaction<S: WalletStore>(
     // 4. Identify and recover any Spark coins (`OP_SPARKMINT` and `OP_SPARKSMINT`) belonging to us.
     for (vout, coin) in extract_spark_coins(tx, params)? {
         if let Ok(identified) = coin.identify(params, ivk) {
-            let recovered = coin.recover(params, fvk, &identified)?;
+            let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
+                let recovered = coin.recover(params, fvk, &identified)?;
+                (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
+            } else {
+                ([0u8; 32], Vec::new())
+            };
             let coin_bytes = serialize(&coin);
             let record = SparkCoinRecord {
                 coin_bytes,
@@ -218,8 +242,8 @@ pub fn scan_transaction<S: WalletStore>(
                 value: identified.v,
                 k_bytes: identified.k.to_bytes(),
                 memo: identified.memo.clone(),
-                serial_bytes: recovered.s.to_bytes(),
-                tag_bytes: recovered.tag.to_bytes().to_vec(),
+                serial_bytes,
+                tag_bytes,
                 spent: false,
                 spent_height: None,
             };
@@ -242,9 +266,23 @@ pub fn scan_block<S: WalletStore>(
     ivk: &IncomingViewKey,
     store: &mut S,
 ) -> Result<ScanReport, WalletError> {
+    scan_block_view(block, height, cover_set_id, params, Some(fvk), ivk, store)
+}
+
+/// Scans every transaction in `block` at `height` with an optional [`FullViewKey`] (watch-only).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_block_view<S: WalletStore>(
+    block: &Block,
+    height: u32,
+    cover_set_id: u64,
+    params: &Params,
+    fvk: Option<&FullViewKey>,
+    ivk: &IncomingViewKey,
+    store: &mut S,
+) -> Result<ScanReport, WalletError> {
     let mut total = ScanReport::default();
     for tx in &block.transactions {
-        let r = scan_transaction(tx, Some(height), cover_set_id, params, fvk, ivk, store)?;
+        let r = scan_transaction_view(tx, Some(height), cover_set_id, params, fvk, ivk, store)?;
         total.merge(&r);
     }
     if height > store.synced_height() {
