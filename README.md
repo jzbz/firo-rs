@@ -332,13 +332,14 @@ integration tests:
 - **Live `firod -regtest` interoperability** ([regtest_interop.rs](crates/firo/tests/regtest_interop.rs)):
   - Verified against official `firod v0.14.18.2` in `-regtest -mobile=1 -txindex=1`:
     live `.cookie` JSON-RPC (`getblockchaininfo`, `getblock`, `generatetoaddress`,
-    `sendrawtransaction`, `getsparklatestcoinid`, `getsparkanonymityset`), live
-    P2P `version`/`verack` handshake, `ping`/`pong`, and `getheaders` (705
-    headers), plus `firo-wallet`-built transparent P2PKH, `OP_SPARKMINT`, and
-    full deployed-size `TRANSACTION_SPARK_V2` spend (`n=8, m=5` Grootle +
-    `ChaumProofV2` + Schnorr + 64-bit Bulletproofs+) accepted into `firod`'s
-    mempool, mined into regtest blocks, and scanned back into sender and
-    recipient wallets.
+    `sendrawtransaction`, `getsparklatestcoinid`, `getsparkanonymityset`,
+    `invalidateblock`, `reconsiderblock`), live P2P `version`/`verack` handshake,
+    `ping`/`pong`, and `getheaders` (705 headers), plus `firo-wallet`-built
+    transparent P2PKH, `OP_SPARKMINT`, single-input and multi-input (`w >= 2`)
+    deployed-size `TRANSACTION_SPARK_V2` spends (`n=8, m=5` Grootle +
+    `ChaumProofV2` + Schnorr + 64-bit Bulletproofs+), chained spend-of-a-spend
+    (`OP_SPARKSMINT` recovery & re-spend), Exchange-address guardrail, and live
+    `invalidateblock` reorg rollback (`Wallet::revert_to_height`).
 - **Property-based fuzz/round-trip tests** ([proptests.rs](crates/firo/tests/proptests.rs)):
   - `proptest` panic-freedom suites over arbitrary byte slices and strings for
     every consensus, address, Spark, Evolution, and P2P decoder, plus round-trip

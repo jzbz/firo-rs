@@ -11,6 +11,9 @@
 //! - `firo-wallet` Spark Spend V2 (`TRANSACTION_SPARK_V2`, full deployed `n=8, m=5` Grootle +
 //!   `ChaumProofV2` + `Schnorr` + `BpPlus`) proved in pure Rust against `firod`'s live cover set,
 //!   accepted & mined by `firod`, and scanned back into both sender and recipient wallets
+//! - Chained spend-of-a-spend (`OP_SPARKSMINT` recovery & spend), multi-input Spark V2 spend
+//!   (`w >= 2` inputs), Exchange-address guardrail, and live `invalidateblock`/`reconsiderblock`
+//!   reorg rollback via `Wallet::revert_to_height`
 //!
 //! Run manually with a `firod` binary:
 //! ```text
@@ -29,12 +32,42 @@ use firo::p2p::{NetworkMessage, PeerConfig, PeerConnection};
 use firo::primitives::COIN;
 use firo::rpc::{FiroRpcClient, RpcAuth, default_cookie_path};
 use firo::spark::{Coin, SpendTransactionVersion};
-use firo::wallet::{CoverSetSnapshot, SparkRecipient, TransparentRecipient, Wallet};
+use firo::wallet::{CoverSetSnapshot, SparkRecipient, TransparentRecipient, Wallet, WalletStore};
 use firo::{Amount, BlockHash, FeeRate, Network};
 
 fn pick_free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     listener.local_addr().unwrap().port()
+}
+
+async fn fetch_cover_set(
+    rpc: &FiroRpcClient,
+    coin_group_id: u32,
+    memo_bytes: usize,
+) -> CoverSetSnapshot {
+    let anon = rpc
+        .get_spark_anonymity_set(coin_group_id, None)
+        .await
+        .unwrap();
+    let bh_bytes = B64.decode(anon["blockHash"].as_str().unwrap()).unwrap();
+    let sh_bytes = B64.decode(anon["setHash"].as_str().unwrap()).unwrap();
+    let mut bh = [0u8; 32];
+    bh.copy_from_slice(&bh_bytes);
+    let mut sh = [0u8; 32];
+    sh.copy_from_slice(&sh_bytes);
+
+    let mut coins = Vec::new();
+    for entry in anon["coins"].as_array().unwrap() {
+        let raw_entry = B64.decode(entry[0].as_str().unwrap()).unwrap();
+        let mut cursor = raw_entry.as_slice();
+        coins.push(Coin::decode_with_memo_bytes(&mut cursor, memo_bytes).unwrap());
+    }
+    CoverSetSnapshot::from_coins(
+        u64::from(coin_group_id),
+        BlockHash::from_bytes(bh),
+        sh,
+        &coins,
+    )
 }
 
 struct RegtestNode {
@@ -359,4 +392,176 @@ async fn live_firod_regtest_p2p_rpc_transparent_spark_mint_and_spark_v2_spend() 
     assert_eq!(bob.transparent_balance(), Amount::from_sat(3 * COIN));
     assert_eq!(bob.spark_balance(), Amount::from_sat(2 * COIN));
     assert_eq!(bob.unspent_spark_coins()[0].memo, "live-spark-v2");
+
+    // 9. Exchange-address guardrail: Wallet must refuse Spark spend to an Exchange address.
+    let bob_exchange = bob.new_exchange_address().unwrap();
+    let ex_err = alice
+        .create_spark_spend_tx(
+            &[TransparentRecipient {
+                address: bob_exchange,
+                amount: Amount::from_sat(COIN),
+            }],
+            &[],
+            spend_fee,
+            SpendTransactionVersion::V2,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        ex_err,
+        firo::wallet::WalletError::ExchangeAddressForbidden(_)
+    ));
+
+    // 10. Chained spend-of-a-spend: mine 1 confirmation block, then Bob spends the OP_SPARKSMINT
+    //     coin Alice sent him back to Alice -> firod accepts & mines it!
+    let _ = rpc
+        .generate_to_address(1, &miner_dump_addr.to_string())
+        .await
+        .unwrap(); // height 710
+    let cover_710 = fetch_cover_set(&rpc, coin_group_id, memo_bytes).await;
+    assert!(cover_710.coin_bytes.len() >= 4);
+    bob.put_cover_set(cover_710).unwrap();
+
+    let chained_fee = Amount::from_sat(100_000);
+    let (chained_tx, _chained_proof) = bob
+        .create_spark_spend_tx(
+            &[],
+            &[SparkRecipient {
+                address: alice_spark,
+                amount: Amount::from_sat(150_000_000), // 1.5 FIRO
+                memo: "chained-spend".to_string(),
+            }],
+            chained_fee,
+            SpendTransactionVersion::V2,
+        )
+        .unwrap();
+    let chained_txid = rpc.send_raw_transaction(&chained_tx, false).await.unwrap();
+    assert_eq!(chained_txid, chained_tx.txid());
+
+    let mined_c = rpc
+        .generate_to_address(2, &miner_dump_addr.to_string())
+        .await
+        .unwrap(); // heights 711 (tx), 712 (conf)
+    let blk_c = rpc
+        .get_block_raw(&mined_c[0], Network::Regtest)
+        .await
+        .unwrap();
+    assert!(
+        blk_c
+            .transactions
+            .iter()
+            .any(|tx| tx.txid() == chained_txid)
+    );
+
+    let alice_chained = alice
+        .scan_block(&blk_c, 711, u64::from(coin_group_id))
+        .unwrap();
+    assert_eq!(alice_chained.spark_received, 1);
+    let bob_chained = bob
+        .scan_block(&blk_c, 711, u64::from(coin_group_id))
+        .unwrap();
+    assert_eq!(bob_chained.spark_spent, 1);
+    assert_eq!(bob_chained.spark_received, 1); // Spark change
+    assert_eq!(
+        bob.spark_balance(),
+        Amount::from_sat(50_000_000 - chained_fee.to_sat())
+    );
+    assert!(
+        alice
+            .unspent_spark_coins()
+            .iter()
+            .any(|c| c.memo == "chained-spend")
+    );
+
+    // 11. Multi-input Spark V2 spend (w >= 2 inputs -> 2 outputs): Alice spends 4.2 FIRO,
+    //     requiring at least 2 Spark coins across both Mint and Spend coin types!
+    let pre_multi_alice_spark = alice.spark_balance();
+    let pre_multi_bob_spark = bob.spark_balance();
+    assert!(alice.unspent_spark_coins().len() >= 3);
+
+    let cover_712 = fetch_cover_set(&rpc, coin_group_id, memo_bytes).await;
+    alice.put_cover_set(cover_712).unwrap();
+
+    let multi_fee = Amount::from_sat(150_000);
+    let (multi_tx, multi_proof) = alice
+        .create_spark_spend_tx(
+            &[],
+            &[SparkRecipient {
+                address: bob_spark,
+                amount: Amount::from_sat(420_000_000), // 4.2 FIRO -> forces >= 2 inputs
+                memo: "multi-input-v2".to_string(),
+            }],
+            multi_fee,
+            SpendTransactionVersion::V2,
+        )
+        .unwrap();
+    assert!(
+        multi_proof.tags.len() >= 2,
+        "expected multi-input Spark V2 spend, got {} input(s)",
+        multi_proof.tags.len()
+    );
+    let multi_txid = rpc.send_raw_transaction(&multi_tx, false).await.unwrap();
+    assert_eq!(multi_txid, multi_tx.txid());
+
+    let mined_multi = rpc
+        .generate_to_address(1, &miner_dump_addr.to_string())
+        .await
+        .unwrap(); // height 713
+    let multi_block_hash = mined_multi[0];
+    let blk_multi = rpc
+        .get_block_raw(&multi_block_hash, Network::Regtest)
+        .await
+        .unwrap();
+    assert!(
+        blk_multi
+            .transactions
+            .iter()
+            .any(|tx| tx.txid() == multi_txid)
+    );
+
+    let alice_multi = alice
+        .scan_block(&blk_multi, 713, u64::from(coin_group_id))
+        .unwrap();
+    assert_eq!(alice_multi.spark_spent, multi_proof.tags.len());
+    assert_eq!(alice_multi.spark_received, 1);
+    let bob_multi = bob
+        .scan_block(&blk_multi, 713, u64::from(coin_group_id))
+        .unwrap();
+    assert_eq!(bob_multi.spark_received, 1);
+    assert_eq!(
+        bob.spark_balance(),
+        Amount::from_sat(pre_multi_bob_spark.to_sat() + 420_000_000)
+    );
+    assert!(
+        bob.unspent_spark_coins()
+            .iter()
+            .any(|c| c.memo == "multi-input-v2")
+    );
+
+    // 12. Live firod reorg rollback via invalidateblock -> Wallet::revert_to_height -> reconsiderblock!
+    rpc.invalidate_block(&multi_block_hash).await.unwrap();
+    assert_eq!(rpc.get_block_count().await.unwrap(), 712);
+
+    let rev_alice = alice.revert_to_height(712).unwrap();
+    assert_eq!(rev_alice.spark_removed, 1);
+    assert_eq!(rev_alice.spark_restored, multi_proof.tags.len());
+    assert_eq!(alice.store().synced_height(), 712);
+    assert_eq!(alice.spark_balance(), pre_multi_alice_spark);
+
+    let rev_bob = bob.revert_to_height(712).unwrap();
+    assert_eq!(rev_bob.spark_removed, 1);
+    assert_eq!(bob.store().synced_height(), 712);
+    assert_eq!(bob.spark_balance(), pre_multi_bob_spark);
+
+    // Reconsider the block on firod and re-scan into both wallets cleanly.
+    rpc.reconsider_block(&multi_block_hash).await.unwrap();
+    assert_eq!(rpc.get_block_count().await.unwrap(), 713);
+    alice
+        .scan_block(&blk_multi, 713, u64::from(coin_group_id))
+        .unwrap();
+    bob.scan_block(&blk_multi, 713, u64::from(coin_group_id))
+        .unwrap();
+    assert_eq!(
+        bob.spark_balance(),
+        Amount::from_sat(pre_multi_bob_spark.to_sat() + 420_000_000)
+    );
 }

@@ -32,9 +32,17 @@ struct JsonRpcErrorObj {
     message: String,
 }
 
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct JsonRpcResponse {
     id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     result: Option<Value>,
     error: Option<JsonRpcErrorObj>,
 }
@@ -303,6 +311,22 @@ impl FiroRpcClient {
         } else {
             Ok(Some(serde_json::from_value(value)?))
         }
+    }
+
+    /// Calls `invalidateblock <hash>` to mark a block and its descendants invalid (regtest/reorg testing).
+    pub async fn invalidate_block(&self, hash: &BlockHash) -> Result<(), RpcError> {
+        let _ = self
+            .call_raw("invalidateblock", &[json!(hash.to_string())])
+            .await?;
+        Ok(())
+    }
+
+    /// Calls `reconsiderblock <hash>` to remove invalidity status from a block and its descendants.
+    pub async fn reconsider_block(&self, hash: &BlockHash) -> Result<(), RpcError> {
+        let _ = self
+            .call_raw("reconsiderblock", &[json!(hash.to_string())])
+            .await?;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
