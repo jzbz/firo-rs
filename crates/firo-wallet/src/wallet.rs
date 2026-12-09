@@ -15,7 +15,8 @@ use crate::error::WalletError;
 use crate::keys::WalletKeyring;
 use crate::scanner::{ScanReport, scan_block, scan_transaction};
 use crate::store::{
-    CoverSetSnapshot, MemoryStore, SparkCoinRecord, TrackedAddress, TransparentUtxo, WalletStore,
+    CoverSetSnapshot, MemoryStore, ReorgReport, SparkCoinRecord, TrackedAddress, TransparentUtxo,
+    WalletStore,
 };
 
 /// Unified Firo transparent + Spark HD wallet parameterized over a pluggable [`WalletStore`].
@@ -190,6 +191,12 @@ impl<S: WalletStore> Wallet<S> {
             self.keyring.spark_incoming_view_key(),
             &mut self.store,
         )
+    }
+
+    /// Rewinds wallet state back to `height` after a chain reorganization, removing confirmed
+    /// outputs above `height`, restoring inputs spent above `height`, and rewinding `synced_height`.
+    pub fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
+        self.store.revert_to_height(height)
     }
 
     /// Builds and signs a transparent P2PKH transaction using the wallet's unspent UTXOs.

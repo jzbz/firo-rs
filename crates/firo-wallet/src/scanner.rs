@@ -151,7 +151,7 @@ pub fn scan_transaction<S: WalletStore>(
 
     // 1. Mark any spent transparent UTXOs.
     for inp in &tx.inputs {
-        if !inp.previous_output.is_null() && store.mark_utxo_spent(&inp.previous_output)? {
+        if !inp.previous_output.is_null() && store.mark_utxo_spent(&inp.previous_output, height)? {
             report.transparent_spent += 1;
         }
     }
@@ -159,7 +159,7 @@ pub fn scan_transaction<S: WalletStore>(
     // 2. Mark any spent Spark coins via linking tags in Spark spend transactions.
     if matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
         for tag in extract_spark_spend_tags(tx, params)? {
-            if store.mark_spark_tag_spent(&tag.to_bytes())? {
+            if store.mark_spark_tag_spent(&tag.to_bytes(), height)? {
                 report.spark_spent += 1;
             }
         }
@@ -195,6 +195,7 @@ pub fn scan_transaction<S: WalletStore>(
                 script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
                 height,
                 spent: false,
+                spent_height: None,
                 derivation: Some((tracked.change, tracked.index)),
             })?;
             report.transparent_received += 1;
@@ -220,6 +221,7 @@ pub fn scan_transaction<S: WalletStore>(
                 serial_bytes: recovered.s.to_bytes(),
                 tag_bytes: recovered.tag.to_bytes().to_vec(),
                 spent: false,
+                spent_height: None,
             };
             store.upsert_spark_coin(record)?;
             report.spark_received += 1;

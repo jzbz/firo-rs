@@ -52,7 +52,7 @@ pub use scanner::{
 };
 pub use store::{
     CoverSetSnapshot, DEFAULT_KDF_ITERATIONS, EncryptedFileStore, JsonFileStore, MemoryStore,
-    SparkCoinRecord, TrackedAddress, TransparentUtxo, WalletSnapshot, WalletStore,
+    ReorgReport, SparkCoinRecord, TrackedAddress, TransparentUtxo, WalletSnapshot, WalletStore,
 };
 pub use wallet::Wallet;
 
@@ -357,6 +357,7 @@ mod tests {
                     script_pubkey_bytes: addr.script_pubkey().into_bytes(),
                     height: Some(50),
                     spent: false,
+                    spent_height: None,
                     derivation: Some((false, 0)),
                 })
                 .unwrap();
@@ -398,6 +399,7 @@ mod tests {
                     script_pubkey_bytes: addr.script_pubkey().into_bytes(),
                     height: Some(77),
                     spent: false,
+                    spent_height: None,
                     derivation: Some((false, 0)),
                 })
                 .unwrap();
@@ -451,10 +453,139 @@ mod tests {
             serial_bytes: [0xad; 32],
             tag_bytes: vec![0u8; 34],
             spent: false,
+            spent_height: None,
         };
         let dbg = format!("{rec:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("222")); // 0xde decimal
         assert!(!dbg.contains("173")); // 0xad decimal
+    }
+
+    #[test]
+    fn reorg_rollback_restores_transparent_and_spark_state() {
+        let mut alice = test_wallet_from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            Network::Regtest,
+        );
+        let mut bob = test_wallet_from_phrase(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            Network::Regtest,
+        );
+
+        let alice_taddr = alice.new_transparent_address().unwrap();
+        let alice_spark = alice.spark_default_address().unwrap();
+        let bob_spark = bob.spark_default_address().unwrap();
+
+        // Height 100: Alice receives 10 FIRO transparent.
+        let fund_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn {
+                previous_output: OutPoint::NULL,
+                script_sig: ScriptBuf::from_bytes(vec![0x01, 0x64]),
+                sequence: u32::MAX,
+                witness: firo_primitives::Witness::default(),
+            }],
+            outputs: vec![TxOut {
+                value: Amount::from_sat(10 * COIN),
+                script_pubkey: alice_taddr.script_pubkey(),
+            }],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        alice.scan_transaction(&fund_tx, Some(100), 1).unwrap();
+        alice.store_mut().set_synced_height(100).unwrap();
+        assert_eq!(alice.transparent_balance(), Amount::from_sat(10 * COIN));
+
+        // Height 101: Alice mints 2 Spark coins (4 FIRO + 3 FIRO), spending her 10 FIRO UTXO.
+        let (mint_tx, mint_proof) = alice
+            .create_spark_mint_tx(
+                &[
+                    SparkRecipient {
+                        address: alice_spark,
+                        amount: Amount::from_sat(4 * COIN),
+                        memo: "m1".to_string(),
+                    },
+                    SparkRecipient {
+                        address: alice_spark,
+                        amount: Amount::from_sat(3 * COIN),
+                        memo: "m2".to_string(),
+                    },
+                ],
+                FeeRate::from_sat_per_kb(1_000),
+            )
+            .unwrap();
+        alice.scan_transaction(&mint_tx, Some(101), 1).unwrap();
+        alice.store_mut().set_synced_height(101).unwrap();
+        assert_eq!(alice.spark_balance(), Amount::from_sat(7 * COIN));
+        let post_mint_transparent = alice.transparent_balance();
+        assert!(post_mint_transparent < Amount::from_sat(3 * COIN));
+
+        // Register cover set and spend a Spark coin at height 102.
+        let cover_set = CoverSetSnapshot::from_coins(
+            1,
+            BlockHash::from_bytes([0xaa; 32]),
+            [0xbb; 32],
+            &mint_proof.coins,
+        );
+        alice.put_cover_set(cover_set).unwrap();
+
+        let spend_fee = Amount::from_sat(10_000);
+        let (spend_tx, _) = alice
+            .create_spark_spend_tx(
+                &[],
+                &[SparkRecipient {
+                    address: bob_spark,
+                    amount: Amount::from_sat(2 * COIN),
+                    memo: "reorg-me".to_string(),
+                }],
+                spend_fee,
+                SpendTransactionVersion::V2,
+            )
+            .unwrap();
+        alice.scan_transaction(&spend_tx, Some(102), 1).unwrap();
+        alice.store_mut().set_synced_height(102).unwrap();
+        bob.scan_transaction(&spend_tx, Some(102), 1).unwrap();
+        bob.store_mut().set_synced_height(102).unwrap();
+        assert_eq!(
+            alice.spark_balance(),
+            Amount::from_sat(5 * COIN - spend_fee.to_sat())
+        );
+        assert_eq!(bob.spark_balance(), Amount::from_sat(2 * COIN));
+
+        // Reorg back to height 101: undoes the height-102 Spark V2 spend!
+        let r_alice = alice.revert_to_height(101).unwrap();
+        assert_eq!(
+            r_alice,
+            ReorgReport {
+                transparent_removed: 0,
+                transparent_restored: 0,
+                spark_removed: 1,  // Spark change from height 102 removed
+                spark_restored: 1, // Spent Spark input restored to unspent
+            }
+        );
+        assert_eq!(alice.store().synced_height(), 101);
+        assert_eq!(alice.spark_balance(), Amount::from_sat(7 * COIN));
+        assert_eq!(alice.unspent_spark_coins().len(), 2);
+
+        let r_bob = bob.revert_to_height(101).unwrap();
+        assert_eq!(r_bob.spark_removed, 1);
+        assert_eq!(bob.spark_balance(), Amount::ZERO);
+        assert_eq!(bob.store().synced_height(), 101);
+
+        // Reorg further back to height 100: undoes the height-101 mint + transparent spend!
+        let r_alice_100 = alice.revert_to_height(100).unwrap();
+        assert_eq!(
+            r_alice_100,
+            ReorgReport {
+                transparent_removed: 1,  // Transparent change from height 101 removed
+                transparent_restored: 1, // Original 10 FIRO UTXO restored
+                spark_removed: 2,        // Both minted Spark coins removed
+                spark_restored: 0,
+            }
+        );
+        assert_eq!(alice.store().synced_height(), 100);
+        assert_eq!(alice.transparent_balance(), Amount::from_sat(10 * COIN));
+        assert_eq!(alice.spark_balance(), Amount::ZERO);
     }
 }

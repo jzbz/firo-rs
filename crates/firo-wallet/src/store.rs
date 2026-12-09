@@ -61,6 +61,9 @@ pub struct TransparentUtxo {
     pub height: Option<u32>,
     /// Whether this UTXO has been consumed by a known spending transaction.
     pub spent: bool,
+    /// Block height where this UTXO was spent (`None` if unspent or spent in mempool).
+    #[serde(default)]
+    pub spent_height: Option<u32>,
     /// BIP44 `(change, index)` derivation path if owned by this wallet's HD tree.
     pub derivation: Option<(bool, u32)>,
 }
@@ -103,6 +106,9 @@ pub struct SparkCoinRecord {
     pub tag_bytes: Vec<u8>,
     /// Whether this coin's linking tag has been seen in a Spark spend transaction.
     pub spent: bool,
+    /// Block height where this coin was spent (`None` if unspent or spent in mempool).
+    #[serde(default)]
+    pub spent_height: Option<u32>,
 }
 
 impl Drop for SparkCoinRecord {
@@ -126,6 +132,7 @@ impl fmt::Debug for SparkCoinRecord {
             .field("k_bytes", &"[REDACTED]")
             .field("serial_bytes", &"[REDACTED]")
             .field("spent", &self.spent)
+            .field("spent_height", &self.spent_height)
             .finish_non_exhaustive()
     }
 }
@@ -225,6 +232,30 @@ fn outpoint_key(op: &OutPoint) -> String {
     format!("{}:{}", op.txid, op.vout)
 }
 
+/// Summary of wallet state changes produced by [`WalletStore::revert_to_height`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReorgReport {
+    /// Confirmed transparent UTXOs created above the target height that were removed.
+    pub transparent_removed: usize,
+    /// Transparent UTXOs spent above the target height that were restored to unspent.
+    pub transparent_restored: usize,
+    /// Confirmed Spark coins created above the target height that were removed.
+    pub spark_removed: usize,
+    /// Spark coins spent above the target height that were restored to unspent.
+    pub spark_restored: usize,
+}
+
+impl ReorgReport {
+    /// Returns `true` if no UTXOs or Spark coins were removed or restored.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.transparent_removed == 0
+            && self.transparent_restored == 0
+            && self.spark_removed == 0
+            && self.spark_restored == 0
+    }
+}
+
 /// Pluggable storage backend for [`crate::Wallet`].
 pub trait WalletStore {
     /// Returns the highest scanned block height.
@@ -247,8 +278,13 @@ pub trait WalletStore {
 
     /// Inserts or updates a transparent UTXO.
     fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError>;
-    /// Marks a transparent UTXO as spent if tracked by the wallet; returns `true` if found.
-    fn mark_utxo_spent(&mut self, outpoint: &OutPoint) -> Result<bool, WalletError>;
+    /// Marks a transparent UTXO as spent at `spent_height` if tracked by the wallet; returns
+    /// `true` if found.
+    fn mark_utxo_spent(
+        &mut self,
+        outpoint: &OutPoint,
+        spent_height: Option<u32>,
+    ) -> Result<bool, WalletError>;
     /// Returns all currently unspent transparent UTXOs.
     fn unspent_utxos(&self) -> Vec<TransparentUtxo>;
     /// Returns all transparent UTXOs (spent and unspent).
@@ -256,13 +292,22 @@ pub trait WalletStore {
 
     /// Inserts or updates a recovered Spark coin.
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError>;
-    /// Marks any tracked Spark coin matching the 34-byte linking tag `tag_bytes` as spent;
-    /// returns `true` if a tracked coin was marked spent.
-    fn mark_spark_tag_spent(&mut self, tag_bytes: &[u8]) -> Result<bool, WalletError>;
+    /// Marks any tracked Spark coin matching the 34-byte linking tag `tag_bytes` as spent at
+    /// `spent_height`; returns `true` if a tracked coin was marked spent.
+    fn mark_spark_tag_spent(
+        &mut self,
+        tag_bytes: &[u8],
+        spent_height: Option<u32>,
+    ) -> Result<bool, WalletError>;
     /// Returns all currently unspent Spark coins.
     fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord>;
     /// Returns all tracked Spark coins (spent and unspent).
     fn all_spark_coins(&self) -> Vec<SparkCoinRecord>;
+
+    /// Rewinds wallet state back to `height` on a chain reorganization:
+    /// removes confirmed outputs created above `height`, restores inputs spent above `height`
+    /// back to unspent, and rewinds `synced_height` to `min(synced_height, height)`.
+    fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError>;
 
     /// Stores or replaces a cover-set snapshot for `snapshot.cover_set_id`.
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError>;
@@ -351,22 +396,36 @@ impl WalletStore for MemoryStore {
 
     fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError> {
         let key = outpoint_key(&utxo.outpoint);
-        // Preserve spent status if an already-spent UTXO is re-scanned.
-        let already_spent = self
+        // Preserve spent status and spent height if an already-spent UTXO is re-scanned.
+        let prev_spent = self
             .snapshot
             .utxos
             .get(&key)
-            .is_some_and(|existing| existing.spent);
+            .map(|existing| (existing.spent, existing.spent_height));
         let mut record = utxo;
-        record.spent |= already_spent;
+        if let Some((was_spent, prev_spent_height)) = prev_spent
+            && was_spent
+        {
+            record.spent = true;
+            if record.spent_height.is_none() {
+                record.spent_height = prev_spent_height;
+            }
+        }
         self.snapshot.utxos.insert(key, record);
         Ok(())
     }
 
-    fn mark_utxo_spent(&mut self, outpoint: &OutPoint) -> Result<bool, WalletError> {
+    fn mark_utxo_spent(
+        &mut self,
+        outpoint: &OutPoint,
+        spent_height: Option<u32>,
+    ) -> Result<bool, WalletError> {
         let key = outpoint_key(outpoint);
         if let Some(u) = self.snapshot.utxos.get_mut(&key) {
             u.spent = true;
+            if spent_height.is_some() {
+                u.spent_height = spent_height;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -387,22 +446,36 @@ impl WalletStore for MemoryStore {
 
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
         let key = coin.coin_hash.to_string();
-        let already_spent = self
+        let prev_spent = self
             .snapshot
             .spark_coins
             .get(&key)
-            .is_some_and(|existing| existing.spent);
+            .map(|existing| (existing.spent, existing.spent_height));
         let mut record = coin;
-        record.spent |= already_spent;
+        if let Some((was_spent, prev_spent_height)) = prev_spent
+            && was_spent
+        {
+            record.spent = true;
+            if record.spent_height.is_none() {
+                record.spent_height = prev_spent_height;
+            }
+        }
         self.snapshot.spark_coins.insert(key, record);
         Ok(())
     }
 
-    fn mark_spark_tag_spent(&mut self, tag_bytes: &[u8]) -> Result<bool, WalletError> {
+    fn mark_spark_tag_spent(
+        &mut self,
+        tag_bytes: &[u8],
+        spent_height: Option<u32>,
+    ) -> Result<bool, WalletError> {
         let mut found = false;
         for coin in self.snapshot.spark_coins.values_mut() {
             if coin.tag_bytes == tag_bytes {
                 coin.spent = true;
+                if spent_height.is_some() {
+                    coin.spent_height = spent_height;
+                }
                 found = true;
             }
         }
@@ -420,6 +493,44 @@ impl WalletStore for MemoryStore {
 
     fn all_spark_coins(&self) -> Vec<SparkCoinRecord> {
         self.snapshot.spark_coins.values().cloned().collect()
+    }
+
+    fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
+        let mut report = ReorgReport::default();
+
+        let before_utxos = self.snapshot.utxos.len();
+        self.snapshot
+            .utxos
+            .retain(|_, u| u.height.is_none_or(|h| h <= height));
+        report.transparent_removed = before_utxos - self.snapshot.utxos.len();
+
+        for u in self.snapshot.utxos.values_mut() {
+            if u.spent && u.spent_height.is_some_and(|h| h > height) {
+                u.spent = false;
+                u.spent_height = None;
+                report.transparent_restored += 1;
+            }
+        }
+
+        let before_spark = self.snapshot.spark_coins.len();
+        self.snapshot
+            .spark_coins
+            .retain(|_, c| c.height.is_none_or(|h| h <= height));
+        report.spark_removed = before_spark - self.snapshot.spark_coins.len();
+
+        for c in self.snapshot.spark_coins.values_mut() {
+            if c.spent && c.spent_height.is_some_and(|h| h > height) {
+                c.spent = false;
+                c.spent_height = None;
+                report.spark_restored += 1;
+            }
+        }
+
+        if self.snapshot.synced_height > height {
+            self.snapshot.synced_height = height;
+        }
+
+        Ok(report)
     }
 
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
@@ -531,8 +642,12 @@ impl WalletStore for JsonFileStore {
         self.flush()
     }
 
-    fn mark_utxo_spent(&mut self, outpoint: &OutPoint) -> Result<bool, WalletError> {
-        let changed = self.inner.mark_utxo_spent(outpoint)?;
+    fn mark_utxo_spent(
+        &mut self,
+        outpoint: &OutPoint,
+        spent_height: Option<u32>,
+    ) -> Result<bool, WalletError> {
+        let changed = self.inner.mark_utxo_spent(outpoint, spent_height)?;
         if changed {
             self.flush()?;
         }
@@ -552,8 +667,12 @@ impl WalletStore for JsonFileStore {
         self.flush()
     }
 
-    fn mark_spark_tag_spent(&mut self, tag_bytes: &[u8]) -> Result<bool, WalletError> {
-        let changed = self.inner.mark_spark_tag_spent(tag_bytes)?;
+    fn mark_spark_tag_spent(
+        &mut self,
+        tag_bytes: &[u8],
+        spent_height: Option<u32>,
+    ) -> Result<bool, WalletError> {
+        let changed = self.inner.mark_spark_tag_spent(tag_bytes, spent_height)?;
         if changed {
             self.flush()?;
         }
@@ -566,6 +685,12 @@ impl WalletStore for JsonFileStore {
 
     fn all_spark_coins(&self) -> Vec<SparkCoinRecord> {
         self.inner.all_spark_coins()
+    }
+
+    fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
+        let report = self.inner.revert_to_height(height)?;
+        self.flush()?;
+        Ok(report)
     }
 
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
@@ -830,8 +955,12 @@ impl WalletStore for EncryptedFileStore {
         self.flush()
     }
 
-    fn mark_utxo_spent(&mut self, outpoint: &OutPoint) -> Result<bool, WalletError> {
-        let changed = self.inner.mark_utxo_spent(outpoint)?;
+    fn mark_utxo_spent(
+        &mut self,
+        outpoint: &OutPoint,
+        spent_height: Option<u32>,
+    ) -> Result<bool, WalletError> {
+        let changed = self.inner.mark_utxo_spent(outpoint, spent_height)?;
         if changed {
             self.flush()?;
         }
@@ -851,8 +980,12 @@ impl WalletStore for EncryptedFileStore {
         self.flush()
     }
 
-    fn mark_spark_tag_spent(&mut self, tag_bytes: &[u8]) -> Result<bool, WalletError> {
-        let changed = self.inner.mark_spark_tag_spent(tag_bytes)?;
+    fn mark_spark_tag_spent(
+        &mut self,
+        tag_bytes: &[u8],
+        spent_height: Option<u32>,
+    ) -> Result<bool, WalletError> {
+        let changed = self.inner.mark_spark_tag_spent(tag_bytes, spent_height)?;
         if changed {
             self.flush()?;
         }
@@ -865,6 +998,12 @@ impl WalletStore for EncryptedFileStore {
 
     fn all_spark_coins(&self) -> Vec<SparkCoinRecord> {
         self.inner.all_spark_coins()
+    }
+
+    fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
+        let report = self.inner.revert_to_height(height)?;
+        self.flush()?;
+        Ok(report)
     }
 
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
