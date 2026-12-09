@@ -20,6 +20,7 @@ pub const MAX_MONEY: u64 = 21_000_000 * COIN;
 
 /// Error returned when parsing or constructing a Firo [`Amount`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AmountError {
     /// Value exceeded `u64::MAX` or `i64::MAX` during conversion/parsing.
     Overflow,

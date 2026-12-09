@@ -6,6 +6,7 @@ use firo_primitives::AddressError;
 
 /// Unified error type for cryptographic operations in `firo-crypto`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CryptoError {
     /// Secret key bytes were zero, out of range, or wrong length.
     InvalidSecretKey,
@@ -50,4 +51,11 @@ impl fmt::Display for CryptoError {
     }
 }
 
-impl core::error::Error for CryptoError {}
+impl core::error::Error for CryptoError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Address(e) => Some(e),
+            _ => None,
+        }
+    }
+}

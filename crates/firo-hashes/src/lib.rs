@@ -44,6 +44,7 @@ use sha2::{Digest, Sha256 as Sha2_256};
 
 /// Error returned when parsing a hex-encoded hash digest fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HexError {
     /// Hex string had an unexpected length in characters.
     InvalidLength {

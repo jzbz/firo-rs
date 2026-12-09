@@ -400,47 +400,90 @@ pub fn compact_bits_to_boundary(bits: u32) -> Option<[u8; 32]> {
     Some(reverse_32(target_le))
 }
 
+/// Error returned when FiroPoW block header verification fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PowError {
+    /// Header does not use [`HeaderPow::ProgPow`].
+    NotProgPowHeader,
+    /// Provided [`EpochContext`] epoch did not match the clamped epoch for the header's height/network.
+    EpochMismatch {
+        /// Expected clamped epoch number.
+        expected: u32,
+        /// Epoch number carried by the supplied [`EpochContext`].
+        got: u32,
+    },
+    /// Header compact `nBits` target is negative or overflows 256 bits.
+    InvalidCompactBits(u32),
+    /// Recomputed FiroPoW final hash exceeded the target boundary.
+    TargetExceeded,
+    /// Recomputed `mix_hash` did not match the `mix_hash` committed in the header.
+    MixHashMismatch,
+}
+
+impl core::fmt::Display for PowError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Self::NotProgPowHeader => write!(f, "header is not a FiroPoW header"),
+            Self::EpochMismatch { expected, got } => {
+                write!(
+                    f,
+                    "EpochContext epoch {got} does not match expected epoch {expected}"
+                )
+            }
+            Self::InvalidCompactBits(bits) => write!(f, "invalid compact nBits: 0x{bits:08x}"),
+            Self::TargetExceeded => write!(f, "FiroPoW final hash exceeds target boundary"),
+            Self::MixHashMismatch => write!(f, "FiroPoW mix_hash mismatch"),
+        }
+    }
+}
+
+impl core::error::Error for PowError {}
+
 /// Verifies a FiroPoW [`BlockHeader`] against its compact `bits` target using `context`.
 ///
 /// Returns `Ok(pow_hash)` (as Firo `Uint256`, matching `CBlockHeader::GetPoWHash`)
-/// if valid, or `Err(reason)` if the header is not a FiroPoW header, uses a
-/// mismatched epoch context, fails target check, or has an invalid `mix_hash`.
+/// if valid, or a typed [`PowError`] otherwise.
 pub fn verify_header(
     header: &BlockHeader,
     network: Network,
     context: &EpochContext,
-) -> Result<Uint256, &'static str> {
+) -> Result<Uint256, PowError> {
     let HeaderPow::ProgPow {
         height,
         nonce64,
         mix_hash,
     } = header.pow
     else {
-        return Err("header is not a FiroPoW header");
+        return Err(PowError::NotProgPowHeader);
     };
 
     let expected_epoch = clamped_epoch_number(height, network);
     if context.epoch != expected_epoch {
-        return Err("EpochContext epoch does not match header height/network");
+        return Err(PowError::EpochMismatch {
+            expected: expected_epoch,
+            got: context.epoch,
+        });
     }
 
     let header_hash_u256 = header
         .progpow_header_hash()
-        .ok_or("missing ProgPoW header hash")?;
+        .ok_or(PowError::NotProgPowHeader)?;
     let header_h256 = reverse_32(*header_hash_u256.as_bytes());
     let mix_h256 = reverse_32(*mix_hash.as_bytes());
-    let boundary = compact_bits_to_boundary(header.bits).ok_or("invalid compact nBits")?;
+    let boundary =
+        compact_bits_to_boundary(header.bits).ok_or(PowError::InvalidCompactBits(header.bits))?;
 
     let seed_hash = hash_seed(&header_h256, nonce64);
     let final_h256 = hash_final(&seed_hash, &mix_h256);
     if final_h256 > boundary {
-        return Err("FiroPoW final hash exceeds target boundary");
+        return Err(PowError::TargetExceeded);
     }
 
     let seed = u64::from_le_bytes(seed_hash[0..8].try_into().unwrap());
     let expected_mix = hash_mix(context, height, seed);
     if expected_mix != mix_h256 {
-        return Err("FiroPoW mix_hash mismatch");
+        return Err(PowError::MixHashMismatch);
     }
 
     Ok(Uint256::from_bytes(reverse_32(final_h256)))

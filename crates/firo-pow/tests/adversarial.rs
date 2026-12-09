@@ -1,7 +1,7 @@
 //! Adversarial & negative-path tests for `firo-pow` FiroPoW header verification.
 
 use firo_hashes::{BlockHash, MerkleRoot, MixHash};
-use firo_pow::{EpochContext, verify_header};
+use firo_pow::{EpochContext, PowError, verify_header};
 use firo_primitives::{Block, BlockHeader, HeaderPow, Network};
 
 #[test]
@@ -64,18 +64,33 @@ fn tampered_firopow_headers_rejected() {
     // 3. Impossibly tight difficulty target must fail.
     let mut tight_bits = header.clone();
     tight_bits.bits = 0x1700_0001;
-    assert!(verify_header(&tight_bits, Network::Regtest, &ctx).is_err());
+    assert_eq!(
+        verify_header(&tight_bits, Network::Regtest, &ctx),
+        Err(PowError::TargetExceeded)
+    );
 
     // 4. Negative compact bits must fail.
     let mut neg_bits = header.clone();
     neg_bits.bits = 0x1d80_0001;
-    assert!(verify_header(&neg_bits, Network::Regtest, &ctx).is_err());
+    assert_eq!(
+        verify_header(&neg_bits, Network::Regtest, &ctx),
+        Err(PowError::InvalidCompactBits(0x1d80_0001))
+    );
 
     // 5. Legacy genesis header passed to FiroPoW verify_header must fail.
     let legacy_genesis = Block::genesis(Network::Mainnet).header;
-    assert!(verify_header(&legacy_genesis, Network::Mainnet, &ctx).is_err());
+    assert_eq!(
+        verify_header(&legacy_genesis, Network::Mainnet, &ctx),
+        Err(PowError::NotProgPowHeader)
+    );
 
     // 6. Wrong epoch context must fail.
     let wrong_ctx = EpochContext::new(1);
-    assert!(verify_header(&header, Network::Regtest, &wrong_ctx).is_err());
+    assert_eq!(
+        verify_header(&header, Network::Regtest, &wrong_ctx),
+        Err(PowError::EpochMismatch {
+            expected: 0,
+            got: 1,
+        })
+    );
 }

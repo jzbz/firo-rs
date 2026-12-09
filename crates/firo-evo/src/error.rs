@@ -7,6 +7,7 @@ use firo_primitives::EncodeError;
 
 /// Unified error type for Firo Evolution / LLMQ operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EvoError {
     /// Wire serialization or deserialization error.
     Encode(EncodeError),
@@ -46,4 +47,12 @@ impl fmt::Display for EvoError {
     }
 }
 
-impl core::error::Error for EvoError {}
+impl core::error::Error for EvoError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Encode(e) => Some(e),
+            Self::Crypto(e) => Some(e),
+            _ => None,
+        }
+    }
+}

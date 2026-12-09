@@ -6,6 +6,7 @@ use firo_primitives::EncodeError;
 
 /// Errors returned by Firo P2P wire framing, message decoding, and TCP peer operations.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum P2pError {
     /// Underlying socket / stream I/O error.
     Io(std::io::Error),

@@ -25,6 +25,7 @@ pub const MAX_BASE58_INPUT_LEN: usize = 256;
 
 /// Error returned when decoding or validating a transparent Firo address.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AddressError {
     /// Input was not valid Base58.
     InvalidBase58,

@@ -211,12 +211,12 @@ cargo run -p firo --features wallet --example wallet_spark_flow --release
 ### FiroPoW Header Verification
 
 ```rust
-use firo::pow::{EpochContext, clamped_epoch_number, verify_header};
+use firo::pow::{EpochContext, PowError, clamped_epoch_number, verify_header};
 use firo::{BlockHeader, HeaderPow, Network};
 
-fn check_progpow_header(header: &BlockHeader, network: Network) -> Result<(), &'static str> {
+fn check_progpow_header(header: &BlockHeader, network: Network) -> Result<(), PowError> {
     let HeaderPow::ProgPow { height, .. } = header.pow else {
-        return Err("not a ProgPoW header");
+        return Err(PowError::NotProgPowHeader);
     };
     let epoch = clamped_epoch_number(height, network);
     let ctx = EpochContext::new(epoch);

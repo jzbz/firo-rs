@@ -6,6 +6,7 @@ use firo_primitives::EncodeError;
 
 /// Errors returned by [`crate::FiroRpcClient`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RpcError {
     /// Transport or HTTP client error from `reqwest`.
     Http(reqwest::Error),

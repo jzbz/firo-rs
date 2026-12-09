@@ -6,6 +6,7 @@ use firo_primitives::EncodeError;
 
 /// Unified error type for Spark protocol operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SparkError {
     /// Scalar bytes overflowed the secp256k1 order or scalar was unexpectedly zero.
     InvalidScalar,
@@ -53,4 +54,11 @@ impl fmt::Display for SparkError {
     }
 }
 
-impl core::error::Error for SparkError {}
+impl core::error::Error for SparkError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Encode(e) => Some(e),
+            _ => None,
+        }
+    }
+}

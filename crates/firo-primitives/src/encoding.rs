@@ -19,6 +19,7 @@ pub const MAX_VEC_SIZE: usize = 32 * 1024 * 1024;
 
 /// Errors produced during consensus serialization or deserialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EncodeError {
     /// Reached end of input before reading the expected number of bytes.
     UnexpectedEof,

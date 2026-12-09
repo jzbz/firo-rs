@@ -8,6 +8,7 @@ use firo_spark::SparkError;
 
 /// Errors returned by [`crate::Wallet`] and its underlying keyring, builder, and store components.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WalletError {
     /// Cryptographic / BIP32 / BIP39 / ECDSA error.
     Crypto(CryptoError),
