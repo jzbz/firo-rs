@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, serialize};
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 
 use crate::coin::{Coin, CoinType};
 use crate::error::SparkError;
@@ -40,7 +40,7 @@ impl MintTransaction {
         params: &Params,
         outputs: &[MintedCoinData],
         serial_context: &[u8],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<Self, SparkError> {
         if outputs.is_empty() {
             return Err(SparkError::InvalidTransaction(
@@ -133,7 +133,8 @@ impl MintTransaction {
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
     use crate::keys::SpendKey;
@@ -141,7 +142,7 @@ mod tests {
     #[test]
     fn mint_transaction_prove_serialize_verify() {
         let params = Params::test_params();
-        let sk = SpendKey::random(&mut OsRng);
+        let sk = SpendKey::random(&mut UnwrapErr(SysRng));
         let ivk = sk.incoming_view_key(&params);
         let outputs = [
             MintedCoinData {
@@ -156,7 +157,7 @@ mod tests {
             },
         ];
 
-        let mint = MintTransaction::new(&params, &outputs, b"ctx", &mut OsRng).unwrap();
+        let mint = MintTransaction::new(&params, &outputs, b"ctx", &mut UnwrapErr(SysRng)).unwrap();
         assert!(mint.verify(&params).unwrap());
 
         let streams = mint.serialize_coin_streams();

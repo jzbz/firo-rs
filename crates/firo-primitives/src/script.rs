@@ -331,10 +331,8 @@ impl ScriptBuf {
         if let Some(&last) = buf.last() {
             if last & 0x80 != 0 {
                 buf.push(if neg { 0x80 } else { 0x00 });
-            } else if neg {
-                if let Some(last_mut) = buf.last_mut() {
-                    *last_mut |= 0x80;
-                }
+            } else if neg && let Some(last_mut) = buf.last_mut() {
+                *last_mut |= 0x80;
             }
         }
         self.push_slice(&buf);

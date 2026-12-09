@@ -4,7 +4,8 @@
 use firo_crypto::mnemonic::Mnemonic;
 use firo_primitives::{Amount, Block, FeeRate, Network, Transaction, TransparentAddress};
 use firo_spark::{MintTransaction, SparkAddress, SpendTransaction, SpendTransactionVersion};
-use rand_core::{CryptoRngCore, OsRng};
+use getrandom::SysRng;
+use rand_core::{CryptoRng, UnwrapErr};
 
 use crate::builder::{
     SparkRecipient, TransparentRecipient, build_spark_mint_tx_with_rng,
@@ -208,7 +209,7 @@ impl<S: WalletStore> Wallet<S> {
         recipients: &[SparkRecipient],
         fee_rate: FeeRate,
     ) -> Result<(Transaction, MintTransaction), WalletError> {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         self.create_spark_mint_tx_with_rng(recipients, fee_rate, &mut rng)
     }
 
@@ -217,7 +218,7 @@ impl<S: WalletStore> Wallet<S> {
         &mut self,
         recipients: &[SparkRecipient],
         fee_rate: FeeRate,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<(Transaction, MintTransaction), WalletError> {
         let change = self.new_change_address()?;
         let utxos = self.store.unspent_utxos();
@@ -240,7 +241,7 @@ impl<S: WalletStore> Wallet<S> {
         fee: Amount,
         version: SpendTransactionVersion,
     ) -> Result<(Transaction, SpendTransaction), WalletError> {
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         self.create_spark_spend_tx_with_rng(
             transparent_outputs,
             private_outputs,
@@ -257,7 +258,7 @@ impl<S: WalletStore> Wallet<S> {
         private_outputs: &[SparkRecipient],
         fee: Amount,
         version: SpendTransactionVersion,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<(Transaction, SpendTransaction), WalletError> {
         let coins = self.store.unspent_spark_coins();
         let store = &self.store;

@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use firo_primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
 };
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
 use crate::error::SparkError;
@@ -133,7 +133,7 @@ impl BpPlus {
         unpadded_v: &[SparkScalar],
         unpadded_r: &[SparkScalar],
         unpadded_c: &[SparkPoint],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<BpPlusProof, SparkError> {
         let unpadded_m = unpadded_c.len();
         if unpadded_m == 0 || unpadded_v.len() != unpadded_m || unpadded_r.len() != unpadded_m {
@@ -350,7 +350,7 @@ impl BpPlus {
         &self,
         unpadded_c: &[SparkPoint],
         proof: &BpPlusProof,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> bool {
         self.verify_batch(&[unpadded_c], &[proof], rng)
     }
@@ -360,7 +360,7 @@ impl BpPlus {
         &self,
         unpadded_c_batch: &[&[SparkPoint]],
         proofs: &[&BpPlusProof],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> bool {
         if unpadded_c_batch.len() != proofs.len() {
             return false;
@@ -562,7 +562,8 @@ impl BpPlus {
 
 #[cfg(test)]
 mod tests {
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
     use crate::params::Params;
@@ -585,19 +586,21 @@ mod tests {
             SparkScalar::from_u64(123_456_789),
             SparkScalar::from_u64(u64::MAX),
         ];
-        let rs: Vec<SparkScalar> = (0..3).map(|_| SparkScalar::random(&mut OsRng)).collect();
+        let rs: Vec<SparkScalar> = (0..3)
+            .map(|_| SparkScalar::random(&mut UnwrapErr(SysRng)))
+            .collect();
         let cs: Vec<SparkPoint> = vs
             .iter()
             .zip(rs.iter())
             .map(|(&v, &r)| params.g * v + params.h * r)
             .collect();
 
-        let proof = bp.prove(&vs, &rs, &cs, &mut OsRng).unwrap();
-        assert!(bp.verify_single(&cs, &proof, &mut OsRng));
+        let proof = bp.prove(&vs, &rs, &cs, &mut UnwrapErr(SysRng)).unwrap();
+        assert!(bp.verify_single(&cs, &proof, &mut UnwrapErr(SysRng)));
 
         // Tampered commitment fails
         let mut bad_cs = cs;
         bad_cs[1] += params.g;
-        assert!(!bp.verify_single(&bad_cs, &proof, &mut OsRng));
+        assert!(!bp.verify_single(&bad_cs, &proof, &mut UnwrapErr(SysRng)));
     }
 }

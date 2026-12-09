@@ -28,11 +28,11 @@ jobs:
   # red on an unrelated change. The `test` job above stays unlocked so upstream
   # breakage is still surfaced early.
   msrv:
-    name: MSRV build (1.87)
+    name: MSRV build (1.89)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.87
+      - uses: dtolnay/rust-toolchain@1.89
         with:
           targets: thumbv7em-none-eabihf
       - run: cargo check --locked --workspace --all-targets --all-features

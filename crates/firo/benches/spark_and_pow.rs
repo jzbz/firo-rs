@@ -19,7 +19,8 @@ use firo::spark::{
     CoverSetData, InputCoinData, MintTransaction, MintedCoinData, OutputCoinData, Params,
     SparkAddress, SparkScalar, SpendKey, SpendTransaction, SpendTransactionVersion,
 };
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 const MAINNET_FIXTURES_JSON: &str = include_str!("../tests/fixtures/mainnet_fixtures.json");
 
@@ -116,12 +117,18 @@ fn bench_spark_v2(c: &mut Criterion) {
                 memo: format!("coin-{i}"),
             }],
             serial_context,
-            &mut OsRng,
+            &mut UnwrapErr(SysRng),
         )
         .unwrap();
         cover_coins.push(m.coins.into_iter().next().unwrap());
     }
-    let mint_tx = MintTransaction::new(&params, &mint_outputs, serial_context, &mut OsRng).unwrap();
+    let mint_tx = MintTransaction::new(
+        &params,
+        &mint_outputs,
+        serial_context,
+        &mut UnwrapErr(SysRng),
+    )
+    .unwrap();
     let target_coin = &cover_coins[5];
     let identified = target_coin.identify(&params, &alice_ivk).unwrap();
     let recovered = target_coin
@@ -177,14 +184,20 @@ fn bench_spark_v2(c: &mut Criterion) {
         SpendTransactionVersion::V2,
         ext_commit,
         block_hashes.clone(),
-        &mut OsRng,
+        &mut UnwrapErr(SysRng),
     )
     .unwrap();
 
     let spend_batch = [spend_tx];
     assert!(
-        SpendTransaction::verify_batch(&params, &spend_batch, &cover_sets, false, &mut OsRng)
-            .unwrap()
+        SpendTransaction::verify_batch(
+            &params,
+            &spend_batch,
+            &cover_sets,
+            false,
+            &mut UnwrapErr(SysRng)
+        )
+        .unwrap()
     );
 
     let mut group = c.benchmark_group("spark_v2_deployed");
@@ -215,7 +228,7 @@ fn bench_spark_v2(c: &mut Criterion) {
                 black_box(&params),
                 black_box(&mint_outputs),
                 black_box(serial_context),
-                &mut OsRng,
+                &mut UnwrapErr(SysRng),
             )
             .unwrap();
             black_box(tx)
@@ -246,7 +259,7 @@ fn bench_spark_v2(c: &mut Criterion) {
                 SpendTransactionVersion::V2,
                 ext_commit,
                 block_hashes.clone(),
-                &mut OsRng,
+                &mut UnwrapErr(SysRng),
             )
             .unwrap();
             black_box(tx)
@@ -260,7 +273,7 @@ fn bench_spark_v2(c: &mut Criterion) {
                 black_box(&spend_batch),
                 black_box(&cover_sets),
                 false,
-                &mut OsRng,
+                &mut UnwrapErr(SysRng),
             )
             .unwrap();
             assert!(ok);

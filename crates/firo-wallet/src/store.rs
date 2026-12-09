@@ -10,8 +10,9 @@ use firo_hashes::{BlockHash, PubkeyHash, Txid, Uint256};
 use firo_primitives::encoding::{deserialize, serialize};
 use firo_primitives::{Amount, OutPoint, ScriptBuf, TransparentAddress, TransparentAddressKind};
 use firo_spark::{Coin, SparkPoint, SparkScalar};
-use hmac::{Hmac, Mac};
-use rand_core::{OsRng, RngCore};
+use getrandom::SysRng;
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use rand_core::{Rng, UnwrapErr};
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -466,12 +467,12 @@ impl JsonFileStore {
 
     /// Flushes the current wallet snapshot atomically to disk.
     pub fn flush(&self) -> Result<(), WalletError> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
-                })?;
-            }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
+            })?;
         }
         let json = serde_json::to_vec_pretty(self.inner.snapshot())
             .map_err(|e| WalletError::Storage(format!("failed to serialize wallet JSON: {e}")))?;
@@ -591,16 +592,16 @@ struct DerivedStoreKey([u8; 32]);
 fn pbkdf2_hmac_sha512_32(passphrase: &[u8], salt: &[u8], iterations: u32) -> DerivedStoreKey {
     type HmacSha512 = Hmac<Sha512>;
 
-    let mut mac =
-        <HmacSha512 as Mac>::new_from_slice(passphrase).expect("HMAC accepts any key length");
+    let mut mac = <HmacSha512 as HmacKeyInit>::new_from_slice(passphrase)
+        .expect("HMAC accepts any key length");
     mac.update(salt);
     mac.update(&1u32.to_be_bytes());
     let mut u: [u8; 64] = mac.finalize().into_bytes().into();
     let mut t = u;
 
     for _ in 1..iterations {
-        let mut mac =
-            <HmacSha512 as Mac>::new_from_slice(passphrase).expect("HMAC accepts any key length");
+        let mut mac = <HmacSha512 as HmacKeyInit>::new_from_slice(passphrase)
+            .expect("HMAC accepts any key length");
         mac.update(&u);
         u = mac.finalize().into_bytes().into();
         for (tb, ub) in t.iter_mut().zip(u.iter()) {
@@ -682,15 +683,15 @@ impl EncryptedFileStore {
             }
             let mut salt = [0u8; 16];
             salt.copy_from_slice(&blob[12..28]);
-            let nonce = Nonce::from_slice(&blob[28..40]);
+            let nonce = Nonce::from(<[u8; 12]>::try_from(&blob[28..40]).unwrap());
             let header = &blob[0..ENCRYPTED_STORE_HEADER_LEN];
             let ciphertext = &blob[ENCRYPTED_STORE_HEADER_LEN..];
 
             let key = pbkdf2_hmac_sha512_32(passphrase, &salt, kdf_iterations);
-            let cipher = ChaCha20Poly1305::new(Key::from_slice(&key.0));
+            let cipher = ChaCha20Poly1305::new(&Key::from(key.0));
             let mut plaintext = cipher
                 .decrypt(
-                    nonce,
+                    &nonce,
                     Payload {
                         msg: ciphertext,
                         aad: header,
@@ -717,7 +718,7 @@ impl EncryptedFileStore {
             })
         } else {
             let mut salt = [0u8; 16];
-            OsRng.fill_bytes(&mut salt);
+            UnwrapErr(SysRng).fill_bytes(&mut salt);
             let key = pbkdf2_hmac_sha512_32(passphrase, &salt, iterations);
             Ok(Self {
                 path,
@@ -738,18 +739,18 @@ impl EncryptedFileStore {
     /// Encrypts the current wallet snapshot with a fresh random 96-bit nonce and writes it
     /// atomically to disk.
     pub fn flush(&self) -> Result<(), WalletError> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
-                })?;
-            }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
+            })?;
         }
         let mut plaintext = serde_json::to_vec(self.inner.snapshot())
             .map_err(|e| WalletError::Storage(format!("failed to serialize wallet JSON: {e}")))?;
 
         let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce_bytes);
 
         let mut header = [0u8; ENCRYPTED_STORE_HEADER_LEN];
         header[0..8].copy_from_slice(ENCRYPTED_STORE_MAGIC);
@@ -757,9 +758,10 @@ impl EncryptedFileStore {
         header[12..28].copy_from_slice(&self.salt);
         header[28..40].copy_from_slice(&nonce_bytes);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key.0));
+        let cipher = ChaCha20Poly1305::new(&Key::from(self.key.0));
+        let nonce = Nonce::from(nonce_bytes);
         let ciphertext_res = cipher.encrypt(
-            Nonce::from_slice(&nonce_bytes),
+            &nonce,
             Payload {
                 msg: &plaintext,
                 aad: &header,

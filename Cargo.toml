@@ -16,7 +16,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.89"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/jzbz/firo-rs"
@@ -54,26 +54,27 @@ firo-p2p = { version = "0.1.0", path = "crates/firo-p2p" }
 firo-rpc = { version = "0.1.0", path = "crates/firo-rpc" }
 firo-wallet = { version = "0.1.0", path = "crates/firo-wallet" }
 
-sha2 = { version = "0.10", default-features = false }
-sha3 = { version = "0.10", default-features = false }
-ripemd = { version = "0.1", default-features = false }
-hmac = { version = "0.12", default-features = false }
-aes = { version = "0.8", default-features = false }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-bech32 = { version = "0.11", default-features = false, features = ["alloc"] }
-rand_core = { version = "0.6", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+sha3 = { version = "0.12", default-features = false }
+ripemd = { version = "0.2", default-features = false }
+hmac = { version = "0.13", default-features = false }
+aes = { version = "0.9", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+bech32 = { version = "0.12", default-features = false, features = ["alloc"] }
+rand_core = { version = "0.10", default-features = false }
+getrandom = { version = "0.4", default-features = false, features = ["sys_rng"] }
 bs58 = { version = "0.5", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 zeroize = { version = "1.8", default-features = false, features = ["derive", "alloc"] }
 k256 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic", "sha256"] }
-bip39 = { version = "2.1", default-features = false, features = ["alloc"] }
-ark-bls12-381 = { version = "0.5", default-features = false, features = ["curve"] }
-ark-ec = { version = "0.5", default-features = false }
-ark-ff = { version = "0.5", default-features = false }
-ark-serialize = { version = "0.5", default-features = false }
+bip39 = { version = "3.0", default-features = false, features = ["alloc"] }
+ark-bls12-381 = { version = "0.6", default-features = false, features = ["curve"] }
+ark-ec = { version = "0.6", default-features = false }
+ark-ff = { version = "0.6", default-features = false }
+ark-serialize = { version = "0.6", default-features = false }
 tokio = { version = "1.43", default-features = false, features = ["net", "io-util", "time", "rt", "macros"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "http2"] }
 serde_json = "1.0"
-base64 = "0.22"
-proptest = "1.6"
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+base64 = "0.23"
+proptest = "1.12"
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

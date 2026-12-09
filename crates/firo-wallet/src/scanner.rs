@@ -117,14 +117,13 @@ pub fn extract_spark_coins(
     let serial_context = transaction_serial_context(tx, params)?;
     let mut result = Vec::with_capacity(mint_streams.len() + spend_coins.len());
 
-    if !mint_streams.is_empty() {
-        if let Ok(mint_tx) =
+    if !mint_streams.is_empty()
+        && let Ok(mint_tx) =
             MintTransaction::deserialize_coin_streams(&mint_streams, params.memo_bytes)
-        {
-            for (vout, mut coin) in mint_indices.into_iter().zip(mint_tx.coins) {
-                coin.serial_context.clone_from(&serial_context);
-                result.push((vout, coin));
-            }
+    {
+        for (vout, mut coin) in mint_indices.into_iter().zip(mint_tx.coins) {
+            coin.serial_context.clone_from(&serial_context);
+            result.push((vout, coin));
         }
     }
 
@@ -187,18 +186,18 @@ pub fn scan_transaction<S: WalletStore>(
             }
         });
 
-        if let Some(pkh) = pkh {
-            if let Some(tracked) = store.find_address_by_pkh(&pkh) {
-                store.upsert_utxo(TransparentUtxo {
-                    outpoint: OutPoint::new(txid, vout as u32),
-                    value: out.value,
-                    script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
-                    height,
-                    spent: false,
-                    derivation: Some((tracked.change, tracked.index)),
-                })?;
-                report.transparent_received += 1;
-            }
+        if let Some(pkh) = pkh
+            && let Some(tracked) = store.find_address_by_pkh(&pkh)
+        {
+            store.upsert_utxo(TransparentUtxo {
+                outpoint: OutPoint::new(txid, vout as u32),
+                value: out.value,
+                script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
+                height,
+                spent: false,
+                derivation: Some((tracked.change, tracked.index)),
+            })?;
+            report.transparent_received += 1;
         }
     }
 

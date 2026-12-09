@@ -11,7 +11,7 @@ use firo_primitives::encoding::{
     CompactSize, Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_bytes,
     encode_vec, serialize,
 };
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::bpplus::{BpPlus, BpPlusProof};
@@ -153,7 +153,7 @@ impl SpendTransaction {
         version: SpendTransactionVersion,
         extension_commitment: Uint256,
         block_hashes: BTreeMap<u64, Uint256>,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<Self, SparkError> {
         let w = inputs.len();
         let t = outputs.len();
@@ -453,7 +453,7 @@ impl SpendTransaction {
         params: &Params,
         cover_sets: &BTreeMap<u64, Vec<Coin>>,
         require_single_input: bool,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<bool, SparkError> {
         Self::verify_batch(
             params,
@@ -471,7 +471,7 @@ impl SpendTransaction {
         transactions: &[Self],
         cover_sets: &BTreeMap<u64, Vec<Coin>>,
         require_single_input: bool,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<bool, SparkError> {
         let max_set = params.max_cover_set_size();
         let mut range_c_owned: Vec<Vec<SparkPoint>> = Vec::with_capacity(transactions.len());
@@ -951,14 +951,15 @@ fn decode_fixed_vec<T: Decodable, R: Read + ?Sized>(
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
 
     #[test]
     fn spend_transaction_v1_and_v2_end_to_end() {
         let params = Params::test_params();
-        let sk = SpendKey::random(&mut OsRng);
+        let sk = SpendKey::random(&mut UnwrapErr(SysRng));
         let fvk = sk.full_view_key(&params);
         let ivk = fvk.incoming_view_key();
         let sender_addr = ivk.address(1, &params);
@@ -968,7 +969,7 @@ mod tests {
         let mut cover_set = Vec::new();
         let mut my_inputs = Vec::new();
         for idx in 0..6usize {
-            let k = SparkScalar::random(&mut OsRng);
+            let k = SparkScalar::random(&mut UnwrapErr(SysRng));
             let ctx = alloc::format!("mint-{idx}").into_bytes();
             let v = if idx == 2 { 300_000_000 } else { 200_000_000 };
             let coin = Coin::new(&params, CoinType::Mint, k, &sender_addr, v, "", ctx).unwrap();
@@ -1019,12 +1020,12 @@ mod tests {
             SpendTransactionVersion::V1,
             Uint256::ZERO,
             block_hashes.clone(),
-            &mut OsRng,
+            &mut UnwrapErr(SysRng),
         )
         .unwrap();
         assert!(
             tx_v1
-                .verify(&params, &cover_sets, true, &mut OsRng)
+                .verify(&params, &cover_sets, true, &mut UnwrapErr(SysRng))
                 .unwrap()
         );
 
@@ -1046,7 +1047,7 @@ mod tests {
         dec_v1.vout = tx_v1.vout;
         assert!(
             dec_v1
-                .verify(&params, &cover_sets, true, &mut OsRng)
+                .verify(&params, &cover_sets, true, &mut UnwrapErr(SysRng))
                 .unwrap()
         );
 
@@ -1076,12 +1077,12 @@ mod tests {
             SpendTransactionVersion::V2,
             Uint256::ZERO,
             block_hashes,
-            &mut OsRng,
+            &mut UnwrapErr(SysRng),
         )
         .unwrap();
         assert!(
             tx_v2
-                .verify(&params, &cover_sets, true, &mut OsRng)
+                .verify(&params, &cover_sets, true, &mut UnwrapErr(SysRng))
                 .unwrap()
         );
 
@@ -1103,7 +1104,7 @@ mod tests {
         dec_v2.vout = tx_v2.vout;
         assert!(
             dec_v2
-                .verify(&params, &cover_sets, true, &mut OsRng)
+                .verify(&params, &cover_sets, true, &mut UnwrapErr(SysRng))
                 .unwrap()
         );
 
@@ -1114,7 +1115,7 @@ mod tests {
                 &[dec_v1, dec_v2],
                 &cover_sets,
                 true,
-                &mut OsRng
+                &mut UnwrapErr(SysRng)
             )
             .unwrap()
         );

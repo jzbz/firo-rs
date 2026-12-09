@@ -68,7 +68,8 @@ mod tests {
         Amount, COIN, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType,
     };
     use firo_spark::{Params, SpendTransaction, SpendTransactionVersion};
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
 
@@ -179,7 +180,7 @@ mod tests {
 
         // 3. Alice mints two Spark coins (3 FIRO and 2 FIRO) to herself so the cover set has >= 2 coins.
         let alice_spark_addr = alice.spark_default_address().unwrap();
-        let mut rng = OsRng;
+        let mut rng = UnwrapErr(SysRng);
         let (mint_tx, spark_mint) = alice
             .create_spark_mint_tx_with_rng(
                 &[

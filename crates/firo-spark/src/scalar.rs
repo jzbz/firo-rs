@@ -7,7 +7,7 @@ use k256::Scalar;
 use k256::U256;
 use k256::elliptic_curve::PrimeField;
 use k256::elliptic_curve::ops::Reduce;
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
@@ -94,7 +94,7 @@ impl SparkScalar {
     }
 
     /// Samples a uniformly random non-zero scalar (`Scalar::randomize`).
-    pub fn random(rng: &mut impl CryptoRngCore) -> Self {
+    pub fn random(rng: &mut impl CryptoRng) -> Self {
         let mut buf = [0u8; 32];
         loop {
             rng.fill_bytes(&mut buf);

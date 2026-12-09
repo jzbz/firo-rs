@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use firo_primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
 };
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
 use crate::error::SparkError;
@@ -158,7 +158,7 @@ impl Chaum {
         zs: &[SparkScalar],
         s_pts: &[SparkPoint],
         t_pts: &[SparkPoint],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<ChaumProofV1, SparkError> {
         let n = xs.len();
         if n == 0 || ys.len() != n || zs.len() != n || s_pts.len() != n || t_pts.len() != n {
@@ -213,7 +213,7 @@ impl Chaum {
         s_pts: &[SparkPoint],
         t_pts: &[SparkPoint],
         proof: &ChaumProofV1,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<bool, SparkError> {
         let n = s_pts.len();
         if n == 0 || t_pts.len() != n || proof.a2.len() != n || proof.t1.len() != n {
@@ -365,7 +365,7 @@ impl Chaum {
         zs: &[SparkScalar],
         s_pts: &[SparkPoint],
         t_pts: &[SparkPoint],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<ChaumProofV2, SparkError> {
         let n = xs.len();
         if n == 0
@@ -474,7 +474,8 @@ impl Chaum {
 
 #[cfg(test)]
 mod tests {
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
     use crate::params::Params;
@@ -485,29 +486,41 @@ mod tests {
         let chaum = Chaum::new(params.f, params.g, params.h, params.u);
 
         let n = 3;
-        let xs: Vec<SparkScalar> = (0..n).map(|_| SparkScalar::random(&mut OsRng)).collect();
-        let ys: Vec<SparkScalar> = (0..n).map(|_| SparkScalar::random(&mut OsRng)).collect();
-        let zs: Vec<SparkScalar> = (0..n).map(|_| SparkScalar::random(&mut OsRng)).collect();
+        let xs: Vec<SparkScalar> = (0..n)
+            .map(|_| SparkScalar::random(&mut UnwrapErr(SysRng)))
+            .collect();
+        let ys: Vec<SparkScalar> = (0..n)
+            .map(|_| SparkScalar::random(&mut UnwrapErr(SysRng)))
+            .collect();
+        let zs: Vec<SparkScalar> = (0..n)
+            .map(|_| SparkScalar::random(&mut UnwrapErr(SysRng)))
+            .collect();
         let mut s_pts = Vec::new();
         let mut t_pts = Vec::new();
         for i in 0..n {
             s_pts.push(params.f * xs[i] + params.g * ys[i] + params.h * zs[i]);
             t_pts.push((params.u - params.g * ys[i]) * xs[i].invert().unwrap());
         }
-        let mu = SparkScalar::random(&mut OsRng);
+        let mu = SparkScalar::random(&mut UnwrapErr(SysRng));
 
         // V1
         let p1 = chaum
-            .prove_v1(mu, &xs, &ys, &zs, &s_pts, &t_pts, &mut OsRng)
+            .prove_v1(mu, &xs, &ys, &zs, &s_pts, &t_pts, &mut UnwrapErr(SysRng))
             .unwrap();
         assert!(
             chaum
-                .verify_v1(mu, &s_pts, &t_pts, &p1, &mut OsRng)
+                .verify_v1(mu, &s_pts, &t_pts, &p1, &mut UnwrapErr(SysRng))
                 .unwrap()
         );
         assert!(
             !chaum
-                .verify_v1(SparkScalar::from_u64(1), &s_pts, &t_pts, &p1, &mut OsRng)
+                .verify_v1(
+                    SparkScalar::from_u64(1),
+                    &s_pts,
+                    &t_pts,
+                    &p1,
+                    &mut UnwrapErr(SysRng)
+                )
                 .unwrap()
         );
 
@@ -520,7 +533,7 @@ mod tests {
                 &zs[..1],
                 &s_pts[..1],
                 &t_pts[..1],
-                &mut OsRng,
+                &mut UnwrapErr(SysRng),
             )
             .unwrap();
         assert!(
@@ -538,7 +551,16 @@ mod tests {
             extension_commitment: [0u8; 32],
         };
         let p2 = chaum
-            .prove_v2(mu, &ctx, &xs, &ys, &zs, &s_pts, &t_pts, &mut OsRng)
+            .prove_v2(
+                mu,
+                &ctx,
+                &xs,
+                &ys,
+                &zs,
+                &s_pts,
+                &t_pts,
+                &mut UnwrapErr(SysRng),
+            )
             .unwrap();
         assert!(chaum.verify_v2(mu, &ctx, &s_pts, &t_pts, &p2));
         let mut bad_ctx = ctx;

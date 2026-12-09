@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use firo_primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
 };
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
 use crate::error::SparkError;
@@ -116,7 +116,7 @@ impl Grootle {
         v_set: &[SparkPoint],
         v1: SparkPoint,
         root: &[u8],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<GrootleProof, SparkError> {
         let cap = self.n.pow(self.m as u32);
         let size = s_set.len();
@@ -289,7 +289,7 @@ impl Grootle {
         root: &[u8],
         size: usize,
         proof: &GrootleProof,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> bool {
         self.verify_batch(s_set, &[s1], v_set, &[v1], &[root], &[size], &[proof], rng)
     }
@@ -305,7 +305,7 @@ impl Grootle {
         roots: &[&[u8]],
         sizes: &[usize],
         proofs: &[&GrootleProof],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> bool {
         let cap = self.n.pow(self.m as u32);
         let num_proofs = proofs.len();
@@ -580,7 +580,8 @@ fn compute_batch_fis(
 
 #[cfg(test)]
 mod tests {
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
     use crate::params::Params;
@@ -600,25 +601,42 @@ mod tests {
         // Cover set of size 11 (< 2^4 = 16)
         let size = 11;
         let s_set: Vec<SparkPoint> = (0..size)
-            .map(|_| params.g * SparkScalar::random(&mut OsRng))
+            .map(|_| params.g * SparkScalar::random(&mut UnwrapErr(SysRng)))
             .collect();
         let v_set: Vec<SparkPoint> = (0..size)
-            .map(|_| params.f * SparkScalar::random(&mut OsRng))
+            .map(|_| params.f * SparkScalar::random(&mut UnwrapErr(SysRng)))
             .collect();
 
         let l = 6;
-        let s_blind = SparkScalar::random(&mut OsRng);
-        let v_blind = SparkScalar::random(&mut OsRng);
+        let s_blind = SparkScalar::random(&mut UnwrapErr(SysRng));
+        let v_blind = SparkScalar::random(&mut UnwrapErr(SysRng));
         let s1 = s_set[l] - params.h * s_blind;
         let v1 = v_set[l] - params.h * v_blind;
         let root = b"cover-set-root";
 
         let proof = grootle
             .prove(
-                l, s_blind, &s_set, s1, v_blind, &v_set, v1, root, &mut OsRng,
+                l,
+                s_blind,
+                &s_set,
+                s1,
+                v_blind,
+                &v_set,
+                v1,
+                root,
+                &mut UnwrapErr(SysRng),
             )
             .unwrap();
-        assert!(grootle.verify_single(&s_set, s1, &v_set, v1, root, size, &proof, &mut OsRng));
+        assert!(grootle.verify_single(
+            &s_set,
+            s1,
+            &v_set,
+            v1,
+            root,
+            size,
+            &proof,
+            &mut UnwrapErr(SysRng)
+        ));
         assert!(!grootle.verify_single(
             &s_set,
             s1,
@@ -627,7 +645,7 @@ mod tests {
             b"wrong-root",
             size,
             &proof,
-            &mut OsRng
+            &mut UnwrapErr(SysRng)
         ));
     }
 }

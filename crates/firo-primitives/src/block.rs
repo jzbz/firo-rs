@@ -191,10 +191,8 @@ impl BlockHeader {
                 n += mtp_hash_value.consensus_encode(writer)?;
                 n += reserved[0].consensus_encode(writer)?;
                 n += reserved[1].consensus_encode(writer)?;
-                if include_mtp_data {
-                    if let Some(data) = mtp_hash_data {
-                        n += data.consensus_encode(writer)?;
-                    }
+                if include_mtp_data && let Some(data) = mtp_hash_data {
+                    n += data.consensus_encode(writer)?;
                 }
             }
             HeaderPow::ProgPow {
@@ -402,7 +400,7 @@ pub fn compute_merkle_root(txids: &[Txid]) -> (MerkleRoot, bool) {
             layer.push(last);
         }
         let mut next = Vec::with_capacity(layer.len() / 2);
-        for pair in layer.chunks_exact(2) {
+        for pair in layer.as_chunks::<2>().0 {
             if pair[0] == pair[1] {
                 mutated = true;
             }

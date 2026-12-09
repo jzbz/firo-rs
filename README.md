@@ -376,7 +376,7 @@ overflow-checks = true
 
 ## Development
 
-Requires Rust 1.87+ (edition 2024). See [CHANGELOG.md](CHANGELOG.md) for
+Requires Rust 1.89+ (edition 2024). See [CHANGELOG.md](CHANGELOG.md) for
 release notes.
 
 ```bash

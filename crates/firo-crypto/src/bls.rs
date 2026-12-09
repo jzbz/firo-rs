@@ -19,7 +19,7 @@ use ark_ec::hashing::curve_maps::wb::WBMap;
 use ark_ec::hashing::map_to_curve_hasher::MapToCurveBasedHasher;
 use ark_ec::pairing::Pairing;
 use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
-use ark_ff::field_hashers::DefaultFieldHasher;
+use ark_ff::field_hashers::HashToField;
 use ark_ff::{BigInteger, Field, One, PrimeField, Zero};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -600,13 +600,100 @@ fn deserialize_g2(bytes: &[u8; 96], scheme: BlsScheme) -> Result<G2Affine, Crypt
     Ok(pt)
 }
 
+/// RFC 9380 Section 5.3.1 `expand_message_xmd` + `hash_to_field` using `sha2 0.11::Sha256`.
+struct Sha256XmdFieldHasher {
+    dst_prime: Vec<u8>,
+    len_per_base_elem: usize,
+}
+
+impl Sha256XmdFieldHasher {
+    fn expand_message_xmd(&self, msg: &[u8], len_in_bytes: usize) -> Vec<u8> {
+        const B_IN_BYTES: usize = 32;
+        const S_IN_BYTES: usize = 64;
+
+        let ell = len_in_bytes.div_ceil(B_IN_BYTES);
+        assert!(ell <= 255, "expand_message_xmd ell > 255");
+        let lib_str = (len_in_bytes as u16).to_be_bytes();
+
+        let mut h0 = Sha256::new();
+        h0.update([0u8; S_IN_BYTES]);
+        h0.update(msg);
+        h0.update(lib_str);
+        h0.update([0u8]);
+        h0.update(&self.dst_prime);
+        let b0: [u8; B_IN_BYTES] = h0.finalize().into();
+
+        let mut h1 = Sha256::new();
+        h1.update(b0);
+        h1.update([1u8]);
+        h1.update(&self.dst_prime);
+        let mut bi: [u8; B_IN_BYTES] = h1.finalize().into();
+
+        let mut out = Vec::with_capacity(ell * B_IN_BYTES);
+        out.extend_from_slice(&bi);
+
+        for i in 2..=ell {
+            let mut xored = [0u8; B_IN_BYTES];
+            for (x, (a, b)) in xored.iter_mut().zip(b0.iter().zip(bi.iter())) {
+                *x = a ^ b;
+            }
+            let mut hi = Sha256::new();
+            hi.update(xored);
+            hi.update([i as u8]);
+            hi.update(&self.dst_prime);
+            bi = hi.finalize().into();
+            out.extend_from_slice(&bi);
+        }
+
+        out.truncate(len_in_bytes);
+        out
+    }
+}
+
+impl<F: Field> HashToField<F> for Sha256XmdFieldHasher {
+    fn new(domain: &[u8]) -> Self {
+        let mut dst_prime = if domain.len() > 255 {
+            let mut h = Sha256::new();
+            h.update(b"H2C-OVERSIZE-DST-");
+            h.update(domain);
+            let digest: [u8; 32] = h.finalize().into();
+            digest.to_vec()
+        } else {
+            domain.to_vec()
+        };
+        dst_prime.push(dst_prime.len() as u8);
+
+        let len_per_base_elem = (F::BasePrimeField::MODULUS_BIT_SIZE as usize + 128).div_ceil(8);
+        Self {
+            dst_prime,
+            len_per_base_elem,
+        }
+    }
+
+    fn hash_to_field<const N: usize>(&self, msg: &[u8]) -> [F; N] {
+        let m = F::extension_degree() as usize;
+        let len_in_bytes = N * m * self.len_per_base_elem;
+        let uniform = self.expand_message_xmd(msg, len_in_bytes);
+
+        core::array::from_fn(|i| {
+            let elems = (0..m).map(|j| {
+                let off = self.len_per_base_elem * (j + i * m);
+                F::BasePrimeField::from_be_bytes_mod_order(
+                    &uniform[off..off + self.len_per_base_elem],
+                )
+            });
+            F::from_base_prime_field_elems(elems).expect("exact extension degree elements")
+        })
+    }
+}
+
 /// Hashes `message` to a point in G2 according to `scheme`.
 fn hash_to_g2(message: &[u8], scheme: BlsScheme) -> Result<G2Projective, CryptoError> {
     match scheme {
         BlsScheme::Basic => {
             let hasher = MapToCurveBasedHasher::<
                 G2Projective,
-                DefaultFieldHasher<Sha256, 128>,
+                Sha256XmdFieldHasher,
                 WBMap<ark_bls12_381::g2::Config>,
             >::new(BASIC_SCHEME_DST)
             .map_err(|_| CryptoError::InvalidBls("failed to initialize IETF G2 hasher"))?;

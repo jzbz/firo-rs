@@ -9,7 +9,7 @@ use core::str::FromStr;
 use firo_hashes::hash160;
 use firo_primitives::address::{base58check_decode, base58check_encode};
 use firo_primitives::{BIP44_COIN_TYPE, Network};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use k256::elliptic_curve::PrimeField;
 use k256::elliptic_curve::ops::Reduce;
 use k256::{ProjectivePoint, Scalar, U256};

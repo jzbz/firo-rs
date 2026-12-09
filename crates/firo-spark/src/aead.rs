@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use firo_primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_bytes, encode_bytes,
@@ -68,7 +68,7 @@ pub fn aead_encrypt(
     let nonce = Nonce::from([0u8; 12]);
     let mut buffer = plaintext.to_vec();
     let tag = cipher
-        .encrypt_in_place_detached(&nonce, associated_data, &mut buffer)
+        .encrypt_inout_detached(&nonce, associated_data, (&mut buffer[..]).into())
         .expect("ChaCha20-Poly1305 encryption is infallible for valid inputs");
 
     AeadEncryptedData {
@@ -97,7 +97,7 @@ pub fn aead_decrypt_and_verify(
     let mut buffer = data.ciphertext.clone();
     let tag = Tag::from(data.tag);
     cipher
-        .decrypt_in_place_detached(&nonce, associated_data, &mut buffer, &tag)
+        .decrypt_inout_detached(&nonce, associated_data, (&mut buffer[..]).into(), &tag)
         .map_err(|_| SparkError::AeadError("AEAD authentication failed"))?;
 
     Ok(buffer)

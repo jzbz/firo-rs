@@ -14,7 +14,7 @@ use firo_spark::{
     Coin, CoverSetData, InputCoinData, MintTransaction, MintedCoinData, OutputCoinData, Params,
     SparkAddress, SpendTransaction, SpendTransactionVersion,
 };
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 
 use crate::error::WalletError;
 use crate::keys::WalletKeyring;
@@ -288,7 +288,7 @@ pub fn build_spark_mint_tx_with_rng(
     recipients: &[SparkRecipient],
     change_address: &TransparentAddress,
     fee_rate: FeeRate,
-    rng: &mut impl CryptoRngCore,
+    rng: &mut impl CryptoRng,
 ) -> Result<(Transaction, MintTransaction), WalletError> {
     if recipients.is_empty() {
         return Err(WalletError::InvalidRecipient(
@@ -398,7 +398,7 @@ pub fn build_spark_spend_tx_with_rng(
     private_outputs: &[SparkRecipient],
     fee: Amount,
     version: SpendTransactionVersion,
-    rng: &mut impl CryptoRngCore,
+    rng: &mut impl CryptoRng,
 ) -> Result<(Transaction, SpendTransaction), WalletError> {
     if transparent_outputs.is_empty() && private_outputs.is_empty() {
         return Err(WalletError::InvalidRecipient(

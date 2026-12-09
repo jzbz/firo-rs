@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
 use crate::error::SparkError;
@@ -63,7 +63,7 @@ impl Schnorr {
         &self,
         y: SparkScalar,
         y_point: SparkPoint,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<SchnorrProof, SparkError> {
         self.prove(&[y], &[y_point], rng)
     }
@@ -73,7 +73,7 @@ impl Schnorr {
         &self,
         ys: &[SparkScalar],
         y_points: &[SparkPoint],
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<SchnorrProof, SparkError> {
         if ys.len() != y_points.len() {
             return Err(SparkError::InvalidProof(
@@ -156,7 +156,8 @@ impl Schnorr {
 
 #[cfg(test)]
 mod tests {
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
 
@@ -168,7 +169,9 @@ mod tests {
         let p1 = s.g * y1;
         let p2 = s.g * y2;
 
-        let proof = s.prove(&[y1, y2], &[p1, p2], &mut OsRng).unwrap();
+        let proof = s
+            .prove(&[y1, y2], &[p1, p2], &mut UnwrapErr(SysRng))
+            .unwrap();
         assert!(s.verify(&[p1, p2], &proof).unwrap());
         assert!(!s.verify(&[p2, p1], &proof).unwrap());
     }

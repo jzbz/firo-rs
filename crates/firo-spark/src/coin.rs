@@ -411,7 +411,8 @@ impl Decodable for Coin {
 
 #[cfg(test)]
 mod tests {
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
     use crate::keys::SpendKey;
@@ -419,14 +420,14 @@ mod tests {
     #[test]
     fn mint_and_spend_coin_identify_recover_roundtrip() {
         let params = Params::test_params();
-        let sk = SpendKey::random(&mut OsRng);
+        let sk = SpendKey::random(&mut UnwrapErr(SysRng));
         let fvk = sk.full_view_key(&params);
         let ivk = fvk.incoming_view_key();
         let addr = ivk.address(7, &params);
         let ctx = b"tx-context-123".to_vec();
 
         for coin_type in [CoinType::Mint, CoinType::Spend] {
-            let k = SparkScalar::random(&mut OsRng);
+            let k = SparkScalar::random(&mut UnwrapErr(SysRng));
             let coin = Coin::new(
                 &params,
                 coin_type,

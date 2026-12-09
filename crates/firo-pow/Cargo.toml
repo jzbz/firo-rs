@@ -16,7 +16,7 @@ workspace = true
 
 [features]
 default = ["std"]
-std = ["firo-hashes/std", "firo-primitives/std", "sha3/std"]
+std = ["firo-hashes/std", "firo-primitives/std"]
 
 [dependencies]
 firo-hashes = { workspace = true, features = ["alloc"] }

@@ -16,7 +16,8 @@ use firo::spark::{
     SpendTransactionVersion,
 };
 use firo::{Block, BlockHash, HeaderPow, Network, Opcode, ScriptBuf, Transaction, TxType, Txid};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 use serde_json::Value;
 
 const FIXTURES_JSON: &str = include_str!("fixtures/mainnet_fixtures.json");
@@ -28,7 +29,9 @@ fn fixtures() -> Value {
 fn decode_hex(s: &str) -> Vec<u8> {
     assert_eq!(s.len() % 2, 0);
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let hi = (pair[0] as char).to_digit(16).unwrap() as u8;
             let lo = (pair[1] as char).to_digit(16).unwrap() as u8;
@@ -271,7 +274,7 @@ fn mainnet_spark_v2_spend_tx_1426172_decodes_and_roundtrips_byte_exact() {
     )
     .unwrap();
     let commitments: Vec<SparkPoint> = out_coins.iter().map(|c| c.c).collect();
-    let mut rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
     assert!(
         bp.verify_single(&commitments, &spend.range_proof, &mut rng),
         "real mainnet Spark V2 Bulletproofs+ range proof must verify!"

@@ -12,7 +12,9 @@ use firo_primitives::{Network, ScriptBuf, Transaction};
 fn decode_hex(s: &str) -> Vec<u8> {
     assert_eq!(s.len() % 2, 0);
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| {
             let hi = (p[0] as char).to_digit(16).unwrap() as u8;
             let lo = (p[1] as char).to_digit(16).unwrap() as u8;

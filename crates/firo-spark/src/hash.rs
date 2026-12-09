@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use aes::Aes256;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use firo_primitives::encoding::{Encodable, encode_bytes};
 use sha2::{Digest, Sha512};
 
@@ -95,10 +95,10 @@ impl SparkHash {
             let mut candidate = [0u8; GROUP_ELEMENT_LEN];
             candidate[0..33].copy_from_slice(&digest[0..33]);
             candidate[33] = 0;
-            if let Ok(pt) = SparkPoint::from_bytes(&candidate) {
-                if !pt.is_identity() {
-                    return pt;
-                }
+            if let Ok(pt) = SparkPoint::from_bytes(&candidate)
+                && !pt.is_identity()
+            {
+                return pt;
             }
             counter = counter.wrapping_add(1);
         }
@@ -157,10 +157,10 @@ pub fn hash_generator(label: &str) -> SparkPoint {
         let mut candidate = [0u8; GROUP_ELEMENT_LEN];
         candidate[0..33].copy_from_slice(&digest[0..33]);
         candidate[33] = 0;
-        if let Ok(pt) = SparkPoint::from_bytes(&candidate) {
-            if !pt.is_identity() {
-                return pt;
-            }
+        if let Ok(pt) = SparkPoint::from_bytes(&candidate)
+            && !pt.is_identity()
+        {
+            return pt;
         }
         counter = counter.wrapping_add(1);
     }

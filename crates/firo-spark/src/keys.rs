@@ -11,7 +11,7 @@ use bech32::{Bech32m, Hrp};
 use firo_hashes::Sha256dEngine;
 use firo_primitives::Network;
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
-use rand_core::CryptoRngCore;
+use rand_core::CryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::SparkError;
@@ -37,7 +37,7 @@ pub struct SpendKey {
 
 impl SpendKey {
     /// Generates a random [`SpendKey`] from `rng` (`SpendKey::SpendKey(params)`).
-    pub fn random(rng: &mut impl CryptoRngCore) -> Self {
+    pub fn random(rng: &mut impl CryptoRng) -> Self {
         Self {
             s1: SparkScalar::random(rng),
             s2: SparkScalar::random(rng),
@@ -375,7 +375,7 @@ impl SparkAddress {
         m: SparkScalar,
         spend_key: &SpendKey,
         ivk: &IncomingViewKey,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut impl CryptoRng,
     ) -> Result<OwnershipProof, SparkError> {
         let mut a_rand = SparkScalar::random(rng);
         let mut b_rand = SparkScalar::random(rng);
@@ -436,7 +436,8 @@ impl SparkAddress {
 
 #[cfg(test)]
 mod tests {
-    use rand_core::OsRng;
+    use getrandom::SysRng;
+    use rand_core::UnwrapErr;
 
     use super::*;
 
@@ -465,7 +466,7 @@ mod tests {
         // Ownership proof roundtrip.
         let m = SparkScalar::from_u64(999);
         let proof = addr
-            .prove_ownership(&params, m, &sk1, &ivk, &mut OsRng)
+            .prove_ownership(&params, m, &sk1, &ivk, &mut UnwrapErr(SysRng))
             .unwrap();
         assert!(addr.verify_ownership(&params, m, &proof).unwrap());
         assert!(

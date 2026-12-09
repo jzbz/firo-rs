@@ -6,7 +6,7 @@ This library has **not** been independently audited. See [SECURITY.md](SECURITY.
 
 ## Unreleased (0.1.0)
 
-Initial pure-Rust workspace covering all six planned milestones (`#![forbid(unsafe_code)]`, Rust 2024, MSRV 1.87):
+Initial pure-Rust workspace covering all six planned milestones (`#![forbid(unsafe_code)]`, Rust 2024, MSRV 1.89):
 
 - **`firo-hashes`** (`no_std + alloc`): `Sha256`, `Sha256d`, `Hash160`, `Uint256`, and typed digests (`BlockHash`, `Txid`, `Wtxid`, `MerkleRoot`, `MixHash`, `PubkeyHash`, `ScriptHash`) with Firo Core reversed-hex display/parsing.
 - **`firo-primitives`** (`no_std + alloc`): Canonical `CompactSize` / `CDataStream` serialization, Mainnet/Testnet/Devnet/Regtest `ChainParams`, `Amount`/`FeeRate`, `BlockHeader` (Legacy / MTP / ProgPoW), `Block`, v1/v2/v3 `Transaction` + special `TxType`, `ScriptBuf` with Firo opcodes (`OP_EXCHANGEADDR`, `OP_SPARKMINT`, `OP_SPARKSMINT`, `OP_SPARKSPEND`, `OP_SPARKNAMEID`), and Base58Check P2PKH/P2SH/Exchange addresses.
@@ -18,4 +18,4 @@ Initial pure-Rust workspace covering all six planned milestones (`#![forbid(unsa
 - **`firo-rpc`**: Async `firod` JSON-RPC client with HTTP Basic and `.cookie` auth, single & batch execution, raw consensus block/header/tx decoding, and typed blockchain, mining, Evo/LLMQ, Spark, and Spark Names methods.
 - **`firo-wallet`**: Unified BIP44 transparent + Firo Core Spark HD keyring, pluggable `WalletStore` (`MemoryStore`, atomic `JsonFileStore`, and AEAD-authenticated `EncryptedFileStore`), coin selection, transparent P2PKH / Spark Mint / Spark Spend (`V1` & `V2`) builders with the Exchange-address guardrail, and block/tx scanner.
 - **`firo`**: Top-level umbrella crate re-exporting all workspace crates behind feature flags (`crypto`, `pow`, `spark`, `evo`, `p2p`, `rpc`, `wallet`, `serde`, `full`), `wallet_spark_flow` example, real mainnet fixtures, `proptest` property suite, opt-in live `firod -regtest` interop suite, and `criterion` benchmarks.
-- **CI & Docs**: GitHub Actions workflow (`test`, `msrv` 1.87 `--locked` + bare-metal `thumbv7em-none-eabihf`, pinned `lint`, advisory `lint-latest`, `no-std`, `package`, pinned `docs`, `audit`), manual `regtest-interop` workflow, `SECURITY.md`, `CHANGELOG.md`, and committed `Cargo.lock`.
+- **CI & Docs**: GitHub Actions workflow (`test`, `msrv` 1.89 `--locked` + bare-metal `thumbv7em-none-eabihf`, pinned `lint`, advisory `lint-latest`, `no-std`, `package`, pinned `docs`, `audit`), manual `regtest-interop` workflow, `SECURITY.md`, `CHANGELOG.md`, and committed `Cargo.lock`.

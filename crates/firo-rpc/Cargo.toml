@@ -16,7 +16,7 @@ workspace = true
 
 [features]
 default = ["rustls-tls"]
-rustls-tls = ["reqwest/rustls-tls"]
+rustls-tls = ["reqwest/rustls"]
 
 [dependencies]
 firo-hashes = { workspace = true, features = ["std", "serde"] }

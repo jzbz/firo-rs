@@ -19,11 +19,8 @@ default = ["std"]
 std = [
     "firo-hashes/std",
     "firo-primitives/std",
-    "sha2/std",
     "k256/std",
-    "chacha20poly1305/std",
     "bech32/std",
-    "rand_core/getrandom",
 ]
 
 [dependencies]
@@ -36,6 +33,9 @@ chacha20poly1305.workspace = true
 bech32.workspace = true
 zeroize.workspace = true
 rand_core.workspace = true
+
+[dev-dependencies]
+getrandom.workspace = true
 
 [[test]]
 name = "adversarial"

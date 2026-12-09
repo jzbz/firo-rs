@@ -19,7 +19,8 @@ firo-hashes = { workspace = true, features = ["std", "serde"] }
 firo-primitives = { workspace = true, features = ["std", "serde"] }
 firo-crypto = { workspace = true, features = ["std", "serde"] }
 firo-spark = { workspace = true, features = ["std"] }
-rand_core = { workspace = true, features = ["getrandom"] }
+rand_core.workspace = true
+getrandom.workspace = true
 chacha20poly1305.workspace = true
 hmac.workspace = true
 sha2.workspace = true

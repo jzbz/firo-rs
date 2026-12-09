@@ -9,12 +9,13 @@ use firo_spark::{
     MintTransaction, MintedCoinData, OutputCoinData, Params, SparkAddress, SparkPoint, SparkScalar,
     SpendKey, SpendTransaction, SpendTransactionVersion, aead_decrypt_and_verify, aead_encrypt,
 };
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 
 #[test]
 fn tampered_mint_transaction_fails_verification() {
     let params = Params::test_params();
-    let mut rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
     let sk = SpendKey::random(&mut rng);
     let fvk = FullViewKey::from_spend_key(&sk, &params);
     let ivk = IncomingViewKey::from_full_view_key(&fvk);
@@ -52,7 +53,7 @@ fn tampered_mint_transaction_fails_verification() {
 #[test]
 fn tampered_spark_v2_spend_proofs_fail_verification() {
     let params = Params::test_params();
-    let mut rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
 
     let sk = SpendKey::random(&mut rng);
     let fvk = FullViewKey::from_spend_key(&sk, &params);
@@ -182,7 +183,7 @@ fn tampered_spark_v2_spend_proofs_fail_verification() {
 #[test]
 fn tampered_aead_ownership_proof_and_point_edge_cases() {
     let params = Params::test_params();
-    let mut rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
 
     // 1. Key-committing AEAD rejects modified ciphertext, tag, or wrong prekey.
     let prekey = SparkPoint::GENERATOR * SparkScalar::from_u64(7);
