@@ -13,9 +13,11 @@ use firo_primitives::encoding::{
     serialize,
 };
 
-use crate::aead::{AeadEncryptedData, aead_decrypt_and_verify, aead_encrypt};
+use crate::aead::{AeadEncryptedData, aead_decrypt_and_verify_bytes, aead_encrypt};
 use crate::error::SparkError;
-use crate::group::SparkPoint;
+use crate::group::{GROUP_ELEMENT_LEN, SparkPoint};
+#[cfg(not(feature = "parallel"))]
+use crate::hash::commit_aead_bytes;
 use crate::hash::{AES_BLOCK_SIZE, hash_div, hash_k, hash_q2, hash_ser, hash_val};
 use crate::keys::{FullViewKey, IncomingViewKey, SparkAddress};
 use crate::params::Params;
@@ -291,10 +293,22 @@ impl Coin {
         ivk: &IncomingViewKey,
     ) -> Result<IdentifiedCoinData, SparkError> {
         let prekey = self.k * ivk.s1();
+        let mut prekey_bytes = prekey.to_bytes();
+        let res = self.identify_with_prekey_bytes(params, ivk, &prekey_bytes);
+        prekey_bytes.zeroize();
+        res
+    }
+
+    fn identify_with_prekey_bytes(
+        &self,
+        params: &Params,
+        ivk: &IncomingViewKey,
+        prekey_bytes: &[u8; GROUP_ELEMENT_LEN],
+    ) -> Result<IdentifiedCoinData, SparkError> {
         let (d, v, nonce_k, padded_memo) = match self.coin_type {
             CoinType::Mint => {
-                let pt = Zeroizing::new(aead_decrypt_and_verify(
-                    prekey,
+                let pt = Zeroizing::new(aead_decrypt_and_verify_bytes(
+                    prekey_bytes,
                     b"Mint coin data",
                     &self.r_encrypted,
                 )?);
@@ -307,8 +321,8 @@ impl Coin {
                 )
             }
             CoinType::Spend => {
-                let pt = Zeroizing::new(aead_decrypt_and_verify(
-                    prekey,
+                let pt = Zeroizing::new(aead_decrypt_and_verify_bytes(
+                    prekey_bytes,
                     b"Spend coin data",
                     &self.r_encrypted,
                 )?);
@@ -348,7 +362,7 @@ impl Coin {
     /// coin addressed to `ivk` in ascending index order.
     ///
     /// Uses `rayon` work-stealing parallelism when the `parallel` crate feature is enabled, and
-    /// falls back to sequential iteration otherwise.
+    /// 32-coin chunked constant-time Montgomery batch normalization sequentially otherwise.
     pub fn identify_batch(
         coins: &[Self],
         params: &Params,
@@ -367,11 +381,29 @@ impl Coin {
         }
         #[cfg(not(feature = "parallel"))]
         {
-            coins
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, coin)| coin.identify(params, ivk).ok().map(|id| (idx, id)))
-                .collect()
+            const CHUNK: usize = 32;
+            let s1 = ivk.s1();
+            let mut found = Vec::new();
+            for (chunk_idx, chunk) in coins.chunks(CHUNK).enumerate() {
+                let mut prekeys = [SparkPoint::IDENTITY; CHUNK];
+                for (dst, coin) in prekeys.iter_mut().zip(chunk.iter()) {
+                    *dst = coin.k * s1;
+                }
+                let mut prekey_bytes = [[0u8; GROUP_ELEMENT_LEN]; CHUNK];
+                SparkPoint::batch_to_bytes_ct(&prekeys[..chunk.len()], &mut prekey_bytes);
+
+                let base_idx = chunk_idx * CHUNK;
+                for (i, coin) in chunk.iter().enumerate() {
+                    if commit_aead_bytes(&prekey_bytes[i]) == coin.r_encrypted.key_commitment
+                        && let Ok(id) =
+                            coin.identify_with_prekey_bytes(params, ivk, &prekey_bytes[i])
+                    {
+                        found.push((base_idx + i, id));
+                    }
+                    prekey_bytes[i].zeroize();
+                }
+            }
+            found
         }
     }
 

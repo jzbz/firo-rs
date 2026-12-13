@@ -10,8 +10,8 @@ use firo_primitives::encoding::{
 use zeroize::Zeroize;
 
 use crate::error::SparkError;
-use crate::group::SparkPoint;
-use crate::hash::{AEAD_COMMIT_SIZE, AEAD_TAG_SIZE, commit_aead, kdf_aead};
+use crate::group::{GROUP_ELEMENT_LEN, SparkPoint};
+use crate::hash::{AEAD_COMMIT_SIZE, AEAD_TAG_SIZE, commit_aead_bytes, kdf_aead_bytes};
 
 /// Ciphertext, authentication tag, and key commitment (`spark::AEADEncryptedData`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -59,8 +59,10 @@ pub fn aead_encrypt(
     associated_data: &[u8],
     plaintext: &[u8],
 ) -> AeadEncryptedData {
-    let mut key = kdf_aead(prekey);
-    let key_commitment = commit_aead(prekey);
+    let mut prekey_bytes = prekey.to_bytes();
+    let mut key = kdf_aead_bytes(&prekey_bytes);
+    let key_commitment = commit_aead_bytes(&prekey_bytes);
+    prekey_bytes.zeroize();
 
     let cipher = ChaCha20Poly1305::new((&key).into());
     key.zeroize();
@@ -84,12 +86,25 @@ pub fn aead_decrypt_and_verify(
     associated_data: &[u8],
     data: &AeadEncryptedData,
 ) -> Result<Vec<u8>, SparkError> {
-    let expected_commitment = commit_aead(prekey);
+    let mut prekey_bytes = prekey.to_bytes();
+    let res = aead_decrypt_and_verify_bytes(&prekey_bytes, associated_data, data);
+    prekey_bytes.zeroize();
+    res
+}
+
+/// Verifies the key commitment and decrypts `data` from pre-serialized `prekey` bytes,
+/// avoiding redundant projective-to-affine field inversions.
+pub(crate) fn aead_decrypt_and_verify_bytes(
+    prekey_bytes: &[u8; GROUP_ELEMENT_LEN],
+    associated_data: &[u8],
+    data: &AeadEncryptedData,
+) -> Result<Vec<u8>, SparkError> {
+    let expected_commitment = commit_aead_bytes(prekey_bytes);
     if expected_commitment != data.key_commitment {
         return Err(SparkError::AeadError("bad AEAD key commitment"));
     }
 
-    let mut key = kdf_aead(prekey);
+    let mut key = kdf_aead_bytes(prekey_bytes);
     let cipher = ChaCha20Poly1305::new((&key).into());
     key.zeroize();
 

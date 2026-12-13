@@ -185,10 +185,17 @@ pub fn hash_generator(label: &str) -> SparkPoint {
 
 /// `H_div(d)` — hashes an encrypted diversifier `d` (16 bytes) to a curve point.
 pub fn hash_div(d: &[u8]) -> SparkPoint {
-    let mut stream = Vec::with_capacity(1 + d.len());
-    let _ = encode_bytes(d, &mut stream);
     let mut h = SparkHash::new("DIV");
-    h.include(&stream);
+    if d.len() < 0xfd && d.len() <= 63 {
+        let mut buf = [0u8; 64];
+        buf[0] = d.len() as u8;
+        buf[1..=d.len()].copy_from_slice(d);
+        h.include(&buf[..=d.len()]);
+    } else {
+        let mut stream = Vec::with_capacity(1 + d.len());
+        let _ = encode_bytes(d, &mut stream);
+        h.include(&stream);
+    }
     h.finalize_group()
 }
 
@@ -262,22 +269,34 @@ pub fn kdf_diversifier(s1: SparkScalar) -> [u8; AES256_KEY_SIZE] {
     kdf.finalize_array()
 }
 
+/// Derives the 32-byte ChaCha20-Poly1305 key from pre-serialized 34-byte `prekey` bytes.
+pub(crate) fn kdf_aead_bytes(prekey_bytes: &[u8; GROUP_ELEMENT_LEN]) -> [u8; AEAD_KEY_SIZE] {
+    let mut kdf = SparkKdf::new("AEAD", AEAD_KEY_SIZE).expect("32 <= 64");
+    kdf.include(prekey_bytes);
+    kdf.finalize_array()
+}
+
 /// Derives the 32-byte ChaCha20-Poly1305 key for AEAD (`SparkUtils::kdf_aead`).
 pub fn kdf_aead(prekey: SparkPoint) -> [u8; AEAD_KEY_SIZE] {
-    let mut kdf = SparkKdf::new("AEAD", AEAD_KEY_SIZE).expect("32 <= 64");
     let mut bytes = prekey.to_bytes();
-    kdf.include(&bytes);
+    let out = kdf_aead_bytes(&bytes);
     bytes.zeroize();
+    out
+}
+
+/// Derives the 32-byte AEAD key commitment from pre-serialized 34-byte `prekey` bytes.
+pub(crate) fn commit_aead_bytes(prekey_bytes: &[u8; GROUP_ELEMENT_LEN]) -> [u8; AEAD_COMMIT_SIZE] {
+    let mut kdf = SparkKdf::new("COMMIT_AEAD", AEAD_COMMIT_SIZE).expect("32 <= 64");
+    kdf.include(prekey_bytes);
     kdf.finalize_array()
 }
 
 /// Derives the 32-byte AEAD key commitment (`SparkUtils::commit_aead`).
 pub fn commit_aead(prekey: SparkPoint) -> [u8; AEAD_COMMIT_SIZE] {
-    let mut kdf = SparkKdf::new("COMMIT_AEAD", AEAD_COMMIT_SIZE).expect("32 <= 64");
     let mut bytes = prekey.to_bytes();
-    kdf.include(&bytes);
+    let out = commit_aead_bytes(&bytes);
     bytes.zeroize();
-    kdf.finalize_array()
+    out
 }
 
 /// Encrypts a `u64` diversifier using AES-256-CBC with zero IV and PKCS#7 padding

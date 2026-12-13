@@ -50,6 +50,31 @@ impl SparkPoint {
         bool::from(self.0.is_identity())
     }
 
+    /// Constant-time batch serialization of up to `N` secret points into 34-byte
+    /// `GroupElement` buffers using a single field inversion (`BatchNormalize::batch_normalize`).
+    #[cfg(not(feature = "parallel"))]
+    pub(crate) fn batch_to_bytes_ct<const N: usize>(
+        points: &[Self],
+        out: &mut [[u8; GROUP_ELEMENT_LEN]; N],
+    ) {
+        debug_assert!(points.len() <= N);
+        let mut proj = [ProjectivePoint::GENERATOR; N];
+        for (dst, src) in proj.iter_mut().zip(points.iter()) {
+            *dst = src.0;
+        }
+        let affines = ProjectivePoint::batch_normalize(&proj);
+        for i in 0..points.len() {
+            let mut buf = [0u8; GROUP_ELEMENT_LEN];
+            if points[i].is_identity() {
+                buf[33] = 1;
+            } else {
+                buf[0..32].copy_from_slice(&affines[i].x());
+                buf[32] = u8::from(bool::from(affines[i].y_is_odd()));
+            }
+            out[i] = buf;
+        }
+    }
+
     /// Serializes a slice of points to Firo Core's exact 34-byte `GroupElement` format
     /// using chunked Montgomery batch inversion (one field inversion per 64 points),
     /// invoking `f` with each serialized 34-byte buffer in order.
