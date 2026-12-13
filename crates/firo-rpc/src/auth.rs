@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use firo_primitives::Network;
+use zeroize::Zeroize;
 
 use crate::error::RpcError;
 
@@ -42,6 +43,14 @@ impl fmt::Debug for RpcAuth {
     }
 }
 
+impl Drop for RpcAuth {
+    fn drop(&mut self) {
+        if let Self::UserPass { password, .. } = self {
+            password.zeroize();
+        }
+    }
+}
+
 impl RpcAuth {
     /// Convenience constructor for HTTP Basic `username`/`password` authentication.
     pub fn user_pass(username: impl Into<String>, password: impl Into<String>) -> Self {
@@ -61,19 +70,24 @@ impl RpcAuth {
         match self {
             Self::None => Ok(None),
             Self::UserPass { username, password } => {
-                let raw = format!("{username}:{password}");
-                Ok(Some(format!("Basic {}", STANDARD.encode(raw.as_bytes()))))
+                let mut raw = format!("{username}:{password}");
+                let encoded = STANDARD.encode(raw.as_bytes());
+                raw.zeroize();
+                Ok(Some(format!("Basic {encoded}")))
             }
             Self::CookieFile(path) => {
-                let contents = std::fs::read_to_string(path).map_err(RpcError::CookieIo)?;
+                let mut contents = std::fs::read_to_string(path).map_err(RpcError::CookieIo)?;
                 let trimmed = contents.trim();
-                if !trimmed.contains(':') {
-                    return Err(RpcError::InvalidCookieFormat);
-                }
-                Ok(Some(format!(
-                    "Basic {}",
-                    STANDARD.encode(trimmed.as_bytes())
-                )))
+                let res = if trimmed.contains(':') {
+                    Ok(Some(format!(
+                        "Basic {}",
+                        STANDARD.encode(trimmed.as_bytes())
+                    )))
+                } else {
+                    Err(RpcError::InvalidCookieFormat)
+                };
+                contents.zeroize();
+                res
             }
         }
     }

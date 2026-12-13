@@ -57,11 +57,15 @@ pub struct PeerConfig {
 }
 
 impl PeerConfig {
-    /// Creates a client configuration for `network` with sensible defaults.
+    /// Creates a client configuration for `network` with sensible defaults and a CSPRNG nonce.
     pub fn new(network: Network) -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(1, |d| d.as_nanos() as u64);
+        let mut nonce_bytes = [0u8; 8];
+        let nonce = if getrandom::fill(&mut nonce_bytes).is_ok() {
+            let n = u64::from_le_bytes(nonce_bytes);
+            if n == 0 { 1 } else { n }
+        } else {
+            1
+        };
         Self {
             network,
             protocol_version: PROTOCOL_VERSION,

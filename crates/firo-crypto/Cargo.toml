@@ -24,7 +24,6 @@ std = [
     "ark-bls12-381/std",
     "ark-ec/std",
     "ark-ff/std",
-    "ark-serialize/std",
     "serde?/std",
 ]
 serde = ["dep:serde", "firo-hashes/serde", "firo-primitives/serde"]
@@ -40,5 +39,4 @@ zeroize.workspace = true
 ark-bls12-381.workspace = true
 ark-ec.workspace = true
 ark-ff.workspace = true
-ark-serialize.workspace = true
 serde = { workspace = true, optional = true }

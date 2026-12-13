@@ -4,14 +4,14 @@ use alloc::string::String;
 use core::fmt;
 use core::str::FromStr;
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::bip32::ExtendedPrivKey;
 use crate::error::CryptoError;
 use firo_primitives::Network;
 
-/// A validated BIP39 mnemonic phrase.
-#[derive(Clone, PartialEq, Eq)]
+/// A validated BIP39 mnemonic phrase (zeroized on drop).
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct Mnemonic(bip39::Mnemonic);
 
 impl Mnemonic {

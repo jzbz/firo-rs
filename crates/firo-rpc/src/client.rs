@@ -84,10 +84,13 @@ fn attach_auth_header(
     req: reqwest::RequestBuilder,
     auth: &RpcAuth,
 ) -> Result<reqwest::RequestBuilder, RpcError> {
-    if let Some(auth_hdr) = auth.authorization_header()? {
-        let mut val = reqwest::header::HeaderValue::from_str(&auth_hdr).map_err(|_| {
+    use zeroize::Zeroize;
+    if let Some(mut auth_hdr) = auth.authorization_header()? {
+        let res = reqwest::header::HeaderValue::from_str(&auth_hdr).map_err(|_| {
             RpcError::InvalidParameter("invalid Authorization header value".to_string())
-        })?;
+        });
+        auth_hdr.zeroize();
+        let mut val = res?;
         val.set_sensitive(true);
         Ok(req.header(reqwest::header::AUTHORIZATION, val))
     } else {

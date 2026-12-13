@@ -278,7 +278,7 @@ async fn query_node() -> Result<(), Box<dyn std::error::Error>> {
 | `p2p` | no | Enables `std` and re-exports `firo-p2p` as `firo::p2p` |
 | `rpc` | no | Enables `std` and re-exports `firo-rpc` as `firo::rpc` |
 | `wallet` | no | Enables `std`, `crypto`, `spark`, and re-exports `firo-wallet` as `firo::wallet` |
-| `serde` | no | Enables `serde` serialization across core, crypto, evo, and p2p types |
+| `serde` | no | Enables `serde` serialization across core (`firo-hashes`/`firo-primitives`), `firo-evo`, and `firo-p2p` types |
 | `parallel` | no | Enables `rayon` multi-core Spark coin scanning and batch mint verification |
 | `full` | no | Enables all features above |
 

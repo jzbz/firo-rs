@@ -277,6 +277,7 @@ dependencies = [
  "bitcoin_hashes",
  "serde",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -878,7 +879,6 @@ dependencies = [
  "ark-bls12-381",
  "ark-ec",
  "ark-ff",
- "ark-serialize",
  "bip39",
  "firo-hashes",
  "firo-primitives",
@@ -916,6 +916,7 @@ dependencies = [
  "firo-evo",
  "firo-hashes",
  "firo-primitives",
+ "getrandom 0.4.4",
  "serde",
  "sha3",
  "tokio",
@@ -951,6 +952,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
