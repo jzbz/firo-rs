@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -327,6 +329,37 @@ pub trait WalletStore {
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError>;
     /// Retrieves a stored cover-set snapshot by group ID.
     fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot>;
+
+    /// Begins a batched write transaction on file-backed stores so multiple mutations
+    /// flush once atomically at [`Self::commit_batch`].
+    fn begin_batch(&mut self) {}
+    /// Commits the outermost batch, flushing pending changes atomically to disk.
+    fn commit_batch(&mut self) -> Result<(), WalletError> {
+        Ok(())
+    }
+    /// Aborts the current batch, rolling back uncommitted mutations on file-backed stores.
+    fn abort_batch(&mut self) {}
+
+    /// Executes `f` inside a store batch, flushing once on success or rolling back on error.
+    fn batch<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, WalletError>,
+    ) -> Result<T, WalletError>
+    where
+        Self: Sized,
+    {
+        self.begin_batch();
+        match f(self) {
+            Ok(val) => {
+                self.commit_batch()?;
+                Ok(val)
+            }
+            Err(err) => {
+                self.abort_batch();
+                Err(err)
+            }
+        }
+    }
 }
 
 /// In-memory [`WalletStore`] backed by [`WalletSnapshot`].
@@ -613,11 +646,72 @@ impl WalletStore for MemoryStore {
     }
 }
 
+/// Atomically writes `bytes` to `path` using a random-suffixed sibling temp file created
+/// with `create_new(true)` (never following symlinks), owner-only `0o600` permissions on Unix,
+/// and `sync_all()` before rename.
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
+        })?;
+    }
+
+    let mut rand_bytes = [0u8; 16];
+    UnwrapErr(SysRng).fill_bytes(&mut rand_bytes);
+    let mut suffix = String::with_capacity(32);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wallet");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts.open(&tmp_path).map_err(|e| {
+        WalletError::Storage(format!("failed to create {}: {e}", tmp_path.display()))
+    })?;
+
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(WalletError::Storage(format!(
+            "failed to write {}: {e}",
+            tmp_path.display()
+        )));
+    }
+    drop(file);
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(WalletError::Storage(format!(
+            "failed to replace {} with {}: {e}",
+            path.display(),
+            tmp_path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// JSON-file-backed [`WalletStore`] with atomic write-and-rename persistence.
 #[derive(Debug)]
 pub struct JsonFileStore {
     path: PathBuf,
     inner: MemoryStore,
+    batch_depth: usize,
+    batch_dirty: bool,
+    batch_rollback: Option<MemoryStore>,
 }
 
 impl JsonFileStore {
@@ -635,7 +729,13 @@ impl JsonFileStore {
         } else {
             MemoryStore::new()
         };
-        Ok(Self { path, inner })
+        Ok(Self {
+            path,
+            inner,
+            batch_depth: 0,
+            batch_dirty: false,
+            batch_rollback: None,
+        })
     }
 
     /// Returns the filesystem path of this store.
@@ -644,35 +744,22 @@ impl JsonFileStore {
         &self.path
     }
 
-    /// Flushes the current wallet snapshot atomically to disk.
+    /// Flushes the current wallet snapshot atomically to disk with private (`0o600`) permissions.
     pub fn flush(&self) -> Result<(), WalletError> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
-            })?;
-        }
         let json = serde_json::to_vec_pretty(self.inner.snapshot())
             .map_err(|e| WalletError::Storage(format!("failed to serialize wallet JSON: {e}")))?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, json).map_err(|e| {
-            WalletError::Storage(format!("failed to write {}: {e}", tmp_path.display()))
-        })?;
-        std::fs::rename(&tmp_path, &self.path).map_err(|e| {
-            WalletError::Storage(format!(
-                "failed to replace {} with {}: {e}",
-                self.path.display(),
-                tmp_path.display()
-            ))
-        })?;
-        Ok(())
+        atomic_write_private(&self.path, &json)
     }
 
     fn mutate_and_flush<T>(
         &mut self,
         f: impl FnOnce(&mut MemoryStore) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
+        if self.batch_depth > 0 {
+            let res = f(&mut self.inner)?;
+            self.batch_dirty = true;
+            return Ok(res);
+        }
         let prev = self.inner.clone();
         let res = match f(&mut self.inner) {
             Ok(v) => v,
@@ -692,6 +779,13 @@ impl JsonFileStore {
         &mut self,
         f: impl FnOnce(&mut MemoryStore) -> Result<bool, WalletError>,
     ) -> Result<bool, WalletError> {
+        if self.batch_depth > 0 {
+            let changed = f(&mut self.inner)?;
+            if changed {
+                self.batch_dirty = true;
+            }
+            return Ok(changed);
+        }
         let prev = self.inner.clone();
         let changed = match f(&mut self.inner) {
             Ok(v) => v,
@@ -790,6 +884,40 @@ impl WalletStore for JsonFileStore {
     fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
         self.inner.get_cover_set(cover_set_id)
     }
+
+    fn begin_batch(&mut self) {
+        if self.batch_depth == 0 {
+            self.batch_rollback = Some(self.inner.clone());
+            self.batch_dirty = false;
+        }
+        self.batch_depth += 1;
+    }
+
+    fn commit_batch(&mut self) -> Result<(), WalletError> {
+        self.batch_depth = self.batch_depth.saturating_sub(1);
+        if self.batch_depth == 0 {
+            let rollback = self.batch_rollback.take();
+            let dirty = self.batch_dirty;
+            self.batch_dirty = false;
+            if dirty && let Err(e) = self.flush() {
+                if let Some(prev) = rollback {
+                    self.inner = prev;
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn abort_batch(&mut self) {
+        self.batch_depth = self.batch_depth.saturating_sub(1);
+        if self.batch_depth == 0 {
+            if let Some(prev) = self.batch_rollback.take() {
+                self.inner = prev;
+            }
+            self.batch_dirty = false;
+        }
+    }
 }
 
 /// Magic header for [`EncryptedFileStore`] files (`"FIROWAL1"`).
@@ -798,6 +926,10 @@ const ENCRYPTED_STORE_HEADER_LEN: usize = 8 + 4 + 16 + 12;
 
 /// Default PBKDF2-HMAC-SHA512 iteration count for [`EncryptedFileStore`].
 pub const DEFAULT_KDF_ITERATIONS: u32 = 210_000;
+
+/// Maximum permitted PBKDF2-HMAC-SHA512 iteration count for [`EncryptedFileStore`]
+/// (bounds CPU work on unauthenticated file headers before AEAD verification).
+pub const MAX_KDF_ITERATIONS: u32 = 10_000_000;
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 struct DerivedStoreKey([u8; 32]);
@@ -843,6 +975,9 @@ pub struct EncryptedFileStore {
     salt: [u8; 16],
     key: DerivedStoreKey,
     inner: MemoryStore,
+    batch_depth: usize,
+    batch_dirty: bool,
+    batch_rollback: Option<MemoryStore>,
 }
 
 impl fmt::Debug for EncryptedFileStore {
@@ -869,10 +1004,10 @@ impl EncryptedFileStore {
         passphrase: &[u8],
         iterations: u32,
     ) -> Result<Self, WalletError> {
-        if iterations == 0 {
-            return Err(WalletError::Storage(
-                "KDF iterations must be non-zero".to_string(),
-            ));
+        if iterations == 0 || iterations > MAX_KDF_ITERATIONS {
+            return Err(WalletError::Storage(format!(
+                "KDF iterations must be in 1..={MAX_KDF_ITERATIONS}"
+            )));
         }
         let path = path.into();
         if path.exists() {
@@ -890,10 +1025,10 @@ impl EncryptedFileStore {
                 ));
             }
             let kdf_iterations = u32::from_le_bytes(blob[8..12].try_into().unwrap());
-            if kdf_iterations == 0 {
-                return Err(WalletError::Storage(
-                    "invalid KDF iteration count in wallet header".to_string(),
-                ));
+            if kdf_iterations == 0 || kdf_iterations > MAX_KDF_ITERATIONS {
+                return Err(WalletError::Storage(format!(
+                    "invalid KDF iteration count in wallet header (must be 1..={MAX_KDF_ITERATIONS})"
+                )));
             }
             let mut salt = [0u8; 16];
             salt.copy_from_slice(&blob[12..28]);
@@ -929,6 +1064,9 @@ impl EncryptedFileStore {
                 salt,
                 key,
                 inner: MemoryStore::from_snapshot(snapshot),
+                batch_depth: 0,
+                batch_dirty: false,
+                batch_rollback: None,
             })
         } else {
             let mut salt = [0u8; 16];
@@ -940,6 +1078,9 @@ impl EncryptedFileStore {
                 salt,
                 key,
                 inner: MemoryStore::new(),
+                batch_depth: 0,
+                batch_dirty: false,
+                batch_rollback: None,
             })
         }
     }
@@ -951,15 +1092,8 @@ impl EncryptedFileStore {
     }
 
     /// Encrypts the current wallet snapshot with a fresh random 96-bit nonce and writes it
-    /// atomically to disk.
+    /// atomically to disk with private (`0o600`) permissions.
     pub fn flush(&self) -> Result<(), WalletError> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
-            })?;
-        }
         let mut plaintext = serde_json::to_vec(self.inner.snapshot())
             .map_err(|e| WalletError::Storage(format!("failed to serialize wallet JSON: {e}")))?;
 
@@ -989,24 +1123,18 @@ impl EncryptedFileStore {
         out.extend_from_slice(&header);
         out.extend_from_slice(&ciphertext);
 
-        let tmp_path = self.path.with_extension("enc.tmp");
-        std::fs::write(&tmp_path, &out).map_err(|e| {
-            WalletError::Storage(format!("failed to write {}: {e}", tmp_path.display()))
-        })?;
-        std::fs::rename(&tmp_path, &self.path).map_err(|e| {
-            WalletError::Storage(format!(
-                "failed to replace {} with {}: {e}",
-                self.path.display(),
-                tmp_path.display()
-            ))
-        })?;
-        Ok(())
+        atomic_write_private(&self.path, &out)
     }
 
     fn mutate_and_flush<T>(
         &mut self,
         f: impl FnOnce(&mut MemoryStore) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
+        if self.batch_depth > 0 {
+            let res = f(&mut self.inner)?;
+            self.batch_dirty = true;
+            return Ok(res);
+        }
         let prev = self.inner.clone();
         let res = match f(&mut self.inner) {
             Ok(v) => v,
@@ -1026,6 +1154,13 @@ impl EncryptedFileStore {
         &mut self,
         f: impl FnOnce(&mut MemoryStore) -> Result<bool, WalletError>,
     ) -> Result<bool, WalletError> {
+        if self.batch_depth > 0 {
+            let changed = f(&mut self.inner)?;
+            if changed {
+                self.batch_dirty = true;
+            }
+            return Ok(changed);
+        }
         let prev = self.inner.clone();
         let changed = match f(&mut self.inner) {
             Ok(v) => v,
@@ -1123,6 +1258,40 @@ impl WalletStore for EncryptedFileStore {
 
     fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
         self.inner.get_cover_set(cover_set_id)
+    }
+
+    fn begin_batch(&mut self) {
+        if self.batch_depth == 0 {
+            self.batch_rollback = Some(self.inner.clone());
+            self.batch_dirty = false;
+        }
+        self.batch_depth += 1;
+    }
+
+    fn commit_batch(&mut self) -> Result<(), WalletError> {
+        self.batch_depth = self.batch_depth.saturating_sub(1);
+        if self.batch_depth == 0 {
+            let rollback = self.batch_rollback.take();
+            let dirty = self.batch_dirty;
+            self.batch_dirty = false;
+            if dirty && let Err(e) = self.flush() {
+                if let Some(prev) = rollback {
+                    self.inner = prev;
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn abort_batch(&mut self) {
+        self.batch_depth = self.batch_depth.saturating_sub(1);
+        if self.batch_depth == 0 {
+            if let Some(prev) = self.batch_rollback.take() {
+                self.inner = prev;
+            }
+            self.batch_dirty = false;
+        }
     }
 }
 

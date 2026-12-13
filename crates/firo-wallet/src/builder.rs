@@ -95,19 +95,35 @@ pub fn select_utxos(
     let target_sat = target_amount.to_sat();
 
     for utxo in candidates {
-        total_sat = total_sat.saturating_add(utxo.value.to_sat());
+        let Some(next_total) = total_sat.checked_add(utxo.value.to_sat()) else {
+            return Err(WalletError::InsufficientFunds {
+                needed: target_amount,
+                available: Amount::from_sat(total_sat),
+            });
+        };
+        total_sat = next_total;
         selected.push(utxo);
 
-        let base_size = ESTIMATED_TX_OVERHEAD_BYTES
-            + selected.len() * ESTIMATED_P2PKH_INPUT_BYTES
-            + extra_output_bytes;
-        let fee_with_change = fee_rate
-            .fee_for_bytes(base_size + ESTIMATED_P2PKH_OUTPUT_BYTES)
-            .to_sat();
+        let Some(base_size) = selected
+            .len()
+            .checked_mul(ESTIMATED_P2PKH_INPUT_BYTES)
+            .and_then(|n| n.checked_add(ESTIMATED_TX_OVERHEAD_BYTES))
+            .and_then(|n| n.checked_add(extra_output_bytes))
+        else {
+            return Err(WalletError::InsufficientFunds {
+                needed: Amount::from_sat(u64::MAX),
+                available: Amount::from_sat(total_sat),
+            });
+        };
+        let fee_with_change = base_size
+            .checked_add(ESTIMATED_P2PKH_OUTPUT_BYTES)
+            .map_or(u64::MAX, |sz| fee_rate.fee_for_bytes(sz).to_sat());
         let fee_no_change = fee_rate.fee_for_bytes(base_size).to_sat();
 
-        if total_sat >= target_sat.saturating_add(fee_with_change) {
-            let change_sat = total_sat - target_sat - fee_with_change;
+        if let Some(req_with_change) = target_sat.checked_add(fee_with_change)
+            && total_sat >= req_with_change
+        {
+            let change_sat = total_sat - req_with_change;
             if change_sat >= DUST_THRESHOLD.to_sat() {
                 return Ok(CoinSelection {
                     selected,
@@ -123,7 +139,9 @@ pub fn select_utxos(
                 fee: Amount::from_sat(total_sat - target_sat),
                 change: Amount::ZERO,
             });
-        } else if total_sat >= target_sat.saturating_add(fee_no_change) {
+        } else if let Some(req_no_change) = target_sat.checked_add(fee_no_change)
+            && total_sat >= req_no_change
+        {
             return Ok(CoinSelection {
                 selected,
                 total_in: Amount::from_sat(total_sat),
@@ -135,13 +153,13 @@ pub fn select_utxos(
 
     let needed = Amount::from_sat(
         target_sat.saturating_add(
-            fee_rate
-                .fee_for_bytes(
-                    ESTIMATED_TX_OVERHEAD_BYTES
-                        + selected.len().max(1) * ESTIMATED_P2PKH_INPUT_BYTES
-                        + extra_output_bytes,
-                )
-                .to_sat(),
+            selected
+                .len()
+                .max(1)
+                .checked_mul(ESTIMATED_P2PKH_INPUT_BYTES)
+                .and_then(|n| n.checked_add(ESTIMATED_TX_OVERHEAD_BYTES))
+                .and_then(|n| n.checked_add(extra_output_bytes))
+                .map_or(u64::MAX, |sz| fee_rate.fee_for_bytes(sz).to_sat()),
         ),
     );
     Err(WalletError::InsufficientFunds {
@@ -163,7 +181,13 @@ pub fn select_spark_coins(
     let mut total_sat: u64 = 0;
 
     for coin in candidates {
-        total_sat = total_sat.saturating_add(coin.value);
+        let Some(next_total) = total_sat.checked_add(coin.value) else {
+            return Err(WalletError::InsufficientFunds {
+                needed: target_amount,
+                available: Amount::from_sat(total_sat),
+            });
+        };
+        total_sat = next_total;
         selected.push(coin);
         if total_sat >= target_sat {
             return Ok((selected, Amount::from_sat(total_sat)));

@@ -1,10 +1,10 @@
 //! Blockchain and transaction scanner for transparent UTXOs and Spark privacy coins.
 
-use firo_primitives::encoding::{encode_vec, serialize};
-use firo_primitives::{Block, Opcode, OutPoint, Transaction, TxType};
+use firo_primitives::encoding::{EncodeError, encode_vec, serialize};
+use firo_primitives::{Amount, Block, Opcode, OutPoint, Transaction, TxType};
 use firo_spark::{
-    Coin, FullViewKey, IncomingViewKey, MintTransaction, Params, SparkPoint, SpendTransaction,
-    SpendTransactionVersion,
+    Coin, CoinType, FullViewKey, IncomingViewKey, MintTransaction, Params, SparkPoint,
+    SpendTransaction, SpendTransactionVersion,
 };
 
 use crate::builder::mint_serial_context;
@@ -59,6 +59,11 @@ pub fn extract_spark_spend_tags(
         .count();
     let mut cursor = tx.extra_payload.as_slice();
     let spend = SpendTransaction::decode_payload(&mut cursor, params, version, expected_outputs)?;
+    if !cursor.is_empty() {
+        return Err(WalletError::Encode(EncodeError::TrailingBytes(
+            cursor.len(),
+        )));
+    }
     Ok(spend.tags)
 }
 
@@ -96,14 +101,17 @@ pub fn extract_spark_coins(
         let Some(&first) = bytes.first() else {
             continue;
         };
-        if first == Opcode::OP_SPARKMINT.to_u8() {
+        if first == Opcode::OP_SPARKMINT.to_u8() && tx.tx_type == TxType::Normal {
             mint_indices.push(vout as u32);
             mint_streams.push(&bytes[1..]);
         } else if first == Opcode::OP_SPARKSMINT.to_u8()
             && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2)
         {
             let mut cursor = &bytes[1..];
-            if let Ok(coin) = Coin::decode_with_memo_bytes(&mut cursor, params.memo_bytes) {
+            if let Ok(coin) = Coin::decode_with_memo_bytes(&mut cursor, params.memo_bytes)
+                && cursor.is_empty()
+                && coin.coin_type == CoinType::Spend
+            {
                 spend_coins.push((vout as u32, coin));
             }
         }
@@ -119,10 +127,21 @@ pub fn extract_spark_coins(
     if !mint_streams.is_empty()
         && let Ok(mint_tx) =
             MintTransaction::deserialize_coin_streams(&mint_streams, params.memo_bytes)
+        && mint_tx.verify(params) == Ok(true)
     {
-        for (vout, mut coin) in mint_indices.into_iter().zip(mint_tx.coins) {
-            coin.serial_context.clone_from(&serial_context);
-            result.push((vout, coin));
+        let values_match = mint_indices
+            .iter()
+            .zip(mint_tx.coins.iter())
+            .all(|(&vout, coin)| {
+                coin.coin_type == CoinType::Mint
+                    && coin.v == tx.outputs[vout as usize].value.to_sat()
+                    && Amount::from_sat(coin.v).in_money_range()
+            });
+        if values_match {
+            for (vout, mut coin) in mint_indices.into_iter().zip(mint_tx.coins) {
+                coin.serial_context.clone_from(&serial_context);
+                result.push((vout, coin));
+            }
         }
     }
 
@@ -164,83 +183,87 @@ pub fn scan_transaction_view<S: WalletStore>(
     ivk: &IncomingViewKey,
     store: &mut S,
 ) -> Result<ScanReport, WalletError> {
-    let mut report = ScanReport::default();
-    let txid = tx.txid();
+    store.batch(|store| {
+        let mut report = ScanReport::default();
+        let txid = tx.txid();
 
-    // 1. Mark any spent transparent UTXOs.
-    for inp in &tx.inputs {
-        if !inp.previous_output.is_null() && store.mark_utxo_spent(&inp.previous_output, height)? {
-            report.transparent_spent += 1;
-        }
-    }
-
-    // 2. Mark any spent Spark coins via linking tags in Spark spend transactions (requires FVK).
-    if fvk.is_some() && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
-        for tag in extract_spark_spend_tags(tx, params)? {
-            if store.mark_spark_tag_spent(&tag.to_bytes(), height)? {
-                report.spark_spent += 1;
+        // 1. Mark any spent transparent UTXOs.
+        for inp in &tx.inputs {
+            if !inp.previous_output.is_null()
+                && store.mark_utxo_spent(&inp.previous_output, height)?
+            {
+                report.transparent_spent += 1;
             }
         }
-    }
 
-    // 3. Detect incoming transparent P2PKH (and Exchange-prefixed P2PKH) outputs belonging to us.
-    for (vout, out) in tx.outputs.iter().enumerate() {
-        let pkh = out
-            .script_pubkey
-            .p2pkh_pubkey_hash()
-            .or_else(|| out.script_pubkey.exchange_pubkey_hash());
-
-        if let Some(pkh) = pkh
-            && let Some(tracked) = store.find_address_by_pkh(&pkh)
-        {
-            store.upsert_utxo(TransparentUtxo {
-                outpoint: OutPoint::new(txid, vout as u32),
-                value: out.value,
-                script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
-                height,
-                spent: false,
-                spent_height: None,
-                derivation: Some((tracked.change, tracked.index)),
-            })?;
-            report.transparent_received += 1;
+        // 2. Mark any spent Spark coins via linking tags in Spark spend transactions (requires FVK).
+        if fvk.is_some() && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
+            for tag in extract_spark_spend_tags(tx, params)? {
+                if store.mark_spark_tag_spent(&tag.to_bytes(), height)? {
+                    report.spark_spent += 1;
+                }
+            }
         }
-    }
 
-    // 4. Identify and recover any Spark coins (`OP_SPARKMINT` and `OP_SPARKSMINT`) belonging to us.
-    let extracted = extract_spark_coins(tx, params)?;
-    if !extracted.is_empty() {
-        let coins: Vec<Coin> = extracted.iter().map(|(_, c)| c.clone()).collect();
-        for (idx, identified) in Coin::identify_batch(&coins, params, ivk) {
-            let (vout, ref coin) = extracted[idx];
-            let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
-                let recovered = coin.recover(params, fvk, &identified)?;
-                (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
-            } else {
-                ([0u8; 32], Vec::new())
-            };
-            let coin_bytes = serialize(coin);
-            let record = SparkCoinRecord {
-                coin_bytes,
-                coin_hash: coin.hash(),
-                txid,
-                vout,
-                cover_set_id,
-                height,
-                diversifier: identified.i,
-                value: identified.v,
-                k_bytes: identified.k.to_bytes(),
-                memo: identified.memo.clone(),
-                serial_bytes,
-                tag_bytes,
-                spent: false,
-                spent_height: None,
-            };
-            store.upsert_spark_coin(record)?;
-            report.spark_received += 1;
+        // 3. Detect incoming transparent P2PKH (and Exchange-prefixed P2PKH) outputs belonging to us.
+        for (vout, out) in tx.outputs.iter().enumerate() {
+            let pkh = out
+                .script_pubkey
+                .p2pkh_pubkey_hash()
+                .or_else(|| out.script_pubkey.exchange_pubkey_hash());
+
+            if let Some(pkh) = pkh
+                && let Some(tracked) = store.find_address_by_pkh(&pkh)
+            {
+                store.upsert_utxo(TransparentUtxo {
+                    outpoint: OutPoint::new(txid, vout as u32),
+                    value: out.value,
+                    script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
+                    height,
+                    spent: false,
+                    spent_height: None,
+                    derivation: Some((tracked.change, tracked.index)),
+                })?;
+                report.transparent_received += 1;
+            }
         }
-    }
 
-    Ok(report)
+        // 4. Identify and recover any Spark coins (`OP_SPARKMINT` and `OP_SPARKSMINT`) belonging to us.
+        let extracted = extract_spark_coins(tx, params)?;
+        if !extracted.is_empty() {
+            let coins: Vec<Coin> = extracted.iter().map(|(_, c)| c.clone()).collect();
+            for (idx, identified) in Coin::identify_batch(&coins, params, ivk) {
+                let (vout, ref coin) = extracted[idx];
+                let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
+                    let recovered = coin.recover(params, fvk, &identified)?;
+                    (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
+                } else {
+                    ([0u8; 32], Vec::new())
+                };
+                let coin_bytes = serialize(coin);
+                let record = SparkCoinRecord {
+                    coin_bytes,
+                    coin_hash: coin.hash(),
+                    txid,
+                    vout,
+                    cover_set_id,
+                    height,
+                    diversifier: identified.i,
+                    value: identified.v,
+                    k_bytes: identified.k.to_bytes(),
+                    memo: identified.memo.clone(),
+                    serial_bytes,
+                    tag_bytes,
+                    spent: false,
+                    spent_height: None,
+                };
+                store.upsert_spark_coin(record)?;
+                report.spark_received += 1;
+            }
+        }
+
+        Ok(report)
+    })
 }
 
 /// Scans every transaction in `block` at `height`, updating `store` and advancing `synced_height`.
@@ -302,85 +325,88 @@ pub fn scan_block_view<S: WalletStore>(
         }
     }
 
-    // Apply all transparent and Spark state transitions in deterministic transaction order.
-    for (tx_idx, tx) in block.transactions.iter().enumerate() {
-        let txid = tx_ids[tx_idx];
-        let mut report = ScanReport::default();
+    // Apply all transparent and Spark state transitions in deterministic transaction order
+    // inside a single atomic store batch so file-backed stores flush once per block.
+    store.batch(|store| {
+        for (tx_idx, tx) in block.transactions.iter().enumerate() {
+            let txid = tx_ids[tx_idx];
+            let mut report = ScanReport::default();
 
-        for inp in &tx.inputs {
-            if !inp.previous_output.is_null()
-                && store.mark_utxo_spent(&inp.previous_output, Some(height))?
-            {
-                report.transparent_spent += 1;
-            }
-        }
-
-        if fvk.is_some() && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
-            for tag in extract_spark_spend_tags(tx, params)? {
-                if store.mark_spark_tag_spent(&tag.to_bytes(), Some(height))? {
-                    report.spark_spent += 1;
+            for inp in &tx.inputs {
+                if !inp.previous_output.is_null()
+                    && store.mark_utxo_spent(&inp.previous_output, Some(height))?
+                {
+                    report.transparent_spent += 1;
                 }
             }
-        }
 
-        for (vout, out) in tx.outputs.iter().enumerate() {
-            let pkh = out
-                .script_pubkey
-                .p2pkh_pubkey_hash()
-                .or_else(|| out.script_pubkey.exchange_pubkey_hash());
-
-            if let Some(pkh) = pkh
-                && let Some(tracked) = store.find_address_by_pkh(&pkh)
-            {
-                store.upsert_utxo(TransparentUtxo {
-                    outpoint: OutPoint::new(txid, vout as u32),
-                    value: out.value,
-                    script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
-                    height: Some(height),
-                    spent: false,
-                    spent_height: None,
-                    derivation: Some((tracked.change, tracked.index)),
-                })?;
-                report.transparent_received += 1;
+            if fvk.is_some() && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2) {
+                for tag in extract_spark_spend_tags(tx, params)? {
+                    if store.mark_spark_tag_spent(&tag.to_bytes(), Some(height))? {
+                        report.spark_spent += 1;
+                    }
+                }
             }
-        }
 
-        if let Some(matches) = identified_by_tx.remove(&tx_idx) {
-            for (coin_idx, identified) in matches {
-                let (_, _, vout) = block_spark_meta[coin_idx];
-                let coin = &block_spark_coins[coin_idx];
-                let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
-                    let recovered = coin.recover(params, fvk, &identified)?;
-                    (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
-                } else {
-                    ([0u8; 32], Vec::new())
-                };
-                let record = SparkCoinRecord {
-                    coin_bytes: serialize(coin),
-                    coin_hash: coin.hash(),
-                    txid,
-                    vout,
-                    cover_set_id,
-                    height: Some(height),
-                    diversifier: identified.i,
-                    value: identified.v,
-                    k_bytes: identified.k.to_bytes(),
-                    memo: identified.memo.clone(),
-                    serial_bytes,
-                    tag_bytes,
-                    spent: false,
-                    spent_height: None,
-                };
-                store.upsert_spark_coin(record)?;
-                report.spark_received += 1;
+            for (vout, out) in tx.outputs.iter().enumerate() {
+                let pkh = out
+                    .script_pubkey
+                    .p2pkh_pubkey_hash()
+                    .or_else(|| out.script_pubkey.exchange_pubkey_hash());
+
+                if let Some(pkh) = pkh
+                    && let Some(tracked) = store.find_address_by_pkh(&pkh)
+                {
+                    store.upsert_utxo(TransparentUtxo {
+                        outpoint: OutPoint::new(txid, vout as u32),
+                        value: out.value,
+                        script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
+                        height: Some(height),
+                        spent: false,
+                        spent_height: None,
+                        derivation: Some((tracked.change, tracked.index)),
+                    })?;
+                    report.transparent_received += 1;
+                }
             }
+
+            if let Some(matches) = identified_by_tx.remove(&tx_idx) {
+                for (coin_idx, identified) in matches {
+                    let (_, _, vout) = block_spark_meta[coin_idx];
+                    let coin = &block_spark_coins[coin_idx];
+                    let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
+                        let recovered = coin.recover(params, fvk, &identified)?;
+                        (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
+                    } else {
+                        ([0u8; 32], Vec::new())
+                    };
+                    let record = SparkCoinRecord {
+                        coin_bytes: serialize(coin),
+                        coin_hash: coin.hash(),
+                        txid,
+                        vout,
+                        cover_set_id,
+                        height: Some(height),
+                        diversifier: identified.i,
+                        value: identified.v,
+                        k_bytes: identified.k.to_bytes(),
+                        memo: identified.memo.clone(),
+                        serial_bytes,
+                        tag_bytes,
+                        spent: false,
+                        spent_height: None,
+                    };
+                    store.upsert_spark_coin(record)?;
+                    report.spark_received += 1;
+                }
+            }
+
+            total.merge(&report);
         }
 
-        total.merge(&report);
-    }
-
-    if height > store.synced_height() {
-        store.set_synced_height(height)?;
-    }
-    Ok(total)
+        if height > store.synced_height() {
+            store.set_synced_height(height)?;
+        }
+        Ok(total)
+    })
 }

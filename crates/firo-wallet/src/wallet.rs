@@ -72,29 +72,35 @@ impl<S: WalletStore> Wallet<S> {
 
     /// Derives, registers, and returns the next external transparent P2PKH receiving address.
     pub fn new_transparent_address(&mut self) -> Result<TransparentAddress, WalletError> {
-        let idx = self.store.next_transparent_index(false)?;
-        let (_, _, addr) = self.keyring.derive_transparent_key(false, idx)?;
-        self.store
-            .register_address(TrackedAddress::new(&addr, false, idx))?;
-        Ok(addr)
+        let keyring = &self.keyring;
+        self.store.batch(|store| {
+            let idx = store.next_transparent_index(false)?;
+            let (_, _, addr) = keyring.derive_transparent_key(false, idx)?;
+            store.register_address(TrackedAddress::new(&addr, false, idx))?;
+            Ok(addr)
+        })
     }
 
     /// Derives, registers, and returns the next internal transparent P2PKH change address.
     pub fn new_change_address(&mut self) -> Result<TransparentAddress, WalletError> {
-        let idx = self.store.next_transparent_index(true)?;
-        let (_, _, addr) = self.keyring.derive_transparent_key(true, idx)?;
-        self.store
-            .register_address(TrackedAddress::new(&addr, true, idx))?;
-        Ok(addr)
+        let keyring = &self.keyring;
+        self.store.batch(|store| {
+            let idx = store.next_transparent_index(true)?;
+            let (_, _, addr) = keyring.derive_transparent_key(true, idx)?;
+            store.register_address(TrackedAddress::new(&addr, true, idx))?;
+            Ok(addr)
+        })
     }
 
     /// Derives, registers, and returns a new Firo Exchange address (`EXX`/`EXT`/`EXD`/`EXR`).
     pub fn new_exchange_address(&mut self) -> Result<TransparentAddress, WalletError> {
-        let idx = self.store.next_transparent_index(false)?;
-        let addr = self.keyring.derive_exchange_address(false, idx)?;
-        self.store
-            .register_address(TrackedAddress::new(&addr, false, idx))?;
-        Ok(addr)
+        let keyring = &self.keyring;
+        self.store.batch(|store| {
+            let idx = store.next_transparent_index(false)?;
+            let addr = keyring.derive_exchange_address(false, idx)?;
+            store.register_address(TrackedAddress::new(&addr, false, idx))?;
+            Ok(addr)
+        })
     }
 
     /// Returns the wallet's default Spark receiving address (diversifier `0`).
@@ -120,7 +126,7 @@ impl<S: WalletStore> Wallet<S> {
             .unspent_utxos()
             .iter()
             .map(|u| u.value.to_sat())
-            .sum();
+            .fold(0u64, u64::saturating_add);
         Amount::from_sat(sat)
     }
 
@@ -131,7 +137,7 @@ impl<S: WalletStore> Wallet<S> {
             .unspent_spark_coins()
             .iter()
             .map(|c| c.value)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         Amount::from_sat(sat)
     }
 
@@ -358,29 +364,35 @@ impl<S: WalletStore> ViewWallet<S> {
 
     /// Derives, registers, and returns the next external transparent P2PKH receiving address.
     pub fn new_transparent_address(&mut self) -> Result<TransparentAddress, WalletError> {
-        let idx = self.store.next_transparent_index(false)?;
-        let (_, addr) = self.keyring.derive_transparent_pubkey(false, idx)?;
-        self.store
-            .register_address(TrackedAddress::new(&addr, false, idx))?;
-        Ok(addr)
+        let keyring = &self.keyring;
+        self.store.batch(|store| {
+            let idx = store.next_transparent_index(false)?;
+            let (_, addr) = keyring.derive_transparent_pubkey(false, idx)?;
+            store.register_address(TrackedAddress::new(&addr, false, idx))?;
+            Ok(addr)
+        })
     }
 
     /// Derives, registers, and returns the next internal transparent P2PKH change address.
     pub fn new_change_address(&mut self) -> Result<TransparentAddress, WalletError> {
-        let idx = self.store.next_transparent_index(true)?;
-        let (_, addr) = self.keyring.derive_transparent_pubkey(true, idx)?;
-        self.store
-            .register_address(TrackedAddress::new(&addr, true, idx))?;
-        Ok(addr)
+        let keyring = &self.keyring;
+        self.store.batch(|store| {
+            let idx = store.next_transparent_index(true)?;
+            let (_, addr) = keyring.derive_transparent_pubkey(true, idx)?;
+            store.register_address(TrackedAddress::new(&addr, true, idx))?;
+            Ok(addr)
+        })
     }
 
     /// Derives, registers, and returns a new Firo Exchange address (`EXX`/`EXT`/`EXD`/`EXR`).
     pub fn new_exchange_address(&mut self) -> Result<TransparentAddress, WalletError> {
-        let idx = self.store.next_transparent_index(false)?;
-        let addr = self.keyring.derive_exchange_address(false, idx)?;
-        self.store
-            .register_address(TrackedAddress::new(&addr, false, idx))?;
-        Ok(addr)
+        let keyring = &self.keyring;
+        self.store.batch(|store| {
+            let idx = store.next_transparent_index(false)?;
+            let addr = keyring.derive_exchange_address(false, idx)?;
+            store.register_address(TrackedAddress::new(&addr, false, idx))?;
+            Ok(addr)
+        })
     }
 
     /// Returns the wallet's default Spark receiving address (diversifier `0`).
@@ -406,7 +418,7 @@ impl<S: WalletStore> ViewWallet<S> {
             .unspent_utxos()
             .iter()
             .map(|u| u.value.to_sat())
-            .sum();
+            .fold(0u64, u64::saturating_add);
         Amount::from_sat(sat)
     }
 
@@ -417,7 +429,7 @@ impl<S: WalletStore> ViewWallet<S> {
             .unspent_spark_coins()
             .iter()
             .map(|c| c.value)
-            .sum();
+            .fold(0u64, u64::saturating_add);
         Amount::from_sat(sat)
     }
 

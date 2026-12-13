@@ -52,8 +52,9 @@ pub use scanner::{
     scan_transaction, scan_transaction_view, transaction_serial_context,
 };
 pub use store::{
-    CoverSetSnapshot, DEFAULT_KDF_ITERATIONS, EncryptedFileStore, JsonFileStore, MemoryStore,
-    ReorgReport, SparkCoinRecord, TrackedAddress, TransparentUtxo, WalletSnapshot, WalletStore,
+    CoverSetSnapshot, DEFAULT_KDF_ITERATIONS, EncryptedFileStore, JsonFileStore,
+    MAX_KDF_ITERATIONS, MemoryStore, ReorgReport, SparkCoinRecord, TrackedAddress, TransparentUtxo,
+    WalletSnapshot, WalletStore,
 };
 pub use wallet::{ViewWallet, Wallet};
 
@@ -775,10 +776,131 @@ mod tests {
         store.set_synced_height(50).unwrap();
         assert_eq!(store.synced_height(), 50);
 
-        // Block flush by creating a directory where the `.json.tmp` file would be written.
-        std::fs::create_dir_all(path.with_extension("json.tmp")).unwrap();
+        // Block flush by replacing the target file with a directory so rename fails with EISDIR.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
         assert!(store.set_synced_height(99).is_err());
         assert_eq!(store.synced_height(), 50);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallet_security_hardening_kdf_perms_overflow_spoofing_and_batch() {
+        let dir = std::env::temp_dir().join(format!(
+            "firo-wallet-hardening-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // RV-044: MAX_KDF_ITERATIONS enforced on creation and load.
+        let enc_path = dir.join("wallet.enc");
+        assert!(
+            EncryptedFileStore::open_with_iterations(&enc_path, b"pw", MAX_KDF_ITERATIONS + 1)
+                .is_err()
+        );
+        let mut enc_store = EncryptedFileStore::open_with_iterations(&enc_path, b"pw", 4).unwrap();
+        enc_store.set_synced_height(10).unwrap();
+
+        // RV-045: Owner-only 0o600 file permissions on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&enc_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "wallet file must have mode 0o600");
+        }
+
+        // Tamper header kdf_iterations to MAX_KDF_ITERATIONS + 1 -> rejected before PBKDF2.
+        let mut blob = std::fs::read(&enc_path).unwrap();
+        blob[8..12].copy_from_slice(&(MAX_KDF_ITERATIONS + 1).to_le_bytes());
+        std::fs::write(&enc_path, &blob).unwrap();
+        assert!(EncryptedFileStore::open(&enc_path, b"pw").is_err());
+
+        // RV-081: JsonFileStore::batch commits atomically and rolls back on error.
+        let json_path = dir.join("batch.json");
+        let mut jstore = JsonFileStore::open(&json_path).unwrap();
+        jstore
+            .batch(|s| {
+                s.set_synced_height(12)?;
+                s.set_synced_height(25)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(jstore.synced_height(), 25);
+        let res: Result<(), WalletError> = jstore.batch(|s| {
+            s.set_synced_height(99)?;
+            Err(WalletError::Storage("simulated failure".to_string()))
+        });
+        assert!(res.is_err());
+        assert_eq!(jstore.synced_height(), 25);
+
+        // RV-047 & RV-049: overflow in coin selection and balance summation never panics.
+        let u1 = TransparentUtxo {
+            outpoint: OutPoint::new(Txid::from_bytes([1; 32]), 0),
+            value: Amount::from_sat(u64::MAX - 10),
+            script_pubkey_bytes: vec![],
+            height: Some(1),
+            spent: false,
+            spent_height: None,
+            derivation: None,
+        };
+        let u2 = TransparentUtxo {
+            outpoint: OutPoint::new(Txid::from_bytes([2; 32]), 0),
+            value: Amount::from_sat(100),
+            script_pubkey_bytes: vec![],
+            height: Some(1),
+            spent: false,
+            spent_height: None,
+            derivation: None,
+        };
+        assert!(
+            select_utxos(
+                &[u1.clone(), u2.clone()],
+                Amount::from_sat(u64::MAX),
+                0,
+                FeeRate::from_sat_per_kb(1_000),
+            )
+            .is_err()
+        );
+        let mut w = test_wallet_from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            Network::Regtest,
+        );
+        w.store_mut().upsert_utxo(u1).unwrap();
+        w.store_mut().upsert_utxo(u2).unwrap();
+        assert_eq!(w.transparent_balance(), Amount::from_sat(u64::MAX));
+
+        // RV-048: spoofed OP_SPARKMINT whose TxOut.value != coin.v is ignored.
+        let spark_addr = w.spark_default_address().unwrap();
+        let params = w.keyring().spark_params();
+        let mint_tx = firo_spark::MintTransaction::new(
+            params,
+            &[firo_spark::MintedCoinData {
+                address: spark_addr,
+                v: 5 * COIN,
+                memo: String::new(),
+            }],
+            &mint_serial_context(&[]),
+            &mut UnwrapErr(SysRng),
+        )
+        .unwrap();
+        let mut script = vec![firo_primitives::Opcode::OP_SPARKMINT.to_u8()];
+        script.extend_from_slice(&mint_tx.serialize_coin_streams()[0]);
+        let spoofed_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(1),
+                ScriptBuf::from_bytes(script),
+            )],
+            lock_time: 0,
+            extra_payload: vec![],
+        };
+        assert_eq!(extract_spark_coins(&spoofed_tx, params).unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
