@@ -108,16 +108,19 @@ impl SparkScalar {
 
     /// Exact port of `Scalar::memberFromSeed(unsigned char* seed)` in Firo Core:
     /// deserializes `seed` (rejecting overflow), then iteratively hashes with single
-    /// SHA-256 into a valid scalar.
+    /// SHA-256 until a valid non-zero scalar is produced.
     pub fn member_from_seed(seed: &[u8; 32]) -> Result<Self, SparkError> {
-        let mut cur = Self::from_bytes(seed)?;
+        let cur = Self::from_bytes(seed)?;
         let mut buf = cur.to_bytes();
-        let mut digest: [u8; 32] = Sha256::digest(buf).into();
-        buf.zeroize();
-        let res = Self::from_bytes(&digest);
-        digest.zeroize();
-        cur = res?;
-        Ok(cur)
+        loop {
+            buf = Sha256::digest(buf).into();
+            if let Ok(candidate) = Self::from_bytes(&buf)
+                && !candidate.is_zero()
+            {
+                buf.zeroize();
+                return Ok(candidate);
+            }
+        }
     }
 
     /// Returns the 256 bits of this scalar in LSB-first order (`Scalar::get_bits` in Firo Core).

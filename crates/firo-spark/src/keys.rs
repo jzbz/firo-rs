@@ -50,6 +50,9 @@ impl SpendKey {
     /// - `s1 = memberFromSeed(SHA256d("s1_generation" || ser(r)))`
     /// - `s2 = memberFromSeed(SHA256d("s2_generation"))` (pinned historical quirk!)
     pub fn from_r(r: SparkScalar) -> Result<Self, SparkError> {
+        if r.is_zero() {
+            return Err(SparkError::InvalidScalar);
+        }
         let r_bytes = Zeroizing::new(r.to_bytes());
 
         let mut h1 = Sha256dEngine::new();
@@ -470,5 +473,15 @@ mod tests {
                 .verify_ownership(&params, SparkScalar::from_u64(1000), &proof)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn spend_key_from_r_rejects_zero_and_member_from_seed_is_nonzero() {
+        assert_eq!(
+            SpendKey::from_r(SparkScalar::ZERO).err(),
+            Some(SparkError::InvalidScalar)
+        );
+        let s = SparkScalar::member_from_seed(&[0x11; 32]).unwrap();
+        assert!(!s.is_zero());
     }
 }
