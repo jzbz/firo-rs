@@ -42,7 +42,8 @@ pub use amount::{Amount, AmountError, CENT, COIN, FeeRate, MAX_MONEY};
 pub use block::{Block, BlockHeader, HeaderPow, MtpHashData, compute_merkle_root};
 pub use encoding::{
     CompactSize, Decodable, Encodable, EncodeError, Read, Write, deserialize, deserialize_partial,
-    serialize, serialize_hash, serialized_size,
+    serialize, serialize_hash, serialized_size, try_serialize, try_serialize_hash,
+    try_serialized_size,
 };
 pub use network::{BIP44_COIN_TYPE, ChainParams, GENESIS_BLOCK_TIME, Network, ParseNetworkError};
 pub use script::{Opcode, ScriptBuf};

@@ -389,4 +389,38 @@ mod tests {
             ))
         ));
     }
+
+    #[test]
+    fn to_raw_propagates_encode_error_for_malformed_mtp_block() {
+        use firo_hashes::{MerkleRoot, Uint256};
+        use firo_primitives::{Block, BlockHeader, HeaderPow, MtpHashData};
+
+        let bad_block = Block {
+            header: BlockHeader {
+                version: 0x2000_0000,
+                prev_blockhash: BlockHash::ZERO,
+                merkle_root: MerkleRoot::ZERO,
+                time: 1_550_000_000,
+                bits: 0x1d00_ffff,
+                pow: HeaderPow::Mtp {
+                    nonce: 1,
+                    version_mtp: 0x1000,
+                    mtp_hash_value: Uint256::ZERO,
+                    reserved: [Uint256::ZERO, Uint256::ZERO],
+                    mtp_hash_data: Some(MtpHashData {
+                        hash_root_mtp: [0x01; 16], // non-zero (unstripped)
+                        block_mtp: vec![],         // invalid dimensions!
+                        proof_mtp: vec![],
+                    }),
+                },
+            },
+            transactions: vec![],
+        };
+        assert!(matches!(
+            NetworkMessage::Block(bad_block).to_raw(Network::Mainnet),
+            Err(P2pError::Encode(firo_primitives::EncodeError::InvalidData(
+                _
+            )))
+        ));
+    }
 }

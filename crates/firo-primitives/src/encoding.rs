@@ -159,7 +159,20 @@ pub trait Decodable: Sized {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError>;
 }
 
+/// Encodes `value` into a newly allocated `Vec<u8>`, returning any [`EncodeError`].
+///
+/// Prefer this over [`serialize`] for fallible [`Encodable`] types such as
+/// [`MtpHashData`](crate::MtpHashData) or complex consensus structures.
+pub fn try_serialize<T: Encodable + ?Sized>(value: &T) -> Result<Vec<u8>, EncodeError> {
+    let mut buf = Vec::new();
+    value.consensus_encode(&mut buf)?;
+    Ok(buf)
+}
+
 /// Encodes `value` into a newly allocated `Vec<u8>`.
+///
+/// Discards any [`EncodeError`] returned by `consensus_encode`; use [`try_serialize`]
+/// when encoding fallible types.
 pub fn serialize<T: Encodable + ?Sized>(value: &T) -> Vec<u8> {
     let mut buf = Vec::new();
     let _ = value.consensus_encode(&mut buf);
@@ -186,14 +199,35 @@ pub fn deserialize_partial<T: Decodable>(bytes: &[u8]) -> Result<(T, usize), Enc
 }
 
 /// Computes `SHA256d` over the consensus serialization of `value` without
+/// allocating an intermediate buffer, returning any [`EncodeError`].
+pub fn try_serialize_hash<T: Encodable + ?Sized>(value: &T) -> Result<Sha256d, EncodeError> {
+    let mut engine = Sha256dEngine::new();
+    value.consensus_encode(&mut engine)?;
+    Ok(engine.finalize())
+}
+
+/// Computes `SHA256d` over the consensus serialization of `value` without
 /// allocating an intermediate buffer.
+///
+/// Discards any [`EncodeError`] returned by `consensus_encode`; use [`try_serialize_hash`]
+/// when hashing fallible types.
 pub fn serialize_hash<T: Encodable + ?Sized>(value: &T) -> Sha256d {
     let mut engine = Sha256dEngine::new();
     let _ = value.consensus_encode(&mut engine);
     engine.finalize()
 }
 
+/// Returns the consensus-serialized byte size of `value`, propagating any [`EncodeError`].
+pub fn try_serialized_size<T: Encodable + ?Sized>(value: &T) -> Result<usize, EncodeError> {
+    let mut counter = ByteCounter(0);
+    value.consensus_encode(&mut counter)?;
+    Ok(counter.0)
+}
+
 /// Returns the consensus-serialized byte size of `value`.
+///
+/// Discards any [`EncodeError`] returned by `consensus_encode`; use [`try_serialized_size`]
+/// when measuring fallible types.
 pub fn serialized_size<T: Encodable + ?Sized>(value: &T) -> usize {
     let mut counter = ByteCounter(0);
     let _ = value.consensus_encode(&mut counter);

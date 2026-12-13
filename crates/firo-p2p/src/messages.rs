@@ -13,7 +13,7 @@ use firo_evo::{
 };
 use firo_hashes::{BlockHash, Txid, Uint256};
 use firo_primitives::encoding::{
-    CompactSize, Decodable, Encodable, EncodeError, Read, Write, deserialize, serialize,
+    CompactSize, Decodable, Encodable, EncodeError, Read, Write, deserialize, try_serialize,
 };
 use firo_primitives::{Block, BlockHeader, Network, Transaction};
 use sha3::{Digest, Sha3_256};
@@ -1044,27 +1044,27 @@ impl NetworkMessage {
     /// Encodes this message into a framed [`RawMessage`] for `network`.
     pub fn to_raw(&self, network: Network) -> Result<RawMessage, P2pError> {
         let payload = match self {
-            Self::Version(m) => serialize(m),
+            Self::Version(m) => try_serialize(m)?,
             Self::Verack | Self::SendAddrV2 | Self::GetAddr | Self::MemPool | Self::SendHeaders => {
                 Vec::new()
             }
             Self::Addr(addrs) => encode_bounded_vec(addrs)?,
             Self::AddrV2(addrs) => encode_bounded_vec(addrs)?,
             Self::Inv(v) | Self::GetData(v) | Self::NotFound(v) => encode_bounded_vec(v)?,
-            Self::GetBlocks(m) | Self::GetHeaders(m) => serialize(m),
+            Self::GetBlocks(m) | Self::GetHeaders(m) => try_serialize(m)?,
             Self::Headers(m) => m.encode_payload()?,
-            Self::Tx(tx) | Self::DandelionTx(tx) => serialize(tx),
-            Self::Block(block) => serialize(block),
-            Self::Ping(n) | Self::Pong(n) | Self::FeeFilter(n) => serialize(n),
-            Self::SendCmpct(m) => serialize(m),
-            Self::Reject(m) => serialize(m),
-            Self::GetMnListDiff(m) => serialize(m),
-            Self::MnListDiff(m) => serialize(m),
-            Self::QuorumFinalCommitment(m) => serialize(m),
-            Self::ChainLockSig(m) => serialize(m),
-            Self::InstantSendLock(m) => serialize(m),
-            Self::MnAuth(m) => serialize(m),
-            Self::QSendRecSigs(b) => serialize(b),
+            Self::Tx(tx) | Self::DandelionTx(tx) => try_serialize(tx)?,
+            Self::Block(block) => try_serialize(block)?,
+            Self::Ping(n) | Self::Pong(n) | Self::FeeFilter(n) => try_serialize(n)?,
+            Self::SendCmpct(m) => try_serialize(m)?,
+            Self::Reject(m) => try_serialize(m)?,
+            Self::GetMnListDiff(m) => try_serialize(m)?,
+            Self::MnListDiff(m) => try_serialize(m)?,
+            Self::QuorumFinalCommitment(m) => try_serialize(m)?,
+            Self::ChainLockSig(m) => try_serialize(m)?,
+            Self::InstantSendLock(m) => try_serialize(m)?,
+            Self::MnAuth(m) => try_serialize(m)?,
+            Self::QSendRecSigs(b) => try_serialize(b)?,
             Self::Unknown { payload, .. } => payload.clone(),
         };
         Ok(RawMessage::new(network.magic(), self.command(), payload))
