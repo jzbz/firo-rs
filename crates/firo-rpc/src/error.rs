@@ -45,6 +45,18 @@ pub enum RpcError {
     },
     /// Caller supplied an invalid RPC argument before sending the request.
     InvalidParameter(String),
+    /// HTTP response body exceeded the configured maximum byte limit.
+    ResponseTooLarge {
+        /// Configured byte limit that was exceeded.
+        limit: usize,
+    },
+    /// JSON-RPC response `id` did not match the request `id` (or was duplicated in a batch).
+    ResponseIdMismatch {
+        /// Expected request ID (or batch base ID).
+        expected: u64,
+        /// Received response ID, if present.
+        got: Option<u64>,
+    },
 }
 
 impl fmt::Display for RpcError {
@@ -68,6 +80,18 @@ impl fmt::Display for RpcError {
                 )
             }
             Self::InvalidParameter(msg) => write!(f, "invalid RPC parameter: {msg}"),
+            Self::ResponseTooLarge { limit } => {
+                write!(
+                    f,
+                    "HTTP RPC response exceeded maximum size of {limit} bytes"
+                )
+            }
+            Self::ResponseIdMismatch { expected, got } => {
+                write!(
+                    f,
+                    "JSON-RPC response id mismatch: expected {expected}, got {got:?}"
+                )
+            }
         }
     }
 }

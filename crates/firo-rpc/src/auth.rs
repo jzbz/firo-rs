@@ -1,5 +1,6 @@
 //! Authentication mechanisms for `firod` JSON-RPC connections.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
@@ -9,7 +10,7 @@ use firo_primitives::Network;
 use crate::error::RpcError;
 
 /// Authentication credentials for a `firod` JSON-RPC endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RpcAuth {
     /// No `Authorization` header (e.g. behind a reverse proxy or unauthenticated mock).
     None,
@@ -25,6 +26,20 @@ pub enum RpcAuth {
     /// The file is read on each request so daemon restarts that regenerate `.cookie` work
     /// seamlessly without recreating the client.
     CookieFile(PathBuf),
+}
+
+impl fmt::Debug for RpcAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("RpcAuth::None"),
+            Self::UserPass { username, .. } => f
+                .debug_struct("RpcAuth::UserPass")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::CookieFile(path) => f.debug_tuple("RpcAuth::CookieFile").field(path).finish(),
+        }
+    }
 }
 
 impl RpcAuth {

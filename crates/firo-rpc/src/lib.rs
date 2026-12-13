@@ -413,4 +413,42 @@ mod tests {
             RpcError::ConsensusDecode(firo_primitives::EncodeError::TrailingBytes(2))
         ));
     }
+
+    #[tokio::test]
+    async fn rpc_auth_redacts_debug_and_client_validates_ids_and_redirects() {
+        let auth = RpcAuth::user_pass("firouser", "super-secret-rpc-pw");
+        let dbg = format!("{auth:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret-rpc-pw"));
+
+        let expected_hdr = auth.authorization_header().unwrap().unwrap();
+        let expected_hdr_static: &'static str = Box::leak(expected_hdr.into_boxed_str());
+
+        // Mock server returning a mismatched JSON-RPC response id for "wrongid" and HTTP 302 for "redir".
+        let url = spawn_mock_server(expected_hdr_static, move |req| {
+            let method = req["method"].as_str().unwrap_or("");
+            match method {
+                "wrongid" => (200, json!({"id": 999_999, "result": "ok", "error": null})),
+                "redir" => (302, json!({"id": 1, "result": null, "error": null})),
+                _ => (200, json!({"id": req["id"], "result": 1, "error": null})),
+            }
+        })
+        .await;
+
+        let client = FiroRpcClient::new(url, auth).unwrap();
+        let client_dbg = format!("{client:?}");
+        assert!(!client_dbg.contains("super-secret-rpc-pw"));
+
+        assert!(matches!(
+            client.call_raw("wrongid", &[]).await,
+            Err(RpcError::ResponseIdMismatch {
+                got: Some(999_999),
+                ..
+            })
+        ));
+        assert!(matches!(
+            client.call_raw("redir", &[]).await,
+            Err(RpcError::HttpStatus { status: 302, .. })
+        ));
+    }
 }

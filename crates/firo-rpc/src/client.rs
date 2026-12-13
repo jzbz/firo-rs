@@ -47,6 +47,54 @@ struct JsonRpcResponse {
     error: Option<JsonRpcErrorObj>,
 }
 
+/// Maximum HTTP response body size buffered by [`FiroRpcClient`] (128 MiB, sufficient
+/// for hex-encoded 32 MiB blocks plus JSON overhead).
+pub const MAX_RPC_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum HTTP error body preview stored in [`RpcError::HttpStatus`].
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 4 * 1024;
+
+fn truncate_error_body(body: &str) -> String {
+    if body.len() <= MAX_HTTP_ERROR_BODY_BYTES {
+        return body.to_string();
+    }
+    let mut end = MAX_HTTP_ERROR_BODY_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &body[..end])
+}
+
+async fn read_bounded_text(mut resp: reqwest::Response, limit: usize) -> Result<String, RpcError> {
+    if let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(RpcError::ResponseTooLarge { limit });
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > limit {
+            return Err(RpcError::ResponseTooLarge { limit });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn attach_auth_header(
+    req: reqwest::RequestBuilder,
+    auth: &RpcAuth,
+) -> Result<reqwest::RequestBuilder, RpcError> {
+    if let Some(auth_hdr) = auth.authorization_header()? {
+        let mut val = reqwest::header::HeaderValue::from_str(&auth_hdr).map_err(|_| {
+            RpcError::InvalidParameter("invalid Authorization header value".to_string())
+        })?;
+        val.set_sensitive(true);
+        Ok(req.header(reqwest::header::AUTHORIZATION, val))
+    } else {
+        Ok(req)
+    }
+}
+
 /// Asynchronous JSON-RPC client for communicating with a `firod` node.
 #[derive(Debug)]
 pub struct FiroRpcClient {
@@ -63,12 +111,18 @@ impl FiroRpcClient {
     }
 
     /// Creates a new client targeting `url` with a custom HTTP request timeout.
+    ///
+    /// Automatic HTTP redirects are disabled so RPC credentials are never forwarded to
+    /// third-party targets.
     pub fn with_timeout(
         url: impl Into<String>,
         auth: RpcAuth,
         timeout: Duration,
     ) -> Result<Self, RpcError> {
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self {
             http,
             url: url.into(),
@@ -77,10 +131,21 @@ impl FiroRpcClient {
         })
     }
 
-    /// Creates a client pointing at `http://127.0.0.1:<default_rpc_port>` for `network`.
+    /// Creates a client pointing at `http://127.0.0.1:<default_rpc_port>` for `network`,
+    /// bypassing ambient HTTP proxy environment variables and disabling redirects.
     pub fn for_local_network(network: Network, auth: RpcAuth) -> Result<Self, RpcError> {
         let url = format!("http://127.0.0.1:{}", network.default_rpc_port());
-        Self::new(url, auth)
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()?;
+        Ok(Self {
+            http,
+            url,
+            auth,
+            next_id: AtomicU64::new(1),
+        })
     }
 
     /// Returns the configured endpoint URL.
@@ -99,14 +164,11 @@ impl FiroRpcClient {
             params,
         };
 
-        let mut req = self.http.post(&self.url).json(&body);
-        if let Some(auth_hdr) = self.auth.authorization_header()? {
-            req = req.header(reqwest::header::AUTHORIZATION, auth_hdr);
-        }
+        let req = attach_auth_header(self.http.post(&self.url).json(&body), &self.auth)?;
 
         let resp = req.send().await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = read_bounded_text(resp, MAX_RPC_RESPONSE_BYTES).await?;
 
         // Bitcoin/Firo Core returns HTTP 500 with a JSON-RPC error payload on RPC errors;
         // try decoding JSON first so structured error codes/messages are preserved.
@@ -119,11 +181,17 @@ impl FiroRpcClient {
                     });
                 }
                 if status.is_success() {
+                    if parsed.id != Some(id) {
+                        return Err(RpcError::ResponseIdMismatch {
+                            expected: id,
+                            got: parsed.id,
+                        });
+                    }
                     parsed.result.ok_or(RpcError::MissingResult)
                 } else {
                     Err(RpcError::HttpStatus {
                         status: status.as_u16(),
-                        body: text,
+                        body: truncate_error_body(&text),
                     })
                 }
             }
@@ -133,7 +201,7 @@ impl FiroRpcClient {
                 } else {
                     Err(RpcError::HttpStatus {
                         status: status.as_u16(),
-                        body: text,
+                        body: truncate_error_body(&text),
                     })
                 }
             }
@@ -162,6 +230,7 @@ impl FiroRpcClient {
         let base_id = self
             .next_id
             .fetch_add(requests.len() as u64, Ordering::Relaxed);
+        let max_id = base_id.saturating_add(requests.len() as u64);
         let wire_reqs: Vec<JsonRpcRequest<'_>> = requests
             .iter()
             .enumerate()
@@ -173,18 +242,15 @@ impl FiroRpcClient {
             })
             .collect();
 
-        let mut req = self.http.post(&self.url).json(&wire_reqs);
-        if let Some(auth_hdr) = self.auth.authorization_header()? {
-            req = req.header(reqwest::header::AUTHORIZATION, auth_hdr);
-        }
+        let req = attach_auth_header(self.http.post(&self.url).json(&wire_reqs), &self.auth)?;
 
         let resp = req.send().await?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = read_bounded_text(resp, MAX_RPC_RESPONSE_BYTES).await?;
         if !status.is_success() {
             return Err(RpcError::HttpStatus {
                 status: status.as_u16(),
-                body: text,
+                body: truncate_error_body(&text),
             });
         }
 
@@ -200,8 +266,17 @@ impl FiroRpcClient {
             HashMap::with_capacity(responses.len());
         for r in responses {
             let Some(id) = r.id else {
-                return Err(RpcError::MissingResult);
+                return Err(RpcError::ResponseIdMismatch {
+                    expected: base_id,
+                    got: None,
+                });
             };
+            if id < base_id || id >= max_id {
+                return Err(RpcError::ResponseIdMismatch {
+                    expected: base_id,
+                    got: Some(id),
+                });
+            }
             let entry = if let Some(err) = r.error {
                 Err(RpcError::Rpc {
                     code: err.code,
@@ -210,7 +285,12 @@ impl FiroRpcClient {
             } else {
                 r.result.ok_or(RpcError::MissingResult)
             };
-            by_id.insert(id, entry);
+            if by_id.insert(id, entry).is_some() {
+                return Err(RpcError::ResponseIdMismatch {
+                    expected: base_id,
+                    got: Some(id),
+                });
+            }
         }
 
         let mut ordered = Vec::with_capacity(requests.len());
