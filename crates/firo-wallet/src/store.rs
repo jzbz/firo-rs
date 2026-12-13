@@ -389,7 +389,9 @@ impl WalletStore for MemoryStore {
         if d == crate::keys::SPARK_CHANGE_DIVERSIFIER {
             d += 1;
         }
-        self.snapshot.next_spark_diversifier = d + 1;
+        self.snapshot.next_spark_diversifier = d
+            .checked_add(1)
+            .ok_or_else(|| WalletError::Storage("Spark diversifier overflow".to_string()))?;
         Ok(d)
     }
 
@@ -477,6 +479,9 @@ impl WalletStore for MemoryStore {
         tag_bytes: &[u8],
         spent_height: Option<u32>,
     ) -> Result<bool, WalletError> {
+        if tag_bytes.is_empty() {
+            return Ok(false);
+        }
         let mut found = false;
         for coin in self.snapshot.spark_coins.values_mut() {
             if coin.tag_bytes == tag_bytes {
@@ -1167,5 +1172,22 @@ mod tests {
         let report_99 = store.revert_to_height(99).unwrap();
         assert_eq!(report_99.transparent_removed, 1);
         assert_eq!(report_99.spark_removed, 1);
+    }
+
+    #[test]
+    fn diversifier_overflow_is_checked_and_empty_tag_does_not_spend_incoming_coins() {
+        let mut store = MemoryStore::from_snapshot(WalletSnapshot {
+            next_spark_diversifier: u64::MAX,
+            ..WalletSnapshot::default()
+        });
+        assert!(store.next_spark_diversifier().is_err());
+
+        // Incoming-only watch wallet stores coins with empty tag_bytes.
+        let mut incoming_coin = sample_spark_coin(Some(10));
+        incoming_coin.tag_bytes = Vec::new();
+        store.upsert_spark_coin(incoming_coin).unwrap();
+
+        assert!(!store.mark_spark_tag_spent(&[], Some(11)).unwrap());
+        assert!(!store.all_spark_coins()[0].spent);
     }
 }
