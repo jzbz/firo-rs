@@ -427,7 +427,8 @@ mod tests {
         std::fs::write(&path, &tampered).unwrap();
         assert!(EncryptedFileStore::open(&path, b"strong-passphrase").is_err());
 
-        // Tampered KDF iteration header (bound as AAD) must also fail.
+        // Tampered KDF iteration header must fail decryption (changes both derived key and AAD;
+        // same-key AAD isolation is tested directly in `store::tests`).
         let mut tampered_hdr = disk_bytes;
         tampered_hdr[8] ^= 0x01;
         std::fs::write(&path, &tampered_hdr).unwrap();

@@ -1261,4 +1261,64 @@ mod tests {
         assert_eq!(rep.spark_removed, 1);
         assert!(!reloaded.mark_spark_tag_spent(&tag, Some(30)).unwrap());
     }
+
+    #[test]
+    fn encrypted_file_store_header_bound_as_aad_with_same_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "firo-rs-wallet-aad-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("wallet.enc");
+        let passphrase = b"aad-isolation-passphrase";
+
+        let mut store = EncryptedFileStore::open_with_iterations(&path, passphrase, 4).unwrap();
+        store.set_synced_height(42).unwrap();
+
+        let blob = std::fs::read(&path).unwrap();
+        let header = &blob[0..ENCRYPTED_STORE_HEADER_LEN];
+        let kdf_iterations = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        let salt = &header[12..28];
+        let nonce = Nonce::from(<[u8; 12]>::try_from(&header[28..40]).unwrap());
+        let ciphertext = &blob[ENCRYPTED_STORE_HEADER_LEN..];
+
+        // Derive the exact same key from the untampered header and verify decryption succeeds.
+        let key = pbkdf2_hmac_sha512_32(passphrase, salt, kdf_iterations);
+        let cipher = ChaCha20Poly1305::new(&Key::from(key.0));
+        assert!(
+            cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: header,
+                    },
+                )
+                .is_ok()
+        );
+
+        // Mutating any header byte in AAD alone (with the exact same key, nonce, and ciphertext)
+        // must fail ChaCha20-Poly1305 authentication.
+        for &offset in &[0usize, 8, 12, 28] {
+            let mut bad_aad = header.to_vec();
+            bad_aad[offset] ^= 0x01;
+            assert!(
+                cipher
+                    .decrypt(
+                        &nonce,
+                        Payload {
+                            msg: ciphertext,
+                            aad: &bad_aad,
+                        },
+                    )
+                    .is_err(),
+                "mutating AAD byte {offset} should fail AEAD authentication"
+            );
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

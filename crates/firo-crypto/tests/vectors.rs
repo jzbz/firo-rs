@@ -429,9 +429,8 @@ fn tampered_ecdsa_and_bls_signatures_fail_verification() {
     let mut bad_der = sig.to_der();
     let last = bad_der.len() - 1;
     bad_der[last] ^= 0x01;
-    if let Ok(bad_sig) = EcdsaSignature::from_der(&bad_der) {
-        assert!(pk.verify_digest(&digest, &bad_sig).is_err());
-    }
+    let bad_sig = EcdsaSignature::from_der(&bad_der).expect("flipped DER remains valid DER");
+    assert!(pk.verify_digest(&digest, &bad_sig).is_err());
 
     let bsk = BlsSecretKey::from_bytes_mod_order([0x33; 32]).unwrap();
     let bpk = bsk.public_key();
