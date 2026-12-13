@@ -368,4 +368,25 @@ mod tests {
 
         server_task.await.unwrap();
     }
+
+    #[test]
+    fn truncated_inv_and_headers_fail_without_oversized_preallocation() {
+        // 3-byte inv payload claiming 50_000 entries (0xfd 0x50 0xc3).
+        let inv_raw = RawMessage::new(Network::Mainnet.magic(), "inv", vec![0xfd, 0x50, 0xc3]);
+        assert!(matches!(
+            NetworkMessage::from_raw(&inv_raw, Network::Mainnet),
+            Err(P2pError::Encode(
+                firo_primitives::EncodeError::UnexpectedEof
+            ))
+        ));
+
+        // 3-byte headers payload claiming 2_000 entries (0xfd 0xd0 0x07).
+        let hdr_raw = RawMessage::new(Network::Mainnet.magic(), "headers", vec![0xfd, 0xd0, 0x07]);
+        assert!(matches!(
+            NetworkMessage::from_raw(&hdr_raw, Network::Mainnet),
+            Err(P2pError::Encode(
+                firo_primitives::EncodeError::UnexpectedEof
+            ))
+        ));
+    }
 }

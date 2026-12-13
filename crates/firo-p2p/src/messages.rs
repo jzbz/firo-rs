@@ -780,7 +780,7 @@ impl HeadersMessage {
         if count > MAX_HEADERS_RESULTS {
             return Err(EncodeError::OversizedVector { len: count as u64 });
         }
-        let mut headers = Vec::with_capacity(count);
+        let mut headers = Vec::with_capacity(count.min(bytes.len()).min(1024));
         for _ in 0..count {
             let header = BlockHeader::decode_for_network(&mut bytes, network, false)?;
             let _tx_count = CompactSize::consensus_decode(&mut bytes)?;
@@ -997,7 +997,7 @@ fn decode_bounded_vec<T: Decodable>(mut bytes: &[u8], max: usize) -> Result<Vec<
     if count > max {
         return Err(EncodeError::OversizedVector { len: count as u64 });
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(bytes.len()).min(1024));
     for _ in 0..count {
         out.push(T::consensus_decode(&mut bytes)?);
     }
