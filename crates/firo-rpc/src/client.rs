@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use firo_hashes::{BlockHash, Txid, Uint256};
-use firo_primitives::encoding::{deserialize, serialize};
+use firo_primitives::encoding::{EncodeError, deserialize, serialize};
 use firo_primitives::{Block, BlockHeader, Network, Transaction};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -264,7 +264,13 @@ impl FiroRpcClient {
             .await?;
         let bytes = decode_hex(&hex_str)?;
         let mut slice = bytes.as_slice();
-        Ok(BlockHeader::decode_for_network(&mut slice, network, false)?)
+        let header = BlockHeader::decode_for_network(&mut slice, network, false)?;
+        if !slice.is_empty() {
+            return Err(RpcError::ConsensusDecode(EncodeError::TrailingBytes(
+                slice.len(),
+            )));
+        }
+        Ok(header)
     }
 
     /// Calls `getblock <hash> 0` and decodes the full consensus [`Block`].
@@ -278,7 +284,13 @@ impl FiroRpcClient {
             .await?;
         let bytes = decode_hex(&hex_str)?;
         let mut slice = bytes.as_slice();
-        Ok(Block::decode_for_network(&mut slice, network)?)
+        let block = Block::decode_for_network(&mut slice, network)?;
+        if !slice.is_empty() {
+            return Err(RpcError::ConsensusDecode(EncodeError::TrailingBytes(
+                slice.len(),
+            )));
+        }
+        Ok(block)
     }
 
     /// Calls `getmempoolinfo`.

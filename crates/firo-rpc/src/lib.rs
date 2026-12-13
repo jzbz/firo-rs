@@ -359,4 +359,58 @@ mod tests {
                 .is_ok()
         );
     }
+
+    #[tokio::test]
+    async fn get_block_and_header_raw_reject_trailing_bytes() {
+        let auth = RpcAuth::user_pass("firouser", "firopass");
+        let expected_hdr = auth.authorization_header().unwrap().unwrap();
+        let expected_hdr_static: &'static str = Box::leak(expected_hdr.into_boxed_str());
+
+        let genesis = Block::genesis(Network::Mainnet);
+        let genesis_hash = genesis.block_hash();
+        let to_hex = |bytes: &[u8]| {
+            bytes.iter().fold(String::new(), |mut acc, b| {
+                use std::fmt::Write;
+                let _ = write!(acc, "{b:02x}");
+                acc
+            })
+        };
+        let block_with_trailing = format!("{}deadbeef", to_hex(&serialize(&genesis)));
+        let header_with_trailing = format!("{}cafe", to_hex(&serialize(&genesis.header)));
+
+        let url = spawn_mock_server(expected_hdr_static, move |req| {
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+            match method {
+                "getblock" => (
+                    200,
+                    json!({"id": id, "result": block_with_trailing, "error": null}),
+                ),
+                "getblockheader" => (
+                    200,
+                    json!({"id": id, "result": header_with_trailing, "error": null}),
+                ),
+                _ => (500, json!({"id": id, "result": null, "error": null})),
+            }
+        })
+        .await;
+
+        let client = FiroRpcClient::new(url, auth).unwrap();
+        let err_block = client
+            .get_block_raw(&genesis_hash, Network::Mainnet)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_block,
+            RpcError::ConsensusDecode(firo_primitives::EncodeError::TrailingBytes(4))
+        ));
+        let err_header = client
+            .get_block_header_raw(&genesis_hash, Network::Mainnet)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_header,
+            RpcError::ConsensusDecode(firo_primitives::EncodeError::TrailingBytes(2))
+        ));
+    }
 }
