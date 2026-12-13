@@ -133,7 +133,7 @@ impl SparkScalar {
 
 impl Zeroize for SparkScalar {
     fn zeroize(&mut self) {
-        self.0 = Scalar::ZERO;
+        self.0.zeroize();
     }
 }
 
