@@ -32,7 +32,7 @@ and Evolution crates. MIT licensed.
 | [`firo-evo`](crates/firo-evo) | Yes | DIP2/DIP3 special transactions (`ProRegTx`, `ProUpServTx`, `ProUpRegTx`, `ProUpRevTx`, `CbTx` v1/v2, `SporkTx`), `ServiceAddr` (`CService`) & canonical `DynBitSet`, Deterministic Masternode Lists (`SimplifiedMnList`, `MnListDiff`), LLMQ `FinalCommitment`, `ChainLockSig` (`CLSIG`), and `InstantSendLock` (`ISLOCK`) |
 | [`firo-p2p`](crates/firo-p2p) | `std` | 24-byte `CMessageHeader` wire framing, Firo protocol messages (`PROTOCOL_VERSION = 90031`, `mnauth` challenge, Dandelion++, `getmnlistd`/`mnlistdiff`, `qfcommit`, `clsig`, `islock`), and async `tokio` TCP `PeerConnection` |
 | [`firo-rpc`](crates/firo-rpc) | `std` | Async `firod` JSON-RPC client with HTTP Basic and `.cookie` authentication, request batching, raw block/tx decoding, and typed methods for blockchain, mining, Evo/LLMQ, Spark, and Spark Names |
-| [`firo-wallet`](crates/firo-wallet) | `std` | Unified BIP44 transparent + Spark HD keyring, pluggable `WalletStore` (`MemoryStore` & atomic `JsonFileStore`), coin selection, transparent P2PKH / Spark Mint / Spark Spend (`V1` & `V2`) builders, block/tx scanner, and the Exchange-address guardrail |
+| [`firo-wallet`](crates/firo-wallet) | `std` | Unified BIP44 transparent + Spark HD keyring, `Wallet` & watch-only `ViewWallet`, pluggable `WalletStore` (`MemoryStore`, atomic `JsonFileStore`, & `EncryptedFileStore`), coin selection, transparent P2PKH / Spark Mint / Spark Spend (`V1` & `V2`) builders, block/tx scanner, and the Exchange-address guardrail |
 | [`firo`](crates/firo) | Optional | Top-level umbrella crate re-exporting every workspace crate behind Cargo feature flags |
 
 ## Scope & Design

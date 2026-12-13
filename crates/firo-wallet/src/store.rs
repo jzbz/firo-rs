@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use firo_hashes::{BlockHash, PubkeyHash, Txid, Uint256};
-use firo_primitives::encoding::{deserialize, serialize};
+use firo_primitives::encoding::serialize;
 use firo_primitives::{Amount, OutPoint, ScriptBuf, TransparentAddress, TransparentAddressKind};
 use firo_spark::{Coin, SparkPoint, SparkScalar};
 use getrandom::SysRng;
@@ -1124,12 +1124,6 @@ impl WalletStore for EncryptedFileStore {
     fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
         self.inner.get_cover_set(cover_set_id)
     }
-}
-
-/// Helper re-export for decoding stored consensus values if needed.
-#[allow(dead_code)]
-pub(crate) fn decode_stored<T: firo_primitives::Decodable>(bytes: &[u8]) -> Result<T, WalletError> {
-    Ok(deserialize(bytes)?)
 }
 
 #[cfg(test)]

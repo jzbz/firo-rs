@@ -3,8 +3,9 @@
 //! Provides:
 //! - [`WalletKeyring`]: BIP39/BIP32/BIP44 (`m/44'/136'/0'/...`) transparent + Firo Core
 //!   compatible Spark spend/view key derivation (`m/44'/<coin>'/0'/6/<ncount>`)
-//! - [`WalletStore`], [`MemoryStore`], and [`JsonFileStore`]: pluggable UTXO, Spark coin,
-//!   and cover-set state persistence
+//! - [`WalletStore`], [`MemoryStore`], [`JsonFileStore`], and [`EncryptedFileStore`]: pluggable
+//!   UTXO, Spark coin, and cover-set state persistence
+//! - [`Wallet`] and watch-only [`ViewWallet`]: full spending wallets and read-only view wallets
 //! - Transparent P2PKH, Spark Mint (`OP_SPARKMINT`), and Spark Spend V1/V2 (`OP_SPARKSPEND`
 //!   + `OP_SPARKSMINT`) transaction builders with the Exchange-address safety guardrail
 //! - Block and transaction scanner that tracks transparent UTXOs, recovers Spark coins, and

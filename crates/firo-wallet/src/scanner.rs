@@ -1,6 +1,5 @@
 //! Blockchain and transaction scanner for transparent UTXOs and Spark privacy coins.
 
-use firo_hashes::PubkeyHash;
 use firo_primitives::encoding::{encode_vec, serialize};
 use firo_primitives::{Block, Opcode, OutPoint, Transaction, TxType};
 use firo_spark::{
@@ -186,24 +185,10 @@ pub fn scan_transaction_view<S: WalletStore>(
 
     // 3. Detect incoming transparent P2PKH (and Exchange-prefixed P2PKH) outputs belonging to us.
     for (vout, out) in tx.outputs.iter().enumerate() {
-        let pkh = out.script_pubkey.p2pkh_pubkey_hash().or_else(|| {
-            // Exchange script: OP_EXCHANGEADDR (0xe0) + 25-byte P2PKH
-            let b = out.script_pubkey.as_bytes();
-            if b.len() == 26
-                && b[0] == Opcode::OP_EXCHANGEADDR.to_u8()
-                && b[1] == Opcode::OP_DUP.to_u8()
-                && b[2] == Opcode::OP_HASH160.to_u8()
-                && b[3] == 20
-                && b[24] == Opcode::OP_EQUALVERIFY.to_u8()
-                && b[25] == Opcode::OP_CHECKSIG.to_u8()
-            {
-                let mut arr = [0u8; 20];
-                arr.copy_from_slice(&b[4..24]);
-                Some(PubkeyHash::from_bytes(arr))
-            } else {
-                None
-            }
-        });
+        let pkh = out
+            .script_pubkey
+            .p2pkh_pubkey_hash()
+            .or_else(|| out.script_pubkey.exchange_pubkey_hash());
 
         if let Some(pkh) = pkh
             && let Some(tracked) = store.find_address_by_pkh(&pkh)
@@ -339,23 +324,10 @@ pub fn scan_block_view<S: WalletStore>(
         }
 
         for (vout, out) in tx.outputs.iter().enumerate() {
-            let pkh = out.script_pubkey.p2pkh_pubkey_hash().or_else(|| {
-                let b = out.script_pubkey.as_bytes();
-                if b.len() == 26
-                    && b[0] == Opcode::OP_EXCHANGEADDR.to_u8()
-                    && b[1] == Opcode::OP_DUP.to_u8()
-                    && b[2] == Opcode::OP_HASH160.to_u8()
-                    && b[3] == 20
-                    && b[24] == Opcode::OP_EQUALVERIFY.to_u8()
-                    && b[25] == Opcode::OP_CHECKSIG.to_u8()
-                {
-                    let mut arr = [0u8; 20];
-                    arr.copy_from_slice(&b[4..24]);
-                    Some(PubkeyHash::from_bytes(arr))
-                } else {
-                    None
-                }
-            });
+            let pkh = out
+                .script_pubkey
+                .p2pkh_pubkey_hash()
+                .or_else(|| out.script_pubkey.exchange_pubkey_hash());
 
             if let Some(pkh) = pkh
                 && let Some(tracked) = store.find_address_by_pkh(&pkh)
