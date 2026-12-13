@@ -230,6 +230,8 @@ impl FeeRate {
         let fee = (self.0 as u128 * bytes as u128) / 1000;
         let fee = if fee == 0 && bytes > 0 && self.0 > 0 {
             self.0
+        } else if fee > u64::MAX as u128 {
+            u64::MAX
         } else {
             fee as u64
         };
@@ -273,6 +275,10 @@ mod tests {
         let rate = FeeRate::from_sat_per_kb(1000);
         assert_eq!(rate.fee_for_bytes(250), Amount::from_sat(250));
         assert_eq!(rate.fee_for_bytes(0), Amount::ZERO);
+        assert_eq!(
+            FeeRate::from_sat_per_kb(u64::MAX).fee_for_bytes(2000),
+            Amount::from_sat(u64::MAX)
+        );
     }
 
     #[test]

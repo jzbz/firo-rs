@@ -436,10 +436,12 @@ pub fn encode_vec<T: Encodable, W: Write + ?Sized>(
     Ok(written)
 }
 
-/// Decodes a `CompactSize`-prefixed vector of `Decodable` items.
+/// Decodes a `CompactSize`-prefixed vector of `Decodable` items, bounding the
+/// backing `Vec<T>` allocation to [`MAX_VEC_SIZE`] bytes.
 pub fn decode_vec<T: Decodable, R: Read + ?Sized>(reader: &mut R) -> Result<Vec<T>, EncodeError> {
     let count = CompactSize::consensus_decode(reader)?.0;
-    if count > MAX_VEC_SIZE as u64 {
+    let max_items = (MAX_VEC_SIZE / core::mem::size_of::<T>().max(1)) as u64;
+    if count > max_items {
         return Err(EncodeError::OversizedVector { len: count });
     }
     let cap = (count as usize).min(1024);
@@ -565,5 +567,19 @@ mod tests {
         let decoded = decode_bytes(&mut reader2).unwrap();
         assert_eq!(decoded, payload);
         assert!(reader2.max_read_len <= 64 * 1024);
+    }
+
+    #[test]
+    fn decode_vec_bounds_total_backing_bytes() {
+        // 32-byte items: max_items = MAX_VEC_SIZE / 32 = 1_048_576.
+        // CompactSize(1_048_577) must be rejected before reading items.
+        let oversized = serialize(&CompactSize((MAX_VEC_SIZE / 32 + 1) as u64));
+        let mut cursor = oversized.as_slice();
+        assert_eq!(
+            decode_vec::<[u8; 32], _>(&mut cursor),
+            Err(EncodeError::OversizedVector {
+                len: (MAX_VEC_SIZE / 32 + 1) as u64
+            })
+        );
     }
 }

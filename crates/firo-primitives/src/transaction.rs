@@ -415,6 +415,9 @@ impl Transaction {
             for input in &mut inputs {
                 input.witness = Witness::consensus_decode(reader)?;
             }
+            if !inputs.iter().any(|i| !i.witness.is_empty()) {
+                return Err(EncodeError::InvalidData("superfluous witness record"));
+            }
         }
         if flags != 0 {
             return Err(EncodeError::UnknownTransactionFlags(flags));
@@ -535,5 +538,29 @@ mod tests {
         // Clearing witness makes txid and wtxid identical.
         tx.inputs[0].witness.0.clear();
         assert_eq!(tx.txid().as_bytes(), tx.wtxid().as_bytes());
+    }
+
+    #[test]
+    fn superfluous_witness_record_is_rejected() {
+        // Version 2, BIP144 marker=0x00, flag=0x01, 1 input, 1 output, 1 empty witness stack, locktime=0.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2i32.to_le_bytes());
+        raw.push(0x00); // marker
+        raw.push(0x01); // flag
+        raw.push(0x01); // 1 input
+        raw.extend_from_slice(&[0x11; 32]); // prev txid
+        raw.extend_from_slice(&0u32.to_le_bytes()); // vout
+        raw.push(0x00); // empty script_sig
+        raw.extend_from_slice(&TxIn::SEQUENCE_FINAL.to_le_bytes());
+        raw.push(0x01); // 1 output
+        raw.extend_from_slice(&1000u64.to_le_bytes());
+        raw.push(0x00); // empty script_pubkey
+        raw.push(0x00); // 0 witness items for input 0 (superfluous!)
+        raw.extend_from_slice(&0u32.to_le_bytes()); // lock_time
+
+        assert!(matches!(
+            deserialize::<Transaction>(&raw),
+            Err(EncodeError::InvalidData(_))
+        ));
     }
 }
