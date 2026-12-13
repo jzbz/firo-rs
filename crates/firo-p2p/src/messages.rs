@@ -397,12 +397,11 @@ impl Decodable for AddrV2Entry {
         let timestamp = u32::consensus_decode(reader)?;
         let services = ServiceFlags(CompactSize::consensus_decode(reader)?.0);
         let network_id = u8::consensus_decode(reader)?;
-        let addr_len = CompactSize::consensus_decode(reader)?.0 as usize;
-        if addr_len > MAX_ADDRV2_LEN {
-            return Err(EncodeError::OversizedVector {
-                len: addr_len as u64,
-            });
+        let raw_addr_len = CompactSize::consensus_decode(reader)?.0;
+        if raw_addr_len > MAX_ADDRV2_LEN as u64 {
+            return Err(EncodeError::OversizedVector { len: raw_addr_len });
         }
+        let addr_len = raw_addr_len as usize;
         let mut raw = vec![0u8; addr_len];
         reader.read_exact(&mut raw)?;
 
@@ -519,10 +518,11 @@ impl Decodable for VersionMessage {
         let sender = TimestampedNetAddr::consensus_decode(reader)?;
         let nonce = u64::consensus_decode(reader)?;
 
-        let ua_len = CompactSize::consensus_decode(reader)?.0 as usize;
-        if ua_len > MAX_SUBVERSION_LENGTH {
-            return Err(EncodeError::OversizedVector { len: ua_len as u64 });
+        let raw_ua_len = CompactSize::consensus_decode(reader)?.0;
+        if raw_ua_len > MAX_SUBVERSION_LENGTH as u64 {
+            return Err(EncodeError::OversizedVector { len: raw_ua_len });
         }
+        let ua_len = raw_ua_len as usize;
         let mut ua_bytes = vec![0u8; ua_len];
         reader.read_exact(&mut ua_bytes)?;
         let user_agent = String::from_utf8_lossy(&ua_bytes).into_owned();
@@ -737,10 +737,11 @@ impl Encodable for BlockLocatorMessage {
 impl Decodable for BlockLocatorMessage {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let version = u32::consensus_decode(reader)?;
-        let count = CompactSize::consensus_decode(reader)?.0 as usize;
-        if count > 101 {
-            return Err(EncodeError::OversizedVector { len: count as u64 });
+        let raw_count = CompactSize::consensus_decode(reader)?.0;
+        if raw_count > 101 {
+            return Err(EncodeError::OversizedVector { len: raw_count });
         }
+        let count = raw_count as usize;
         let mut locator_hashes = Vec::with_capacity(count);
         for _ in 0..count {
             locator_hashes.push(BlockHash::consensus_decode(reader)?);
@@ -776,15 +777,24 @@ impl HeadersMessage {
 
     /// Decodes a `headers` payload using `network`'s MTP / ProgPoW timestamp switch rules.
     pub fn decode_payload(mut bytes: &[u8], network: Network) -> Result<Self, EncodeError> {
-        let count = CompactSize::consensus_decode(&mut bytes)?.0 as usize;
-        if count > MAX_HEADERS_RESULTS {
-            return Err(EncodeError::OversizedVector { len: count as u64 });
+        let raw_count = CompactSize::consensus_decode(&mut bytes)?.0;
+        if raw_count > MAX_HEADERS_RESULTS as u64 {
+            return Err(EncodeError::OversizedVector { len: raw_count });
         }
+        let count = raw_count as usize;
         let mut headers = Vec::with_capacity(count.min(bytes.len()).min(1024));
         for _ in 0..count {
             let header = BlockHeader::decode_for_network(&mut bytes, network, false)?;
-            let _tx_count = CompactSize::consensus_decode(&mut bytes)?;
+            let tx_count = CompactSize::consensus_decode(&mut bytes)?;
+            if tx_count.0 != 0 {
+                return Err(EncodeError::InvalidData(
+                    "non-zero tx_count in headers message",
+                ));
+            }
             headers.push(header);
+        }
+        if !bytes.is_empty() {
+            return Err(EncodeError::TrailingBytes(bytes.len()));
         }
         Ok(Self { headers })
     }
@@ -822,24 +832,24 @@ impl Encodable for RejectMessage {
 
 impl Decodable for RejectMessage {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
-        let msg_len = CompactSize::consensus_decode(reader)?.0 as usize;
-        if msg_len > 64 {
-            return Err(EncodeError::OversizedVector {
-                len: msg_len as u64,
-            });
+        let raw_msg_len = CompactSize::consensus_decode(reader)?.0;
+        if raw_msg_len > 64 {
+            return Err(EncodeError::OversizedVector { len: raw_msg_len });
         }
+        let msg_len = raw_msg_len as usize;
         let mut msg_bytes = vec![0u8; msg_len];
         reader.read_exact(&mut msg_bytes)?;
         let message = String::from_utf8_lossy(&msg_bytes).into_owned();
 
         let code = u8::consensus_decode(reader)?;
 
-        let reason_len = CompactSize::consensus_decode(reader)?.0 as usize;
-        if reason_len > 256 {
+        let raw_reason_len = CompactSize::consensus_decode(reader)?.0;
+        if raw_reason_len > 256 {
             return Err(EncodeError::OversizedVector {
-                len: reason_len as u64,
+                len: raw_reason_len,
             });
         }
+        let reason_len = raw_reason_len as usize;
         let mut reason_bytes = vec![0u8; reason_len];
         reader.read_exact(&mut reason_bytes)?;
         let reason = String::from_utf8_lossy(&reason_bytes).into_owned();
@@ -993,13 +1003,17 @@ fn encode_bounded_vec<T: Encodable>(items: &[T]) -> Result<Vec<u8>, EncodeError>
 }
 
 fn decode_bounded_vec<T: Decodable>(mut bytes: &[u8], max: usize) -> Result<Vec<T>, EncodeError> {
-    let count = CompactSize::consensus_decode(&mut bytes)?.0 as usize;
-    if count > max {
-        return Err(EncodeError::OversizedVector { len: count as u64 });
+    let raw_count = CompactSize::consensus_decode(&mut bytes)?.0;
+    if raw_count > max as u64 {
+        return Err(EncodeError::OversizedVector { len: raw_count });
     }
+    let count = raw_count as usize;
     let mut out = Vec::with_capacity(count.min(bytes.len()).min(1024));
     for _ in 0..count {
         out.push(T::consensus_decode(&mut bytes)?);
+    }
+    if !bytes.is_empty() {
+        return Err(EncodeError::TrailingBytes(bytes.len()));
     }
     Ok(out)
 }
@@ -1075,10 +1089,20 @@ impl NetworkMessage {
         let p = raw.payload.as_slice();
         let msg = match raw.command.as_str() {
             "version" => Self::Version(deserialize(p)?),
-            "verack" => Self::Verack,
+            "verack" => {
+                if !p.is_empty() {
+                    return Err(P2pError::Encode(EncodeError::TrailingBytes(p.len())));
+                }
+                Self::Verack
+            }
             "addr" => Self::Addr(decode_bounded_vec(p, MAX_ADDR_SZ)?),
             "addrv2" => Self::AddrV2(decode_bounded_vec(p, MAX_ADDR_SZ)?),
-            "sendaddrv2" => Self::SendAddrV2,
+            "sendaddrv2" => {
+                if !p.is_empty() {
+                    return Err(P2pError::Encode(EncodeError::TrailingBytes(p.len())));
+                }
+                Self::SendAddrV2
+            }
             "inv" => Self::Inv(decode_bounded_vec(p, MAX_INV_SZ)?),
             "getdata" => Self::GetData(decode_bounded_vec(p, MAX_INV_SZ)?),
             "notfound" => Self::NotFound(decode_bounded_vec(p, MAX_INV_SZ)?),
@@ -1089,13 +1113,32 @@ impl NetworkMessage {
             "dandeliontx" => Self::DandelionTx(deserialize(p)?),
             "block" => {
                 let mut slice = p;
-                Self::Block(Block::decode_for_network(&mut slice, network)?)
+                let block = Block::decode_for_network(&mut slice, network)?;
+                if !slice.is_empty() {
+                    return Err(P2pError::Encode(EncodeError::TrailingBytes(slice.len())));
+                }
+                Self::Block(block)
             }
-            "getaddr" => Self::GetAddr,
-            "mempool" => Self::MemPool,
+            "getaddr" => {
+                if !p.is_empty() {
+                    return Err(P2pError::Encode(EncodeError::TrailingBytes(p.len())));
+                }
+                Self::GetAddr
+            }
+            "mempool" => {
+                if !p.is_empty() {
+                    return Err(P2pError::Encode(EncodeError::TrailingBytes(p.len())));
+                }
+                Self::MemPool
+            }
             "ping" => Self::Ping(deserialize(p)?),
             "pong" => Self::Pong(deserialize(p)?),
-            "sendheaders" => Self::SendHeaders,
+            "sendheaders" => {
+                if !p.is_empty() {
+                    return Err(P2pError::Encode(EncodeError::TrailingBytes(p.len())));
+                }
+                Self::SendHeaders
+            }
             "feefilter" => Self::FeeFilter(deserialize(p)?),
             "sendcmpct" => Self::SendCmpct(deserialize(p)?),
             "reject" => Self::Reject(deserialize(p)?),

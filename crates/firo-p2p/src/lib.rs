@@ -295,12 +295,16 @@ mod tests {
         );
 
         let onion = entries[3].addr.to_tor_v3_hostname().unwrap();
-        assert_eq!(onion.len(), 62);
-        assert!(onion.strip_suffix(".onion").is_some());
+        assert_eq!(
+            onion,
+            "ijbeeqscijbeeqscijbeeqscijbeeqscijbeeqscijbeeqscijbezhid.onion"
+        );
 
         let i2p = entries[4].addr.to_i2p_hostname().unwrap();
-        assert_eq!(i2p.len(), 60); // 52 base32 chars + ".b32.i2p"
-        assert!(i2p.strip_suffix(".b32.i2p").is_some());
+        assert_eq!(
+            i2p,
+            "vkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkvkva.b32.i2p"
+        );
 
         // Invalid length for founding BIP155 network (IPv4 with 3 bytes) must fail cleanly.
         let bad_payload = vec![
@@ -422,5 +426,42 @@ mod tests {
                 _
             )))
         ));
+    }
+
+    #[tokio::test]
+    async fn message_header_trailing_bytes_and_cancel_safe_recv() {
+        use tokio::io::AsyncWriteExt;
+
+        // Non-graphic ASCII commands must be rejected at MessageHeader::new.
+        assert!(MessageHeader::new(Network::Mainnet.magic(), "ver ack", &[]).is_err());
+        assert!(MessageHeader::new(Network::Mainnet.magic(), "ver\0", &[]).is_err());
+
+        // Non-empty payload on empty commands and trailing bytes on inv must fail.
+        let bad_verack = RawMessage::new(Network::Mainnet.magic(), "verack", vec![0x01]);
+        assert!(NetworkMessage::from_raw(&bad_verack, Network::Mainnet).is_err());
+        let bad_inv = RawMessage::new(Network::Mainnet.magic(), "inv", vec![0x00, 0xff]);
+        assert!(NetworkMessage::from_raw(&bad_inv, Network::Mainnet).is_err());
+
+        // Cancel-safe recv: partial frame before timeout must resume cleanly on next recv().
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let msg = NetworkMessage::Ping(0x1234_5678_9abc_def0);
+        let wire = msg.to_raw(Network::Mainnet).unwrap().encode().unwrap();
+
+        let writer = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // Send first 10 bytes (mid-header), wait past client's first timeout, then send rest.
+            s.write_all(&wire[..10]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            s.write_all(&wire[10..]).await.unwrap();
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut peer =
+            PeerConnection::from_stream(stream, Network::Mainnet, Duration::from_millis(30));
+        assert!(matches!(peer.recv().await, Err(P2pError::Timeout)));
+        peer.set_timeout(Duration::from_secs(2));
+        assert_eq!(peer.recv().await.unwrap(), msg);
+        writer.await.unwrap();
     }
 }

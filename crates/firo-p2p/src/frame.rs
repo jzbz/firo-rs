@@ -38,7 +38,10 @@ pub struct MessageHeader {
 impl MessageHeader {
     /// Builds a frame header from network magic, command string, and payload bytes.
     pub fn new(magic: [u8; 4], command: &str, payload: &[u8]) -> Result<Self, P2pError> {
-        if command.is_empty() || command.len() > COMMAND_SIZE || !command.is_ascii() {
+        if command.is_empty()
+            || command.len() > COMMAND_SIZE
+            || !command.bytes().all(|b| b.is_ascii_graphic())
+        {
             return Err(P2pError::InvalidCommand(command.to_string()));
         }
         if payload.len() > MAX_MESSAGE_PAYLOAD {
