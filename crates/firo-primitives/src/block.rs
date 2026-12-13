@@ -466,6 +466,12 @@ mod tests {
         let p = Network::Regtest.params();
         assert_eq!(block.header.merkle_root, p.genesis_merkle_root);
         assert_eq!(block.block_hash(), p.genesis_hash);
+
+        let raw = serialize(&block);
+        let mut cursor = raw.as_slice();
+        let decoded = Block::decode_for_network(&mut cursor, Network::Regtest).unwrap();
+        assert_eq!(cursor, []);
+        assert_eq!(decoded, block);
     }
 
     #[test]

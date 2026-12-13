@@ -19,12 +19,12 @@
 //! assert_eq!(h.as_bytes()[0..4], [0x5d, 0xf6, 0xe0, 0xe2]);
 //!
 //! let genesis: BlockHash =
-//!     "4381deb85b1b2c9843c222944b616d997516dcdd6a964e1eaf0def0830695233"
+//!     "4381deb85b1b2c9843c222944b616d997516dcbd6a964e1eaf0def0830695233"
 //!         .parse()
 //!         .unwrap();
 //! assert_eq!(
 //!     genesis.to_string(),
-//!     "4381deb85b1b2c9843c222944b616d997516dcdd6a964e1eaf0def0830695233"
+//!     "4381deb85b1b2c9843c222944b616d997516dcbd6a964e1eaf0def0830695233"
 //! );
 //! ```
 
@@ -649,7 +649,7 @@ mod tests {
 
     #[test]
     fn hash160_known_vector() {
-        // Hash160 of compressed Bitcoin genesis pubkey / standard vector ("hello")
+        // Hash160 (RIPEMD-160(SHA-256(""))) of empty input
         let h = hash160(b"");
         assert_eq!(h.to_string(), "b472a266d0bd89c13706a4132ccfb16f7c3b9fcb");
         let parsed: Hash160 = h.to_string().parse().unwrap();

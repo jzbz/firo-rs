@@ -168,12 +168,19 @@ impl FromStr for Network {
     type Err = ParseNetworkError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
-            "main" | "mainnet" => Ok(Self::Mainnet),
-            "test" | "testnet" | "testnet3" => Ok(Self::Testnet),
-            "dev" | "devnet" => Ok(Self::Devnet),
-            "regtest" => Ok(Self::Regtest),
-            _ => Err(ParseNetworkError),
+        if s.eq_ignore_ascii_case("main") || s.eq_ignore_ascii_case("mainnet") {
+            Ok(Self::Mainnet)
+        } else if s.eq_ignore_ascii_case("test")
+            || s.eq_ignore_ascii_case("testnet")
+            || s.eq_ignore_ascii_case("testnet3")
+        {
+            Ok(Self::Testnet)
+        } else if s.eq_ignore_ascii_case("dev") || s.eq_ignore_ascii_case("devnet") {
+            Ok(Self::Devnet)
+        } else if s.eq_ignore_ascii_case("regtest") {
+            Ok(Self::Regtest)
+        } else {
+            Err(ParseNetworkError)
         }
     }
 }
