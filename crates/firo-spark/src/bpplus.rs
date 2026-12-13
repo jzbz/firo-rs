@@ -695,8 +695,37 @@ mod tests {
         assert!(bp.verify_single(&cs, &proof, &mut UnwrapErr(SysRng)));
 
         // Tampered commitment fails
-        let mut bad_cs = cs;
+        let mut bad_cs = cs.clone();
         bad_cs[1] += params.g;
         assert!(!bp.verify_single(&bad_cs, &proof, &mut UnwrapErr(SysRng)));
+
+        // Second heterogeneous proof with 1 commitment batched alongside the 3-commitment proof.
+        let v1 = [SparkScalar::from_u64(42)];
+        let r1 = [SparkScalar::random(&mut UnwrapErr(SysRng))];
+        let c1 = [params.g * v1[0] + params.h * r1[0]];
+        let proof1 = bp.prove(&v1, &r1, &c1, &mut UnwrapErr(SysRng)).unwrap();
+
+        assert!(bp.verify_batch(
+            &[&c1[..], &cs[..]],
+            &[&proof1, &proof],
+            &mut UnwrapErr(SysRng),
+        ));
+
+        // 1 valid + 1 tampered proof in batch must fail (both positions).
+        let mut bad_proof1 = proof1.clone();
+        bad_proof1.r1 += SparkScalar::ONE;
+        assert!(!bp.verify_batch(
+            &[&c1[..], &cs[..]],
+            &[&bad_proof1, &proof],
+            &mut UnwrapErr(SysRng),
+        ));
+
+        let mut bad_proof3 = proof.clone();
+        bad_proof3.d1 += SparkScalar::ONE;
+        assert!(!bp.verify_batch(
+            &[&c1[..], &cs[..]],
+            &[&proof1, &bad_proof3],
+            &mut UnwrapErr(SysRng),
+        ));
     }
 }

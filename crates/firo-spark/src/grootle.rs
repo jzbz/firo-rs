@@ -728,5 +728,68 @@ mod tests {
             &proof,
             &mut UnwrapErr(SysRng)
         ));
+
+        // Second proof over a smaller suffix (size = 7) of the same cover set (len = 11),
+        // matching Grootle's `start_idx = set_len - size` alignment.
+        let size2 = 7;
+        let offset = size - size2;
+        let l2 = 3;
+        let s_blind2 = SparkScalar::random(&mut UnwrapErr(SysRng));
+        let v_blind2 = SparkScalar::random(&mut UnwrapErr(SysRng));
+        let s1_2 = s_set[offset + l2] - params.h * s_blind2;
+        let v1_2 = v_set[offset + l2] - params.h * v_blind2;
+        let root2 = b"cover-set-root-suffix-7";
+        let proof2 = grootle
+            .prove(
+                l2,
+                s_blind2,
+                &s_set[offset..],
+                s1_2,
+                v_blind2,
+                &v_set[offset..],
+                v1_2,
+                root2,
+                &mut UnwrapErr(SysRng),
+            )
+            .unwrap();
+
+        // Heterogeneous multi-proof batch verification passes.
+        assert!(grootle.verify_batch(
+            &s_set,
+            &[s1_2, s1],
+            &v_set,
+            &[v1_2, v1],
+            &[root2.as_slice(), root.as_slice()],
+            &[size2, size],
+            &[&proof2, &proof],
+            &mut UnwrapErr(SysRng),
+        ));
+
+        // 1 valid + 1 tampered proof in batch must fail (both positions).
+        let mut bad_proof2 = proof2.clone();
+        bad_proof2.z_s += SparkScalar::ONE;
+        assert!(!grootle.verify_batch(
+            &s_set,
+            &[s1_2, s1],
+            &v_set,
+            &[v1_2, v1],
+            &[root2.as_slice(), root.as_slice()],
+            &[size2, size],
+            &[&bad_proof2, &proof],
+            &mut UnwrapErr(SysRng),
+        ));
+
+        let mut bad_proof1 = proof.clone();
+        bad_proof1.z_v += SparkScalar::ONE;
+        assert!(!grootle.verify_batch(
+            &s_set,
+            &[s1_2, s1],
+            &v_set,
+            &[v1_2, v1],
+            &[root2.as_slice(), root.as_slice()],
+            &[size2, size],
+            &[&proof2, &bad_proof1],
+            &mut UnwrapErr(SysRng),
+        ));
     }
 }
