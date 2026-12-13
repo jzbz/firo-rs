@@ -78,7 +78,7 @@ proptest! {
         bytes in prop::collection::vec(any::<u8>(), 0..512),
         point_bytes in prop::array::uniform32(any::<u8>()),
         oddness in any::<u8>(),
-        infinity in any::<u8>(),
+        infinity in prop_oneof![9 => Just(0u8), 1 => any::<u8>()],
     ) {
         let mut arr = [0u8; GROUP_ELEMENT_LEN];
         arr[..32].copy_from_slice(&point_bytes);
@@ -121,6 +121,48 @@ proptest! {
         if let Ok((raw, _)) = RawMessage::decode(&bytes, network.magic()) {
             let _ = NetworkMessage::from_raw(&raw, network);
         }
+    }
+
+    #[test]
+    fn p2p_from_raw_never_panics_for_all_commands(
+        cmd_idx in 0usize..30,
+        payload in prop::collection::vec(any::<u8>(), 0..512),
+        network in arb_network(),
+    ) {
+        const COMMANDS: [&str; 30] = [
+            "version",
+            "verack",
+            "addr",
+            "addrv2",
+            "sendaddrv2",
+            "inv",
+            "getdata",
+            "notfound",
+            "getblocks",
+            "getheaders",
+            "headers",
+            "tx",
+            "dandeliontx",
+            "block",
+            "ping",
+            "pong",
+            "feefilter",
+            "sendcmpct",
+            "reject",
+            "getmnlistd",
+            "mnlistdiff",
+            "qfcommit",
+            "clsig",
+            "islock",
+            "mnauth",
+            "qsendrecsigs",
+            "getaddr",
+            "mempool",
+            "sendheaders",
+            "unknowncmd",
+        ];
+        let raw = RawMessage::new(network.magic(), COMMANDS[cmd_idx], payload);
+        let _ = NetworkMessage::from_raw(&raw, network);
     }
 
     // -------------------------------------------------------------------------
