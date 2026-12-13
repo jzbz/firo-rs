@@ -80,9 +80,10 @@ impl BlsSecretKey {
     /// Creates a secret key from a non-zero `Fr` scalar.
     fn from_scalar(scalar: Fr) -> Self {
         let mut out = [0u8; 32];
-        let be = scalar.into_bigint().to_bytes_be();
+        let mut be = scalar.into_bigint().to_bytes_be();
         let start = 32 - be.len();
         out[start..].copy_from_slice(&be);
+        be.zeroize();
         Self { bytes: out }
     }
 
@@ -390,11 +391,15 @@ fn lagrange_coefficients(ids: &[[u8; BLS_ID_SIZE]]) -> Result<Vec<Fr>, CryptoErr
 fn fr_from_be_strict(bytes: &[u8; 32]) -> Result<Fr, CryptoError> {
     let mut le = *bytes;
     le.reverse();
-    let bigint = <Fr as PrimeField>::BigInt::from_bits_le(
-        &le.iter()
-            .flat_map(|b| (0..8).map(move |i| (b >> i) & 1 == 1))
-            .collect::<Vec<bool>>(),
-    );
+    let mut bits = [false; 256];
+    for (byte_idx, &b) in le.iter().enumerate() {
+        for bit in 0..8 {
+            bits[byte_idx * 8 + bit] = (b >> bit) & 1 == 1;
+        }
+    }
+    let bigint = <Fr as PrimeField>::BigInt::from_bits_le(&bits);
+    bits.zeroize();
+    le.zeroize();
     Fr::from_bigint(bigint).ok_or(CryptoError::InvalidBls(
         "scalar >= BLS12-381 subgroup order",
     ))
