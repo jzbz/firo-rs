@@ -43,6 +43,8 @@ pub enum RpcError {
         /// Number of responses returned.
         got: usize,
     },
+    /// Caller supplied an invalid RPC argument before sending the request.
+    InvalidParameter(String),
 }
 
 impl fmt::Display for RpcError {
@@ -65,6 +67,7 @@ impl fmt::Display for RpcError {
                     "JSON-RPC batch length mismatch: expected {expected}, got {got}"
                 )
             }
+            Self::InvalidParameter(msg) => write!(f, "invalid RPC parameter: {msg}"),
         }
     }
 }

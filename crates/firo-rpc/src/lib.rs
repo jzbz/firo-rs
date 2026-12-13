@@ -283,4 +283,80 @@ mod tests {
         let _ = std::fs::remove_file(&cookie_path);
         let _ = std::fs::remove_dir(&dir);
     }
+
+    #[tokio::test]
+    async fn mint_and_spend_spark_reject_duplicate_addresses_and_invalid_amounts() {
+        let auth = RpcAuth::user_pass("firouser", "firopass");
+        let expected_hdr = auth.authorization_header().unwrap().unwrap();
+        let expected_hdr_static: &'static str = Box::leak(expected_hdr.into_boxed_str());
+
+        let url = spawn_mock_server(expected_hdr_static, move |req| {
+            let id = req["id"].as_u64().unwrap();
+            (200, json!({"id": id, "result": "ok", "error": null}))
+        })
+        .await;
+        let client = FiroRpcClient::new(url, auth).unwrap();
+
+        // Duplicate address in mint_spark must be rejected before RPC send.
+        let err = client
+            .mint_spark(&[("sm1alice", 1.0), ("sm1alice", 2.0)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::InvalidParameter(_)),
+            "expected InvalidParameter for duplicate mint_spark address, got {err:?}"
+        );
+
+        // Non-finite / non-positive amounts in mint_spark must be rejected.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let err = client.mint_spark(&[("sm1alice", bad)]).await.unwrap_err();
+            assert!(
+                matches!(err, RpcError::InvalidParameter(_)),
+                "expected InvalidParameter for mint_spark amount {bad}, got {err:?}"
+            );
+        }
+
+        let recipient = |addr: &str, amount: f64| SparkSpendRecipient {
+            address: addr.to_string(),
+            amount,
+            memo: None,
+            subtract_fee_from_amount: None,
+        };
+
+        // Duplicate address in spend_spark must be rejected.
+        let err = client
+            .spend_spark(&[recipient("sm1bob", 1.0), recipient("sm1bob", 2.0)])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RpcError::InvalidParameter(_)),
+            "expected InvalidParameter for duplicate spend_spark address, got {err:?}"
+        );
+
+        // Non-finite / non-positive amounts in spend_spark must be rejected.
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -0.5] {
+            let err = client
+                .spend_spark(&[recipient("sm1bob", bad)])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, RpcError::InvalidParameter(_)),
+                "expected InvalidParameter for spend_spark amount {bad}, got {err:?}"
+            );
+        }
+
+        // Valid distinct positive outputs still succeed.
+        assert!(
+            client
+                .mint_spark(&[("sm1alice", 1.0), ("sm1bob", 2.0)])
+                .await
+                .is_ok()
+        );
+        assert!(
+            client
+                .spend_spark(&[recipient("sm1alice", 1.0), recipient("sm1bob", 2.0)])
+                .await
+                .is_ok()
+        );
+    }
 }

@@ -551,8 +551,17 @@ impl FiroRpcClient {
     /// Calls `mintspark` with a map of `{ spark_address: amount_firo }`.
     pub async fn mint_spark(&self, outputs: &[(&str, f64)]) -> Result<Value, RpcError> {
         let mut map = serde_json::Map::with_capacity(outputs.len());
-        for (addr, amount) in outputs {
-            map.insert((*addr).to_string(), json!(amount));
+        for &(addr, amount) in outputs {
+            if !amount.is_finite() || amount <= 0.0 {
+                return Err(RpcError::InvalidParameter(format!(
+                    "mint_spark amount for {addr} must be finite and positive, got {amount}"
+                )));
+            }
+            if map.insert(addr.to_string(), json!(amount)).is_some() {
+                return Err(RpcError::InvalidParameter(format!(
+                    "duplicate destination address in mint_spark: {addr}"
+                )));
+            }
         }
         self.call_raw("mintspark", &[Value::Object(map)]).await
     }
@@ -562,6 +571,12 @@ impl FiroRpcClient {
     pub async fn spend_spark(&self, recipients: &[SparkSpendRecipient]) -> Result<Value, RpcError> {
         let mut map = serde_json::Map::with_capacity(recipients.len());
         for r in recipients {
+            if !r.amount.is_finite() || r.amount <= 0.0 {
+                return Err(RpcError::InvalidParameter(format!(
+                    "spend_spark amount for {} must be finite and positive, got {}",
+                    r.address, r.amount
+                )));
+            }
             let mut entry = serde_json::Map::new();
             entry.insert("amount".to_string(), json!(r.amount));
             if let Some(memo) = &r.memo {
@@ -570,7 +585,15 @@ impl FiroRpcClient {
             if let Some(sub) = r.subtract_fee_from_amount {
                 entry.insert("subtractFeeFromAmount".to_string(), json!(sub));
             }
-            map.insert(r.address.clone(), Value::Object(entry));
+            if map
+                .insert(r.address.clone(), Value::Object(entry))
+                .is_some()
+            {
+                return Err(RpcError::InvalidParameter(format!(
+                    "duplicate destination address in spend_spark: {}",
+                    r.address
+                )));
+            }
         }
         self.call_raw("spendspark", &[Value::Object(map)]).await
     }
