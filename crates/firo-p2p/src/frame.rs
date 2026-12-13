@@ -204,6 +204,7 @@ impl RawMessage {
         reader: &mut R,
         expected_magic: [u8; 4],
     ) -> Result<Self, P2pError> {
+        const CHUNK_SIZE: usize = 64 * 1024;
         let mut hdr_bytes = [0u8; MESSAGE_HEADER_SIZE];
         reader.read_exact(&mut hdr_bytes).await?;
         let header = MessageHeader::from_bytes(&hdr_bytes);
@@ -221,9 +222,14 @@ impl RawMessage {
                 max: MAX_MESSAGE_PAYLOAD,
             });
         }
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            reader.read_exact(&mut payload).await?;
+        let mut payload = Vec::with_capacity(len.min(CHUNK_SIZE));
+        while payload.len() < len {
+            let step = (len - payload.len()).min(CHUNK_SIZE);
+            let old_len = payload.len();
+            payload.resize(old_len + step, 0);
+            reader
+                .read_exact(&mut payload[old_len..old_len + step])
+                .await?;
         }
         let expected_checksum = payload_checksum(&payload);
         if header.checksum != expected_checksum {
@@ -237,5 +243,67 @@ impl RawMessage {
             command,
             payload,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::ReadBuf;
+
+    use super::*;
+
+    struct TrackingAsyncReader<'a> {
+        inner: &'a [u8],
+        max_read_len: usize,
+    }
+
+    impl AsyncRead for TrackingAsyncReader<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.max_read_len = self.max_read_len.max(buf.remaining());
+            let take = self.inner.len().min(buf.remaining());
+            buf.put_slice(&self.inner[..take]);
+            self.inner = &self.inner[take..];
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn read_from_chunks_reads_without_upfront_32mib_allocation() {
+        let magic = [0xe3, 0xd9, 0xfe, 0xf1];
+        let mut hdr = [0u8; MESSAGE_HEADER_SIZE];
+        hdr[0..4].copy_from_slice(&magic);
+        hdr[4..8].copy_from_slice(b"ping");
+        hdr[16..20].copy_from_slice(&(MAX_MESSAGE_PAYLOAD as u32).to_le_bytes());
+
+        let mut reader = TrackingAsyncReader {
+            inner: &hdr,
+            max_read_len: 0,
+        };
+        let err = RawMessage::read_from(&mut reader, magic).await.unwrap_err();
+        assert!(matches!(err, P2pError::Io(_)));
+        assert!(
+            reader.max_read_len <= 64 * 1024,
+            "RawMessage::read_from requested {} bytes upfront (expected <= 65536)",
+            reader.max_read_len
+        );
+
+        // Multi-chunk (> 64 KiB) valid message round-trips cleanly.
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let raw = RawMessage::new(magic, "tx", payload.clone());
+        let wire = raw.encode().unwrap();
+        let mut reader2 = TrackingAsyncReader {
+            inner: &wire,
+            max_read_len: 0,
+        };
+        let decoded = RawMessage::read_from(&mut reader2, magic).await.unwrap();
+        assert_eq!(decoded.payload, payload);
+        assert!(reader2.max_read_len <= 64 * 1024);
     }
 }
