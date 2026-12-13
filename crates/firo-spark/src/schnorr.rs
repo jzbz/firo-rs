@@ -85,7 +85,17 @@ impl Schnorr {
                 return Err(SparkError::InvalidProof("invalid Schnorr witness"));
             }
         }
+        self.prove_prechecked(ys, y_points, rng)
+    }
 
+    /// Proves knowledge of `ys[i]` assuming the caller already constructed `y_points[i] = self.g * ys[i]`.
+    pub(crate) fn prove_prechecked(
+        &self,
+        ys: &[SparkScalar],
+        y_points: &[SparkPoint],
+        rng: &mut impl CryptoRng,
+    ) -> Result<SchnorrProof, SparkError> {
+        debug_assert_eq!(ys.len(), y_points.len());
         let mut r = SparkScalar::random(rng);
         let a = self.g * r;
         let c = self.challenge(y_points, a);

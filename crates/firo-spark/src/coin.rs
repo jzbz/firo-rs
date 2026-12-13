@@ -236,20 +236,48 @@ impl Coin {
         memo: &str,
         serial_context: Vec<u8>,
     ) -> Result<Self, SparkError> {
+        let (coin, mut hv, _) = Self::new_with_value_blind(
+            params,
+            coin_type,
+            nonce_k,
+            address,
+            v,
+            memo,
+            serial_context,
+        )?;
+        hv.zeroize();
+        Ok(coin)
+    }
+
+    /// Constructs a new Spark [`Coin`] and returns `(coin, hash_val(nonce_k), params.h * hash_val(nonce_k))`
+    /// so callers such as [`MintTransaction`](crate::MintTransaction) do not recompute `hash_val`
+    /// or `params.h * hash_val(nonce_k)`.
+    pub(crate) fn new_with_value_blind(
+        params: &Params,
+        coin_type: CoinType,
+        nonce_k: SparkScalar,
+        address: &SparkAddress,
+        v: u64,
+        memo: &str,
+        serial_context: Vec<u8>,
+    ) -> Result<(Self, SparkScalar, SparkPoint), SparkError> {
         if memo.len() > params.memo_bytes {
             return Err(SparkError::InvalidCoin("memo exceeds maximum length"));
         }
 
-        let k_point = hash_div(&address.d) * hash_k(nonce_k);
+        let hk = hash_k(nonce_k);
+        let hv = hash_val(nonce_k);
+        let h_hv = params.h * hv;
+        let k_point = hash_div(&address.d) * hk;
         let s_point = params.f * hash_ser(nonce_k, &serial_context) + address.q2;
-        let c_point = params.g * SparkScalar::from_u64(v) + params.h * hash_val(nonce_k);
+        let c_point = params.g * SparkScalar::from_u64(v) + h_hv;
 
         let mut padded_memo = Vec::with_capacity(1 + params.memo_bytes);
         padded_memo.push(memo.len() as u8);
         padded_memo.extend_from_slice(memo.as_bytes());
         padded_memo.resize(1 + params.memo_bytes, 0u8);
 
-        let prekey = address.q1 * hash_k(nonce_k);
+        let prekey = address.q1 * hk;
         let r_encrypted = match coin_type {
             CoinType::Mint => {
                 let rec = MintCoinRecipientData {
@@ -272,18 +300,22 @@ impl Coin {
             }
         };
 
-        Ok(Self {
-            coin_type,
-            s: s_point,
-            k: k_point,
-            c: c_point,
-            r_encrypted,
-            v: match coin_type {
-                CoinType::Mint => v,
-                CoinType::Spend => 0,
+        Ok((
+            Self {
+                coin_type,
+                s: s_point,
+                k: k_point,
+                c: c_point,
+                r_encrypted,
+                v: match coin_type {
+                    CoinType::Mint => v,
+                    CoinType::Spend => 0,
+                },
+                serial_context,
             },
-            serial_context,
-        })
+            hv,
+            h_hv,
+        ))
     }
 
     /// Attempts to decrypt and validate this coin using `ivk` (`Coin::identify`).

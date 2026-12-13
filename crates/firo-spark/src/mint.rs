@@ -5,10 +5,10 @@ use alloc::vec::Vec;
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, serialize};
 use rand_core::CryptoRng;
+use zeroize::Zeroizing;
 
 use crate::coin::{Coin, CoinType};
 use crate::error::SparkError;
-use crate::hash::hash_val;
 use crate::keys::SparkAddress;
 use crate::params::Params;
 use crate::scalar::SparkScalar;
@@ -50,11 +50,11 @@ impl MintTransaction {
 
         let mut coins = Vec::with_capacity(outputs.len());
         let mut value_statement = Vec::with_capacity(outputs.len());
-        let mut value_witness = Vec::with_capacity(outputs.len());
+        let mut value_witness = Zeroizing::new(Vec::with_capacity(outputs.len()));
 
         for out in outputs {
             let k = SparkScalar::random(rng);
-            let coin = Coin::new(
+            let (coin, hv, h_hv) = Coin::new_with_value_blind(
                 params,
                 CoinType::Mint,
                 k,
@@ -63,13 +63,13 @@ impl MintTransaction {
                 &out.memo,
                 serial_context.to_vec(),
             )?;
-            value_statement.push(coin.c + (-params.g) * SparkScalar::from_u64(coin.v));
-            value_witness.push(hash_val(k));
+            value_statement.push(h_hv);
+            value_witness.push(hv);
             coins.push(coin);
         }
 
         let schnorr = Schnorr::new(params.h);
-        let value_proof = schnorr.prove(&value_witness, &value_statement, rng)?;
+        let value_proof = schnorr.prove_prechecked(&value_witness, &value_statement, rng)?;
         Ok(Self { coins, value_proof })
     }
 
