@@ -8,7 +8,7 @@ use firo_primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
 };
 use rand_core::CryptoRng;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::SparkError;
 use crate::group::SparkPoint;
@@ -235,8 +235,8 @@ impl BpPlusRef<'_> {
         tr.add_scalar("N", &SparkScalar::from_usize(n));
         tr.add_points("C", unpadded_c);
 
-        let mut v = unpadded_v.to_vec();
-        let mut r = unpadded_r.to_vec();
+        let mut v = Zeroizing::new(unpadded_v.to_vec());
+        let mut r = Zeroizing::new(unpadded_r.to_vec());
         let mut c = unpadded_c.to_vec();
         v.resize(m, SparkScalar::ZERO);
         r.resize(m, SparkScalar::ZERO);
@@ -250,9 +250,9 @@ impl BpPlusRef<'_> {
             }
         }
 
-        let mut a_l = Vec::with_capacity(nm);
-        let mut a_r = Vec::with_capacity(nm);
-        for vj in &v {
+        let mut a_l = Zeroizing::new(Vec::with_capacity(nm));
+        let mut a_r = Zeroizing::new(Vec::with_capacity(nm));
+        for vj in v.iter() {
             let bits = vj.to_bits_le();
             for &bit in bits.iter().take(n) {
                 let s = SparkScalar::from_u64(u64::from(bit));
@@ -261,11 +261,11 @@ impl BpPlusRef<'_> {
             }
         }
 
-        let mut alpha = SparkScalar::random(rng);
+        let alpha = Zeroizing::new(SparkScalar::random(rng));
         let mut a_points = Vec::with_capacity(2 * nm + 1);
-        let mut a_scalars = Vec::with_capacity(2 * nm + 1);
+        let mut a_scalars = Zeroizing::new(Vec::with_capacity(2 * nm + 1));
         a_points.push(self.h);
-        a_scalars.push(alpha);
+        a_scalars.push(*alpha);
         for i in 0..nm {
             a_points.push(self.gi[i]);
             a_scalars.push(a_l[i]);
@@ -297,17 +297,19 @@ impl BpPlusRef<'_> {
             }
         }
 
-        let mut a1: Vec<SparkScalar> = (0..nm).map(|i| a_l[i] - z).collect();
-        let mut b1: Vec<SparkScalar> = (0..nm)
-            .map(|i| a_r[i] + d[i] * y_powers[nm - i] + z)
-            .collect();
+        let mut a1 = Zeroizing::new((0..nm).map(|i| a_l[i] - z).collect::<Vec<_>>());
+        let mut b1 = Zeroizing::new(
+            (0..nm)
+                .map(|i| a_r[i] + d[i] * y_powers[nm - i] + z)
+                .collect::<Vec<_>>(),
+        );
 
-        let mut alpha1 = alpha;
-        alpha.zeroize();
+        let mut alpha1 = Zeroizing::new(*alpha);
+        drop(alpha);
         let mut z_even = SparkScalar::ONE;
-        for rj in &r {
+        for rj in r.iter() {
             z_even *= z_sq;
-            alpha1 += z_even * (*rj) * y_powers[nm + 1];
+            *alpha1 += z_even * (*rj) * y_powers[nm + 1];
         }
 
         let mut gi1 = self.gi[..nm].to_vec();
@@ -377,35 +379,29 @@ impl BpPlusRef<'_> {
             a1.truncate(n1);
             b1.truncate(n1);
 
-            alpha1 = d_l * e.square() + alpha1 + d_r * e_inv.square();
+            *alpha1 = d_l * e.square() + *alpha1 + d_r * e_inv.square();
             d_l.zeroize();
             d_r.zeroize();
         }
 
-        let mut r_rand = SparkScalar::random(rng);
-        let mut s_rand = SparkScalar::random(rng);
-        let mut d_rand = SparkScalar::random(rng);
-        let mut eta_rand = SparkScalar::random(rng);
+        let r_rand = Zeroizing::new(SparkScalar::random(rng));
+        let s_rand = Zeroizing::new(SparkScalar::random(rng));
+        let d_rand = Zeroizing::new(SparkScalar::random(rng));
+        let eta_rand = Zeroizing::new(SparkScalar::random(rng));
 
-        let proof_a1 = gi1[0] * r_rand
-            + hi1[0] * s_rand
-            + self.g * (r_rand * y * b1[0] + s_rand * y * a1[0])
-            + self.h * d_rand;
-        let proof_b = self.g * (r_rand * y * s_rand) + self.h * eta_rand;
+        let proof_a1 = gi1[0] * *r_rand
+            + hi1[0] * *s_rand
+            + self.g * (*r_rand * y * b1[0] + *s_rand * y * a1[0])
+            + self.h * *d_rand;
+        let proof_b = self.g * (*r_rand * y * *s_rand) + self.h * *eta_rand;
 
         tr.add_point("A1", &proof_a1);
         tr.add_point("B", &proof_b);
         let e1 = tr.challenge("e1");
 
-        let r1 = r_rand + a1[0] * e1;
-        let s1 = s_rand + b1[0] * e1;
-        let d1 = eta_rand + d_rand * e1 + alpha1 * e1.square();
-
-        r_rand.zeroize();
-        s_rand.zeroize();
-        d_rand.zeroize();
-        eta_rand.zeroize();
-        alpha1.zeroize();
+        let r1 = *r_rand + a1[0] * e1;
+        let s1 = *s_rand + b1[0] * e1;
+        let d1 = *eta_rand + *d_rand * e1 + *alpha1 * e1.square();
 
         Ok(BpPlusProof {
             a: proof_a,

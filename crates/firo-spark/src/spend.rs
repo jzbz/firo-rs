@@ -12,7 +12,7 @@ use firo_primitives::encoding::{
     encode_vec, serialize,
 };
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::bpplus::{BpPlusProof, BpPlusRef};
 use crate::chaum::{Chaum, ChaumProofV1, ChaumProofV2, ChaumV2Context, MAX_CHAUM_V2_INPUTS};
@@ -207,9 +207,9 @@ impl SpendTransaction {
         let mut c1 = Vec::with_capacity(w);
         let mut tags = Vec::with_capacity(w);
         let mut grootle_proofs = Vec::with_capacity(w);
-        let mut chaum_x = Vec::with_capacity(w);
-        let mut chaum_y = Vec::with_capacity(w);
-        let mut chaum_z = Vec::with_capacity(w);
+        let mut chaum_x = Zeroizing::new(Vec::with_capacity(w));
+        let mut chaum_y = Zeroizing::new(Vec::with_capacity(w));
+        let mut chaum_z = Zeroizing::new(Vec::with_capacity(w));
 
         for inp in inputs {
             let set_id = inp.cover_set_id;
@@ -266,9 +266,9 @@ impl SpendTransaction {
         let _ = encode_vec(&tags, &mut serial_context);
 
         let mut out_coins = Vec::with_capacity(t);
-        let mut nonces = Vec::with_capacity(t);
-        let mut range_v = Vec::with_capacity(t);
-        let mut range_r = Vec::with_capacity(t);
+        let mut nonces = Zeroizing::new(Vec::with_capacity(t));
+        let mut range_v = Zeroizing::new(Vec::with_capacity(t));
+        let mut range_r = Zeroizing::new(Vec::with_capacity(t));
         let mut range_c = Vec::with_capacity(t);
 
         for out in outputs {
@@ -294,21 +294,21 @@ impl SpendTransaction {
 
         // Balance proof: sum(C1) - sum(out_coins.C) - (fee + vout)*G == witness * H
         let mut balance_stmt = SparkPoint::IDENTITY;
-        let mut balance_witness = SparkScalar::ZERO;
+        let mut balance_witness = Zeroizing::new(SparkScalar::ZERO);
         for u in 0..w {
             balance_stmt += c1[u];
-            balance_witness += hash_val1(inputs[u].s, fvk.d_point());
+            *balance_witness += hash_val1(inputs[u].s, fvk.d_point());
         }
         for j in 0..t {
             balance_stmt += -out_coins[j].c;
-            balance_witness -= hash_val(nonces[j]);
+            *balance_witness -= hash_val(nonces[j]);
         }
         balance_stmt += -(params.g * SparkScalar::from_u64(fee_plus_vout));
 
         let schnorr = Schnorr::new(params.h);
-        let balance_proof = schnorr.prove_single(balance_witness, balance_stmt, rng)?;
-        balance_witness.zeroize();
-        nonces.zeroize();
+        let balance_proof = schnorr.prove_single(*balance_witness, balance_stmt, rng)?;
+        drop(balance_witness);
+        drop(nonces);
 
         let inner = Self::hash_bind_inner(
             &cover_set_representations,
@@ -343,9 +343,9 @@ impl SpendTransaction {
             }
         };
 
-        chaum_x.zeroize();
-        chaum_y.zeroize();
-        chaum_z.zeroize();
+        drop(chaum_x);
+        drop(chaum_y);
+        drop(chaum_z);
 
         Ok(Self {
             version,

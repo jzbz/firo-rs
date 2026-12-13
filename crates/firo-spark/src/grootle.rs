@@ -8,7 +8,7 @@ use firo_primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
 };
 use rand_core::CryptoRng;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::error::SparkError;
 use crate::group::SparkPoint;
@@ -224,7 +224,7 @@ impl GrootleRef<'_> {
         let nm = self.n * self.m;
 
         // Compute A
-        let mut a = vec![SparkScalar::ZERO; nm];
+        let mut a = Zeroizing::new(vec![SparkScalar::ZERO; nm]);
         for j in 0..self.m {
             for i in 1..self.n {
                 let r = SparkScalar::random(rng);
@@ -232,18 +232,20 @@ impl GrootleRef<'_> {
                 a[j * self.n] -= r;
             }
         }
-        let d: Vec<SparkScalar> = a.iter().map(|ai| -ai.square()).collect();
-        let mut r_a = SparkScalar::random(rng);
-        let commit_a = vector_commit(self.gi, self.hi, &a, &d, self.h, r_a);
+        let d = Zeroizing::new(a.iter().map(|ai| -ai.square()).collect::<Vec<_>>());
+        let r_a = Zeroizing::new(SparkScalar::random(rng));
+        let commit_a = vector_commit(self.gi, self.hi, &a, &d, self.h, *r_a);
 
         // Compute B
-        let sigma = convert_to_sigma(l, self.n, self.m);
+        let sigma = Zeroizing::new(convert_to_sigma(l, self.n, self.m));
         let two = SparkScalar::from_u64(2);
-        let c: Vec<SparkScalar> = (0..nm)
-            .map(|i| a[i] * (SparkScalar::ONE - two * sigma[i]))
-            .collect();
-        let mut r_b = SparkScalar::random(rng);
-        let commit_b = vector_commit(self.gi, self.hi, &sigma, &c, self.h, r_b);
+        let c = Zeroizing::new(
+            (0..nm)
+                .map(|i| a[i] * (SparkScalar::ONE - two * sigma[i]))
+                .collect::<Vec<_>>(),
+        );
+        let r_b = Zeroizing::new(SparkScalar::random(rng));
+        let commit_b = vector_commit(self.gi, self.hi, &sigma, &c, self.h, *r_b);
 
         // Compute polynomial convolutions P_i_j
         let mut p_i_j: Vec<Vec<SparkScalar>> = vec![Vec::new(); size];
@@ -301,8 +303,16 @@ impl GrootleRef<'_> {
             v_offset.push(vo);
         }
 
-        let mut rho_s: Vec<SparkScalar> = (0..self.m).map(|_| SparkScalar::random(rng)).collect();
-        let mut rho_v: Vec<SparkScalar> = (0..self.m).map(|_| SparkScalar::random(rng)).collect();
+        let rho_s = Zeroizing::new(
+            (0..self.m)
+                .map(|_| SparkScalar::random(rng))
+                .collect::<Vec<_>>(),
+        );
+        let rho_v = Zeroizing::new(
+            (0..self.m)
+                .map(|_| SparkScalar::random(rng))
+                .collect::<Vec<_>>(),
+        );
 
         let mut x_pts = Vec::with_capacity(self.m);
         let mut x1_pts = Vec::with_capacity(self.m);
@@ -325,7 +335,7 @@ impl GrootleRef<'_> {
             }
         }
 
-        let z = r_b * x_chal + r_a;
+        let z = *r_b * x_chal + *r_a;
 
         let x_pow_m = x_chal.pow_u64(self.m as u64);
         let mut sum_s = SparkScalar::ZERO;
@@ -343,12 +353,6 @@ impl GrootleRef<'_> {
         }
         let z_s = s_blind * x_pow_m - sum_s;
         let z_v = v_blind * x_pow_m - sum_v;
-
-        a.zeroize();
-        r_a.zeroize();
-        r_b.zeroize();
-        rho_s.zeroize();
-        rho_v.zeroize();
 
         Ok(GrootleProof {
             a: commit_a,
