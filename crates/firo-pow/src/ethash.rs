@@ -120,17 +120,21 @@ pub fn find_largest_prime(mut upper_bound: u32) -> u32 {
 
 /// Computes the number of 64-byte items in the light cache for `epoch`.
 pub fn light_cache_num_items(epoch: u32) -> usize {
-    let init = LIGHT_CACHE_INIT_SIZE / LIGHT_CACHE_ITEM_SIZE;
-    let growth = LIGHT_CACHE_GROWTH / LIGHT_CACHE_ITEM_SIZE;
-    let upper = (init + (epoch as usize) * growth) as u32;
+    let init = (LIGHT_CACHE_INIT_SIZE / LIGHT_CACHE_ITEM_SIZE) as u64;
+    let growth = (LIGHT_CACHE_GROWTH / LIGHT_CACHE_ITEM_SIZE) as u64;
+    let upper = init
+        .saturating_add(u64::from(epoch).saturating_mul(growth))
+        .min(u64::from(u32::MAX)) as u32;
     find_largest_prime(upper) as usize
 }
 
 /// Computes the number of 128-byte items in the full dataset for `epoch`.
 pub fn full_dataset_num_items(epoch: u32) -> usize {
-    let init = FULL_DATASET_INIT_SIZE / FULL_DATASET_ITEM_SIZE;
-    let growth = FULL_DATASET_GROWTH / FULL_DATASET_ITEM_SIZE;
-    let upper = (init + (epoch as usize) * growth) as u32;
+    let init = (FULL_DATASET_INIT_SIZE / FULL_DATASET_ITEM_SIZE) as u64;
+    let growth = (FULL_DATASET_GROWTH / FULL_DATASET_ITEM_SIZE) as u64;
+    let upper = init
+        .saturating_add(u64::from(epoch).saturating_mul(growth))
+        .min(u64::from(u32::MAX)) as u32;
     find_largest_prime(upper) as usize
 }
 
@@ -273,5 +277,20 @@ impl EpochContext {
         out[32..48].copy_from_slice(&i2);
         out[48..64].copy_from_slice(&i3);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_item_counts_do_not_wrap_to_two_on_large_epochs() {
+        let epoch0_full = full_dataset_num_items(0);
+        let epoch0_light = light_cache_num_items(0);
+        assert!(full_dataset_num_items(65_344) >= epoch0_full);
+        assert!(full_dataset_num_items(u32::MAX) >= epoch0_full);
+        assert!(light_cache_num_items(2_097_024) >= epoch0_light);
+        assert!(light_cache_num_items(u32::MAX) >= epoch0_light);
     }
 }
