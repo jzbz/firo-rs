@@ -213,16 +213,26 @@ pub fn build_transparent_tx(
     change_address: &TransparentAddress,
     fee_rate: FeeRate,
 ) -> Result<Transaction, WalletError> {
-    if recipients.is_empty() {
-        return Err(WalletError::InvalidRecipient(
-            "transparent transaction requires at least one recipient".to_string(),
-        ));
-    }
     if change_address.network() != keyring.network() {
         return Err(WalletError::NetworkMismatch {
             expected: keyring.network(),
             got: change_address.network(),
         });
+    }
+    build_transparent_tx_with_change(keyring, utxos, recipients, fee_rate, || Ok(*change_address))
+}
+
+pub(crate) fn build_transparent_tx_with_change(
+    keyring: &WalletKeyring,
+    utxos: &[TransparentUtxo],
+    recipients: &[TransparentRecipient],
+    fee_rate: FeeRate,
+    alloc_change: impl FnOnce() -> Result<TransparentAddress, WalletError>,
+) -> Result<Transaction, WalletError> {
+    if recipients.is_empty() {
+        return Err(WalletError::InvalidRecipient(
+            "transparent transaction requires at least one recipient".to_string(),
+        ));
     }
 
     let mut target_sat: u64 = 0;
@@ -252,6 +262,13 @@ pub fn build_transparent_tx(
     let selection = select_utxos(utxos, Amount::from_sat(target_sat), output_bytes, fee_rate)?;
 
     if selection.change.to_sat() > 0 {
+        let change_address = alloc_change()?;
+        if change_address.network() != keyring.network() {
+            return Err(WalletError::NetworkMismatch {
+                expected: keyring.network(),
+                got: change_address.network(),
+            });
+        }
         outputs.push(TxOut::new(selection.change, change_address.script_pubkey()));
     }
 
@@ -290,16 +307,30 @@ pub fn build_spark_mint_tx_with_rng(
     fee_rate: FeeRate,
     rng: &mut impl CryptoRng,
 ) -> Result<(Transaction, MintTransaction), WalletError> {
-    if recipients.is_empty() {
-        return Err(WalletError::InvalidRecipient(
-            "Spark mint transaction requires at least one recipient".to_string(),
-        ));
-    }
     if change_address.network() != keyring.network() {
         return Err(WalletError::NetworkMismatch {
             expected: keyring.network(),
             got: change_address.network(),
         });
+    }
+    build_spark_mint_tx_with_change(keyring, params, utxos, recipients, fee_rate, rng, || {
+        Ok(*change_address)
+    })
+}
+
+pub(crate) fn build_spark_mint_tx_with_change(
+    keyring: &WalletKeyring,
+    params: &Params,
+    utxos: &[TransparentUtxo],
+    recipients: &[SparkRecipient],
+    fee_rate: FeeRate,
+    rng: &mut impl CryptoRng,
+    alloc_change: impl FnOnce() -> Result<TransparentAddress, WalletError>,
+) -> Result<(Transaction, MintTransaction), WalletError> {
+    if recipients.is_empty() {
+        return Err(WalletError::InvalidRecipient(
+            "Spark mint transaction requires at least one recipient".to_string(),
+        ));
     }
 
     let mut target_sat: u64 = 0;
@@ -365,6 +396,13 @@ pub fn build_spark_mint_tx_with_rng(
         outputs.push(TxOut::new(r.amount, ScriptBuf::from_bytes(script_bytes)));
     }
     if selection.change.to_sat() > 0 {
+        let change_address = alloc_change()?;
+        if change_address.network() != keyring.network() {
+            return Err(WalletError::NetworkMismatch {
+                expected: keyring.network(),
+                got: change_address.network(),
+            });
+        }
         outputs.push(TxOut::new(selection.change, change_address.script_pubkey()));
     }
 

@@ -740,4 +740,44 @@ mod tests {
         assert_eq!(rev.spark_restored, 1);
         assert_eq!(full_watch.spark_balance(), Amount::from_sat(7 * COIN));
     }
+
+    #[test]
+    fn failed_tx_build_does_not_burn_change_index_and_flush_failure_rolls_back_store() {
+        let mut wallet = test_wallet_from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            Network::Regtest,
+        );
+        assert_eq!(wallet.store().snapshot().next_internal_index, 0);
+
+        // Failed transparent tx build must not advance next_internal_index.
+        assert!(matches!(
+            wallet.create_transparent_tx(&[], FeeRate::from_sat_per_kb(1_000)),
+            Err(WalletError::InvalidRecipient(_))
+        ));
+        assert_eq!(wallet.store().snapshot().next_internal_index, 0);
+
+        // Failed Spark mint build must not advance next_internal_index.
+        assert!(matches!(
+            wallet.create_spark_mint_tx(&[], FeeRate::from_sat_per_kb(1_000)),
+            Err(WalletError::InvalidRecipient(_))
+        ));
+        assert_eq!(wallet.store().snapshot().next_internal_index, 0);
+
+        // Failed flush in JsonFileStore must roll back in-memory state.
+        let dir =
+            std::env::temp_dir().join(format!("firo-wallet-rollback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wallet.json");
+        let mut store = JsonFileStore::open(&path).unwrap();
+        store.set_synced_height(50).unwrap();
+        assert_eq!(store.synced_height(), 50);
+
+        // Block flush by creating a directory where the `.json.tmp` file would be written.
+        std::fs::create_dir_all(path.with_extension("json.tmp")).unwrap();
+        assert!(store.set_synced_height(99).is_err());
+        assert_eq!(store.synced_height(), 50);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

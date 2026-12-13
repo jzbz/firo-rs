@@ -8,8 +8,8 @@ use getrandom::SysRng;
 use rand_core::{CryptoRng, UnwrapErr};
 
 use crate::builder::{
-    SparkRecipient, TransparentRecipient, build_spark_mint_tx_with_rng,
-    build_spark_spend_tx_with_rng, build_transparent_tx,
+    SparkRecipient, TransparentRecipient, build_spark_mint_tx_with_change,
+    build_spark_spend_tx_with_rng, build_transparent_tx_with_change,
 };
 use crate::error::WalletError;
 use crate::keys::{ViewKeyring, WalletKeyring};
@@ -207,9 +207,15 @@ impl<S: WalletStore> Wallet<S> {
         recipients: &[TransparentRecipient],
         fee_rate: FeeRate,
     ) -> Result<Transaction, WalletError> {
-        let change = self.new_change_address()?;
         let utxos = self.store.unspent_utxos();
-        build_transparent_tx(&self.keyring, &utxos, recipients, &change, fee_rate)
+        let keyring = &self.keyring;
+        let store = &mut self.store;
+        build_transparent_tx_with_change(keyring, &utxos, recipients, fee_rate, || {
+            let idx = store.next_transparent_index(true)?;
+            let (_, _, addr) = keyring.derive_transparent_key(true, idx)?;
+            store.register_address(TrackedAddress::new(&addr, true, idx))?;
+            Ok(addr)
+        })
     }
 
     /// Builds and signs a Spark Mint transaction (`OP_SPARKMINT`) using the OS CSPRNG.
@@ -229,16 +235,22 @@ impl<S: WalletStore> Wallet<S> {
         fee_rate: FeeRate,
         rng: &mut impl CryptoRng,
     ) -> Result<(Transaction, MintTransaction), WalletError> {
-        let change = self.new_change_address()?;
         let utxos = self.store.unspent_utxos();
-        build_spark_mint_tx_with_rng(
-            &self.keyring,
-            self.keyring.spark_params(),
+        let keyring = &self.keyring;
+        let store = &mut self.store;
+        build_spark_mint_tx_with_change(
+            keyring,
+            keyring.spark_params(),
             &utxos,
             recipients,
-            &change,
             fee_rate,
             rng,
+            || {
+                let idx = store.next_transparent_index(true)?;
+                let (_, _, addr) = keyring.derive_transparent_key(true, idx)?;
+                store.register_address(TrackedAddress::new(&addr, true, idx))?;
+                Ok(addr)
+            },
         )
     }
 

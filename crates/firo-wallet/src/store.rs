@@ -610,6 +610,44 @@ impl JsonFileStore {
         })?;
         Ok(())
     }
+
+    fn mutate_and_flush<T>(
+        &mut self,
+        f: impl FnOnce(&mut MemoryStore) -> Result<T, WalletError>,
+    ) -> Result<T, WalletError> {
+        let prev = self.inner.clone();
+        let res = match f(&mut self.inner) {
+            Ok(v) => v,
+            Err(e) => {
+                self.inner = prev;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.flush() {
+            self.inner = prev;
+            return Err(e);
+        }
+        Ok(res)
+    }
+
+    fn mutate_and_flush_if_changed(
+        &mut self,
+        f: impl FnOnce(&mut MemoryStore) -> Result<bool, WalletError>,
+    ) -> Result<bool, WalletError> {
+        let prev = self.inner.clone();
+        let changed = match f(&mut self.inner) {
+            Ok(v) => v,
+            Err(e) => {
+                self.inner = prev;
+                return Err(e);
+            }
+        };
+        if changed && let Err(e) = self.flush() {
+            self.inner = prev;
+            return Err(e);
+        }
+        Ok(changed)
+    }
 }
 
 impl WalletStore for JsonFileStore {
@@ -618,25 +656,19 @@ impl WalletStore for JsonFileStore {
     }
 
     fn set_synced_height(&mut self, height: u32) -> Result<(), WalletError> {
-        self.inner.set_synced_height(height)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.set_synced_height(height))
     }
 
     fn next_transparent_index(&mut self, change: bool) -> Result<u32, WalletError> {
-        let idx = self.inner.next_transparent_index(change)?;
-        self.flush()?;
-        Ok(idx)
+        self.mutate_and_flush(|inner| inner.next_transparent_index(change))
     }
 
     fn next_spark_diversifier(&mut self) -> Result<u64, WalletError> {
-        let d = self.inner.next_spark_diversifier()?;
-        self.flush()?;
-        Ok(d)
+        self.mutate_and_flush(WalletStore::next_spark_diversifier)
     }
 
     fn register_address(&mut self, addr: TrackedAddress) -> Result<(), WalletError> {
-        self.inner.register_address(addr)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.register_address(addr))
     }
 
     fn find_address_by_pkh(&self, pkh: &PubkeyHash) -> Option<TrackedAddress> {
@@ -648,8 +680,7 @@ impl WalletStore for JsonFileStore {
     }
 
     fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError> {
-        self.inner.upsert_utxo(utxo)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.upsert_utxo(utxo))
     }
 
     fn mark_utxo_spent(
@@ -657,11 +688,7 @@ impl WalletStore for JsonFileStore {
         outpoint: &OutPoint,
         spent_height: Option<u32>,
     ) -> Result<bool, WalletError> {
-        let changed = self.inner.mark_utxo_spent(outpoint, spent_height)?;
-        if changed {
-            self.flush()?;
-        }
-        Ok(changed)
+        self.mutate_and_flush_if_changed(|inner| inner.mark_utxo_spent(outpoint, spent_height))
     }
 
     fn unspent_utxos(&self) -> Vec<TransparentUtxo> {
@@ -673,8 +700,7 @@ impl WalletStore for JsonFileStore {
     }
 
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
-        self.inner.upsert_spark_coin(coin)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.upsert_spark_coin(coin))
     }
 
     fn mark_spark_tag_spent(
@@ -682,11 +708,9 @@ impl WalletStore for JsonFileStore {
         tag_bytes: &[u8],
         spent_height: Option<u32>,
     ) -> Result<bool, WalletError> {
-        let changed = self.inner.mark_spark_tag_spent(tag_bytes, spent_height)?;
-        if changed {
-            self.flush()?;
-        }
-        Ok(changed)
+        self.mutate_and_flush_if_changed(|inner| {
+            inner.mark_spark_tag_spent(tag_bytes, spent_height)
+        })
     }
 
     fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord> {
@@ -698,14 +722,11 @@ impl WalletStore for JsonFileStore {
     }
 
     fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
-        let report = self.inner.revert_to_height(height)?;
-        self.flush()?;
-        Ok(report)
+        self.mutate_and_flush(|inner| inner.revert_to_height(height))
     }
 
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
-        self.inner.put_cover_set(snapshot)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.put_cover_set(snapshot))
     }
 
     fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
@@ -923,6 +944,44 @@ impl EncryptedFileStore {
         })?;
         Ok(())
     }
+
+    fn mutate_and_flush<T>(
+        &mut self,
+        f: impl FnOnce(&mut MemoryStore) -> Result<T, WalletError>,
+    ) -> Result<T, WalletError> {
+        let prev = self.inner.clone();
+        let res = match f(&mut self.inner) {
+            Ok(v) => v,
+            Err(e) => {
+                self.inner = prev;
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.flush() {
+            self.inner = prev;
+            return Err(e);
+        }
+        Ok(res)
+    }
+
+    fn mutate_and_flush_if_changed(
+        &mut self,
+        f: impl FnOnce(&mut MemoryStore) -> Result<bool, WalletError>,
+    ) -> Result<bool, WalletError> {
+        let prev = self.inner.clone();
+        let changed = match f(&mut self.inner) {
+            Ok(v) => v,
+            Err(e) => {
+                self.inner = prev;
+                return Err(e);
+            }
+        };
+        if changed && let Err(e) = self.flush() {
+            self.inner = prev;
+            return Err(e);
+        }
+        Ok(changed)
+    }
 }
 
 impl WalletStore for EncryptedFileStore {
@@ -931,25 +990,19 @@ impl WalletStore for EncryptedFileStore {
     }
 
     fn set_synced_height(&mut self, height: u32) -> Result<(), WalletError> {
-        self.inner.set_synced_height(height)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.set_synced_height(height))
     }
 
     fn next_transparent_index(&mut self, change: bool) -> Result<u32, WalletError> {
-        let idx = self.inner.next_transparent_index(change)?;
-        self.flush()?;
-        Ok(idx)
+        self.mutate_and_flush(|inner| inner.next_transparent_index(change))
     }
 
     fn next_spark_diversifier(&mut self) -> Result<u64, WalletError> {
-        let d = self.inner.next_spark_diversifier()?;
-        self.flush()?;
-        Ok(d)
+        self.mutate_and_flush(WalletStore::next_spark_diversifier)
     }
 
     fn register_address(&mut self, addr: TrackedAddress) -> Result<(), WalletError> {
-        self.inner.register_address(addr)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.register_address(addr))
     }
 
     fn find_address_by_pkh(&self, pkh: &PubkeyHash) -> Option<TrackedAddress> {
@@ -961,8 +1014,7 @@ impl WalletStore for EncryptedFileStore {
     }
 
     fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError> {
-        self.inner.upsert_utxo(utxo)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.upsert_utxo(utxo))
     }
 
     fn mark_utxo_spent(
@@ -970,11 +1022,7 @@ impl WalletStore for EncryptedFileStore {
         outpoint: &OutPoint,
         spent_height: Option<u32>,
     ) -> Result<bool, WalletError> {
-        let changed = self.inner.mark_utxo_spent(outpoint, spent_height)?;
-        if changed {
-            self.flush()?;
-        }
-        Ok(changed)
+        self.mutate_and_flush_if_changed(|inner| inner.mark_utxo_spent(outpoint, spent_height))
     }
 
     fn unspent_utxos(&self) -> Vec<TransparentUtxo> {
@@ -986,8 +1034,7 @@ impl WalletStore for EncryptedFileStore {
     }
 
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
-        self.inner.upsert_spark_coin(coin)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.upsert_spark_coin(coin))
     }
 
     fn mark_spark_tag_spent(
@@ -995,11 +1042,9 @@ impl WalletStore for EncryptedFileStore {
         tag_bytes: &[u8],
         spent_height: Option<u32>,
     ) -> Result<bool, WalletError> {
-        let changed = self.inner.mark_spark_tag_spent(tag_bytes, spent_height)?;
-        if changed {
-            self.flush()?;
-        }
-        Ok(changed)
+        self.mutate_and_flush_if_changed(|inner| {
+            inner.mark_spark_tag_spent(tag_bytes, spent_height)
+        })
     }
 
     fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord> {
@@ -1011,14 +1056,11 @@ impl WalletStore for EncryptedFileStore {
     }
 
     fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
-        let report = self.inner.revert_to_height(height)?;
-        self.flush()?;
-        Ok(report)
+        self.mutate_and_flush(|inner| inner.revert_to_height(height))
     }
 
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
-        self.inner.put_cover_set(snapshot)?;
-        self.flush()
+        self.mutate_and_flush(|inner| inner.put_cover_set(snapshot))
     }
 
     fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
