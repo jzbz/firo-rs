@@ -8,8 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use firo_crypto::{
-    BLS_PUBLIC_KEY_SIZE, BLS_SIGNATURE_SIZE, BlsPublicKey, BlsScheme, BlsSignature,
-    recover_message_pubkey, verify_message,
+    BLS_PUBLIC_KEY_SIZE, BLS_SIGNATURE_SIZE, BlsPublicKey, BlsScheme, BlsSignature, verify_message,
 };
 use firo_hashes::{MerkleRoot, PubkeyHash, Sha256dEngine, Txid, Uint256};
 use firo_primitives::encoding::{
@@ -589,12 +588,6 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-// Keep recover_message_pubkey accessible if callers inspect signers.
-#[allow(dead_code)]
-fn _keep_import() {
-    let _ = recover_message_pubkey;
-}
-
 #[cfg(test)]
 mod tests {
     use core::net::Ipv4Addr;
@@ -658,6 +651,14 @@ mod tests {
         assert_eq!(deserialize::<ProUpServTx>(&raw_up).unwrap(), up_serv);
 
         // CbTx v1 & v2 roundtrip
+        let cb1 = CbTx {
+            version: 1,
+            height: 100,
+            merkle_root_mn_list: MerkleRoot::from_bytes([0x10; 32]),
+            merkle_root_quorums: None,
+        };
+        assert_eq!(deserialize::<CbTx>(&serialize(&cb1)).unwrap(), cb1);
+
         let cb2 = CbTx {
             version: 2,
             height: 819_300,
