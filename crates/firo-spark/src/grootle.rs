@@ -420,8 +420,6 @@ impl GrootleRef<'_> {
         let mut points = Vec::new();
         let mut scalars = Vec::new();
 
-        let indices: Vec<Vec<usize>> = (0..set_len).map(|i| decompose(i, self.n, self.m)).collect();
-
         let mut base_tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
         base_tr.add_point("H", &self.h);
         base_tr.add_points("Gi", self.gi);
@@ -462,16 +460,15 @@ impl GrootleRef<'_> {
 
             h_scalar += (proof.z_s + bind_weight * proof.z_v) * (-w2);
 
-            let mut f_sum = SparkScalar::ZERO;
+            let mut f_sum_scaled = SparkScalar::ZERO;
             let start_idx = set_len - size;
             let end_idx = start_idx + size - 1;
             let mut cursor = start_idx;
             compute_batch_fis(
-                &mut f_sum,
-                SparkScalar::ONE,
+                &mut f_sum_scaled,
+                w2,
                 self.m as isize,
                 &f_full,
-                w2,
                 &mut cursor,
                 start_idx,
                 end_idx,
@@ -479,27 +476,29 @@ impl GrootleRef<'_> {
                 self.n,
             );
 
+            let last_digits = decompose(size - 1, self.n, self.m);
             let mut pow = SparkScalar::ONE;
             let mut f_part_product = Vec::with_capacity(self.m);
             for j in (0..self.m).rev() {
                 f_part_product.push(pow);
-                pow *= f_full[j * self.n + indices[size - 1][j]];
+                pow *= f_full[j * self.n + last_digits[j]];
             }
 
             let mut x_powers = SparkScalar::ONE;
             for j in 0..self.m {
                 let mut fi_sum = SparkScalar::ZERO;
-                for i in (indices[size - 1][j] + 1)..self.n {
+                for i in (last_digits[j] + 1)..self.n {
                     fi_sum += f_full[j * self.n + i];
                 }
                 pow += fi_sum * x_powers * f_part_product[self.m - j - 1];
                 x_powers *= x_chal;
             }
 
-            f_sum += pow;
-            commit_scalars[set_len - 1] += pow * w2;
+            let pow_scaled = pow * w2;
+            f_sum_scaled += pow_scaled;
+            commit_scalars[set_len - 1] += pow_scaled;
 
-            let s1_scalar = f_sum * (-w2);
+            let s1_scalar = -f_sum_scaled;
             points.push(s1_batch[t]);
             scalars.push(s1_scalar);
             points.push(v1_batch[t]);
@@ -614,35 +613,39 @@ fn compute_fs(
 
 #[allow(clippy::too_many_arguments)]
 fn compute_batch_fis(
-    f_sum: &mut SparkScalar,
+    f_sum_scaled: &mut SparkScalar,
     f_i: SparkScalar,
     mut j: isize,
     f: &[SparkScalar],
-    y: SparkScalar,
     cursor: &mut usize,
     start_idx: usize,
     end_idx: usize,
     commit_scalars: &mut [SparkScalar],
     n: usize,
 ) {
+    if *cursor >= end_idx {
+        return;
+    }
     j -= 1;
     if j == -1 {
-        if *cursor >= start_idx && *cursor < end_idx {
-            commit_scalars[*cursor] += f_i * y;
+        if *cursor >= start_idx {
+            commit_scalars[*cursor] += f_i;
             *cursor += 1;
-            *f_sum += f_i;
+            *f_sum_scaled += f_i;
         }
         return;
     }
     let ju = j as usize;
     for i in 0..n {
+        if *cursor >= end_idx {
+            return;
+        }
         let t = f[ju * n + i] * f_i;
         compute_batch_fis(
-            f_sum,
+            f_sum_scaled,
             t,
             j,
             f,
-            y,
             cursor,
             start_idx,
             end_idx,
