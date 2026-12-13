@@ -55,6 +55,13 @@ This shrinks the exposure window; it does not close it:
   testing/debugging. For production disk storage, use `EncryptedFileStore`
   (PBKDF2-HMAC-SHA512 + ChaCha20-Poly1305 AEAD with authenticated header and
   atomic persistence) or a custom encrypted `WalletStore`.
+- **BIP32 non-hardened Spark branch (`m/44'/<coin>'/0'/6/<ncount>`):** Firo Core
+  derives Spark spend keys on a non-hardened sibling branch of the transparent
+  chains (`.../0` and `.../1`). Never export the depth-3 `account_xpub`
+  (`WalletKeyring::account_xpub`) alongside any exposed non-hardened child
+  private key, as BIP32 parent-key recovery would expose the Spark spend branch.
+  `ViewKeyring` exports only depth-4 `external_xpub` (`.../0`) and
+  `internal_xpub` (`.../1`).
 
 ### No constant-time guarantees for Firo-specific code
 

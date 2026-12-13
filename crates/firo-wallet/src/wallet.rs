@@ -278,12 +278,12 @@ impl<S: WalletStore> Wallet<S> {
         )
     }
 
-    /// Exports a full-view watch-only [`ViewKeyring`] (account `xpub` + Spark `FullViewKey`).
+    /// Exports a full-view watch-only [`ViewKeyring`] (depth-4 chain `xpub`s + Spark `FullViewKey`).
     pub fn export_view_keyring(&self) -> ViewKeyring {
         self.keyring.to_view_keyring()
     }
 
-    /// Exports an incoming-only watch-only [`ViewKeyring`] (account `xpub` + Spark `IncomingViewKey`).
+    /// Exports an incoming-only watch-only [`ViewKeyring`] (depth-4 chain `xpub`s + Spark `IncomingViewKey`).
     pub fn export_incoming_view_keyring(&self) -> ViewKeyring {
         self.keyring.to_incoming_view_keyring()
     }

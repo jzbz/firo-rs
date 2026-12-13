@@ -607,11 +607,24 @@ mod tests {
         let mut incoming_watch = ViewWallet::in_memory(alice.export_incoming_view_keyring());
         assert!(full_watch.keyring().can_detect_spark_spends());
         assert!(!incoming_watch.keyring().can_detect_spark_spends());
+        assert_eq!(
+            full_watch.keyring().external_xpub(),
+            &alice.keyring().external_xpub().unwrap()
+        );
+        assert_eq!(
+            full_watch.keyring().internal_xpub(),
+            &alice.keyring().internal_xpub().unwrap()
+        );
+        assert_ne!(
+            full_watch.keyring().external_xpub(),
+            &alice.keyring().account_xpub()
+        );
 
         // Network mismatch must be rejected on construction.
         let wrong_net = ViewKeyring::from_full_view_key(
             Network::Mainnet,
-            alice.keyring().account_xpub(),
+            alice.keyring().external_xpub().unwrap(),
+            alice.keyring().internal_xpub().unwrap(),
             alice.keyring().spark_full_view_key().clone(),
         );
         assert!(matches!(
