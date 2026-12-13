@@ -110,33 +110,34 @@ impl FiroRpcClient {
 
         // Bitcoin/Firo Core returns HTTP 500 with a JSON-RPC error payload on RPC errors;
         // try decoding JSON first so structured error codes/messages are preserved.
-        if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&text) {
-            if let Some(err) = parsed.error {
-                return Err(RpcError::Rpc {
-                    code: err.code,
-                    message: err.message,
-                });
+        match serde_json::from_str::<JsonRpcResponse>(&text) {
+            Ok(parsed) => {
+                if let Some(err) = parsed.error {
+                    return Err(RpcError::Rpc {
+                        code: err.code,
+                        message: err.message,
+                    });
+                }
+                if status.is_success() {
+                    parsed.result.ok_or(RpcError::MissingResult)
+                } else {
+                    Err(RpcError::HttpStatus {
+                        status: status.as_u16(),
+                        body: text,
+                    })
+                }
             }
-            if status.is_success() {
-                return parsed.result.ok_or(RpcError::MissingResult);
+            Err(e) => {
+                if status.is_success() {
+                    Err(e.into())
+                } else {
+                    Err(RpcError::HttpStatus {
+                        status: status.as_u16(),
+                        body: text,
+                    })
+                }
             }
         }
-
-        if !status.is_success() {
-            return Err(RpcError::HttpStatus {
-                status: status.as_u16(),
-                body: text,
-            });
-        }
-
-        let parsed: JsonRpcResponse = serde_json::from_str(&text)?;
-        if let Some(err) = parsed.error {
-            return Err(RpcError::Rpc {
-                code: err.code,
-                message: err.message,
-            });
-        }
-        parsed.result.ok_or(RpcError::MissingResult)
     }
 
     /// Invokes a `firod` RPC method and deserializes the JSON `result` into `T`.
