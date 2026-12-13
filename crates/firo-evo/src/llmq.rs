@@ -64,6 +64,19 @@ impl LlmqType {
             Self::Unknown(v) => v,
         }
     }
+
+    /// Returns `(quorum_size, quorum_threshold)` for known Firo LLMQ types.
+    #[inline]
+    pub const fn params(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Llmq50_60 => Some((50, 30)),
+            Self::Llmq400_60 => Some((400, 240)),
+            Self::Llmq400_85 => Some((400, 340)),
+            Self::Llmq10_70 => Some((10, 7)),
+            Self::Llmq5_60 => Some((5, 3)),
+            Self::None | Self::Unknown(_) => None,
+        }
+    }
 }
 
 /// Computes `CLLMQUtils::BuildCommitmentHash` (`SHA256d` of quorum commitment fields).
@@ -141,6 +154,9 @@ impl FinalCommitment {
         self.signers.count_ones() == 0
             && self.valid_members.count_ones() == 0
             && self.quorum_vvec_hash.is_zero()
+            && self.quorum_public_key.iter().all(|&b| b == 0)
+            && self.quorum_sig.iter().all(|&b| b == 0)
+            && self.members_sig.iter().all(|&b| b == 0)
     }
 
     /// Verifies `quorum_sig` against `quorum_public_key` under `scheme`.
@@ -168,13 +184,38 @@ impl FinalCommitment {
             .zip(self.signers.0.iter())
             .filter_map(|(&pk, &signed)| signed.then_some(pk))
             .collect();
-        if signing_pks.is_empty() {
+        if signing_pks.is_empty() || signing_pks.iter().any(BlsPublicKey::is_identity) {
             return Ok(false);
         }
         let agg_pk = BlsPublicKey::aggregate(&signing_pks);
         let sig = BlsSignature::from_bytes(&self.members_sig, scheme)?;
         let hash = self.commitment_hash();
         Ok(sig.verify(&agg_pk, hash.as_bytes(), scheme)?)
+    }
+
+    /// Performs full quorum commitment verification: checks version, known `llmq_type`,
+    /// quorum size, signer/valid-member thresholds, non-null invariant, and both BLS signatures.
+    pub fn verify(
+        &self,
+        member_pubkeys: &[BlsPublicKey],
+        scheme: BlsScheme,
+    ) -> Result<bool, EvoError> {
+        if self.version != Self::CURRENT_VERSION || self.is_null() {
+            return Ok(false);
+        }
+        let Some((size, threshold)) = self.llmq_type.params() else {
+            return Ok(false);
+        };
+        if member_pubkeys.len() != size
+            || self.signers.len() != size
+            || self.valid_members.len() != size
+            || self.signers.count_ones() < threshold
+            || self.valid_members.count_ones() < threshold
+        {
+            return Ok(false);
+        }
+        Ok(self.verify_quorum_signature(scheme)?
+            && self.verify_members_signature(member_pubkeys, scheme)?)
     }
 }
 
@@ -412,6 +453,42 @@ mod tests {
             .unwrap()
         );
         assert_eq!(deserialize::<FinalCommitment>(&serialize(&fc)).unwrap(), fc);
+
+        // Identity pubkey in a selected signer slot (index 2) must fail verify_members_signature.
+        let pks_with_id = [
+            m1_sk.public_key(),
+            m2_sk.public_key(),
+            BlsPublicKey::identity(),
+        ];
+        assert!(
+            !fc.verify_members_signature(&pks_with_id, BlsScheme::Legacy)
+                .unwrap()
+        );
+
+        // Full verify rejects mismatched quorum size (3 != Llmq50_60 size 50).
+        assert!(
+            !fc.verify(
+                &[m1_sk.public_key(), m2_sk.public_key(), m3_sk.public_key()],
+                BlsScheme::Legacy,
+            )
+            .unwrap()
+        );
+
+        // is_null must return false if quorum_public_key/quorum_sig/members_sig is non-zero.
+        let mut null_fc = FinalCommitment {
+            version: 1,
+            llmq_type: LlmqType::Llmq5_60,
+            quorum_hash,
+            signers: DynBitSet::new(vec![false; 5]),
+            valid_members: DynBitSet::new(vec![false; 5]),
+            quorum_public_key: [0u8; BLS_PUBLIC_KEY_SIZE],
+            quorum_vvec_hash: Uint256::ZERO,
+            quorum_sig: [0u8; BLS_SIGNATURE_SIZE],
+            members_sig: [0u8; BLS_SIGNATURE_SIZE],
+        };
+        assert!(null_fc.is_null());
+        null_fc.quorum_sig[0] = 1;
+        assert!(!null_fc.is_null());
 
         // ChainLock
         let mut cl = ChainLockSig {

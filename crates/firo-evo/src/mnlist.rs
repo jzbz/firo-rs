@@ -30,10 +30,21 @@ pub struct PartialMerkleTree {
 }
 
 impl PartialMerkleTree {
-    /// Extracts the verified merkle root and all matched leaf hashes (`ExtractMatches`).
-    pub fn extract_matches(&self) -> Result<(MerkleRoot, Vec<Uint256>), EvoError> {
-        if self.total_transactions == 0 || self.hashes.is_empty() || self.flags.is_empty() {
-            return Err(EvoError::InvalidMnList("empty partial merkle tree"));
+    /// Extracts the verified Merkle root and matched leaf hashes (with their leaf indices)
+    /// from the tree.
+    pub fn extract_matches_with_indices(
+        &self,
+    ) -> Result<(MerkleRoot, Vec<(u32, Uint256)>), EvoError> {
+        const MAX_MERKLE_TXS: u32 = (firo_primitives::encoding::MAX_VEC_SIZE / 60) as u32;
+        if self.total_transactions == 0
+            || self.total_transactions > MAX_MERKLE_TXS
+            || self.hashes.is_empty()
+            || self.flags.is_empty()
+            || self.hashes.len() > self.total_transactions as usize
+        {
+            return Err(EvoError::InvalidMnList(
+                "invalid or out-of-bounds partial merkle tree",
+            ));
         }
         let max_height = calc_tree_height(self.total_transactions);
         let mut bits_used = 0usize;
@@ -51,7 +62,22 @@ impl PartialMerkleTree {
                 "unconsumed hashes or flags in partial merkle tree",
             ));
         }
+        let rem = bits_used % 8;
+        if rem != 0 {
+            let mask = !((1u8 << rem) - 1);
+            if (self.flags[self.flags.len() - 1] & mask) != 0 {
+                return Err(EvoError::InvalidMnList(
+                    "non-zero trailing flag padding bits in partial merkle tree",
+                ));
+            }
+        }
         Ok((MerkleRoot::from_bytes(root.to_bytes()), matches))
+    }
+
+    /// Extracts the verified Merkle root and matched transaction hashes from the tree.
+    pub fn extract_matches(&self) -> Result<(MerkleRoot, Vec<Uint256>), EvoError> {
+        let (root, indexed) = self.extract_matches_with_indices()?;
+        Ok((root, indexed.into_iter().map(|(_, h)| h).collect()))
     }
 
     fn bit_at(&self, pos: usize) -> Result<bool, EvoError> {
@@ -68,7 +94,7 @@ impl PartialMerkleTree {
         pos: u32,
         bits_used: &mut usize,
         hashes_used: &mut usize,
-        matches: &mut Vec<Uint256>,
+        matches: &mut Vec<(u32, Uint256)>,
     ) -> Result<Uint256, EvoError> {
         let parent_of_match = self.bit_at(*bits_used)?;
         *bits_used += 1;
@@ -82,7 +108,7 @@ impl PartialMerkleTree {
             let h = self.hashes[*hashes_used];
             *hashes_used += 1;
             if height == 0 && parent_of_match {
-                matches.push(h);
+                matches.push((pos, h));
             }
             return Ok(h);
         }
@@ -117,7 +143,7 @@ impl PartialMerkleTree {
 
 #[inline]
 fn calc_tree_width(ntx: u32, height: u32) -> u32 {
-    (ntx + (1u32 << height) - 1) >> height
+    ((u64::from(ntx) + (1u64 << height) - 1) >> height) as u32
 }
 
 fn calc_tree_height(ntx: u32) -> u32 {
@@ -270,7 +296,13 @@ impl Decodable for MnListDiff {
         let deleted_mns = decode_vec(reader)?;
         let mn_list = decode_vec(reader)?;
 
-        let del_q_count = CompactSize::consensus_decode(reader)?.0 as usize;
+        let raw_del_q_count = CompactSize::consensus_decode(reader)?.0;
+        if raw_del_q_count > (firo_primitives::encoding::MAX_VEC_SIZE / 33) as u64 {
+            return Err(EncodeError::OversizedVector {
+                len: raw_del_q_count,
+            });
+        }
+        let del_q_count = raw_del_q_count as usize;
         let mut deleted_quorums = Vec::with_capacity(del_q_count.min(256));
         for _ in 0..del_q_count {
             let qt = LlmqType::from_u8(u8::consensus_decode(reader)?);
@@ -456,5 +488,28 @@ mod tests {
         list.upsert(m1.clone());
         let ordered: Vec<Txid> = list.iter().map(|e| e.pro_reg_tx_hash).collect();
         assert_eq!(ordered, vec![m1.pro_reg_tx_hash, m2.pro_reg_tx_hash]);
+
+        // PartialMerkleTree rejects total_transactions >= 2^31 and non-zero trailing flag bits.
+        let huge_pmt = PartialMerkleTree {
+            total_transactions: u32::MAX,
+            hashes: vec![Uint256::from_bytes([0x11; 32])],
+            flags: vec![0x01],
+        };
+        assert!(huge_pmt.extract_matches().is_err());
+
+        let dirty_flags_pmt = PartialMerkleTree {
+            total_transactions: 1,
+            hashes: vec![Uint256::from_bytes([0x22; 32])],
+            flags: vec![0x81], // bit 0 = match, bit 7 = non-zero unused padding
+        };
+        assert!(dirty_flags_pmt.extract_matches().is_err());
+
+        let clean_pmt = PartialMerkleTree {
+            total_transactions: 1,
+            hashes: vec![Uint256::from_bytes([0x22; 32])],
+            flags: vec![0x01],
+        };
+        let (_, indexed) = clean_pmt.extract_matches_with_indices().unwrap();
+        assert_eq!(indexed, vec![(0, Uint256::from_bytes([0x22; 32]))]);
     }
 }

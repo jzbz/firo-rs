@@ -157,12 +157,11 @@ impl Encodable for DynBitSet {
 
 impl Decodable for DynBitSet {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
-        let bit_count = CompactSize::consensus_decode(reader)?.0 as usize;
-        if bit_count > 1_000_000 {
-            return Err(EncodeError::OversizedVector {
-                len: bit_count as u64,
-            });
+        let raw_bit_count = CompactSize::consensus_decode(reader)?.0;
+        if raw_bit_count > 1_000_000 {
+            return Err(EncodeError::OversizedVector { len: raw_bit_count });
         }
+        let bit_count = raw_bit_count as usize;
         let byte_len = bit_count.div_ceil(8);
         let mut packed = vec![0u8; byte_len];
         reader.read_exact(&mut packed)?;
