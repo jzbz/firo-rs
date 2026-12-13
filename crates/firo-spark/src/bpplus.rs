@@ -509,19 +509,11 @@ impl BpPlusRef<'_> {
             } else {
                 1usize << (floor_log2(unpadded_m) + 1)
             };
-            let mut c = c_slice.to_vec();
-            c.resize(m, SparkPoint::IDENTITY);
 
             let y = tr.challenge("y");
-            let Some(y_inv) = y.invert() else {
+            if y.is_zero() {
                 return false;
-            };
-            let mut y_nm = y;
-            for _ in 0..rounds {
-                y_nm = y_nm.square();
             }
-            let y_nm_1 = y_nm * y;
-
             let z = tr.challenge("z");
             if z.is_zero() {
                 return false;
@@ -529,17 +521,45 @@ impl BpPlusRef<'_> {
             let z_sq = z.square();
 
             let mut e = Vec::with_capacity(rounds);
-            let mut e_inv = Vec::with_capacity(rounds);
             for j in 0..rounds {
                 tr.add_point("L", &proof.l[j]);
                 tr.add_point("R", &proof.r[j]);
                 let ej = tr.challenge("e");
-                let Some(ej_inv) = ej.invert() else {
+                if ej.is_zero() {
                     return false;
-                };
+                }
                 e.push(ej);
-                e_inv.push(ej_inv);
             }
+
+            // Batch-invert [y, e[0], ..., e[rounds - 1]] in a single scalar inversion.
+            let mut to_inv = Vec::with_capacity(1 + rounds);
+            to_inv.push(y);
+            to_inv.extend_from_slice(&e);
+            let mut prefix = Vec::with_capacity(to_inv.len());
+            let mut acc = SparkScalar::ONE;
+            for &val in &to_inv {
+                prefix.push(acc);
+                acc *= val;
+            }
+            let Some(mut inv_acc) = acc.invert() else {
+                return false;
+            };
+            let mut invs = vec![SparkScalar::ZERO; to_inv.len()];
+            for idx in (0..to_inv.len()).rev() {
+                invs[idx] = inv_acc * prefix[idx];
+                inv_acc *= to_inv[idx];
+            }
+            let y_inv = invs[0];
+            let e_inv = &invs[1..];
+
+            // Compute both `sum_y = sum_{k=1..=nm} y^k` and `y_nm = y^(nm)` in `rounds` squarings.
+            let mut sum_y = y;
+            let mut y_nm = y;
+            for _ in 0..rounds {
+                sum_y += sum_y * y_nm;
+                y_nm = y_nm.square();
+            }
+            let y_nm_1 = y_nm * y;
 
             tr.add_point("A1", &proof.a1);
             tr.add_point("B", &proof.b);
@@ -550,8 +570,8 @@ impl BpPlusRef<'_> {
             let e1_sq = e1.square();
 
             let mut c_scalar = (-e1_sq) * z_sq * y_nm_1 * w;
-            for cj in &c {
-                points.push(*cj);
+            for &cj in *c_slice {
+                points.push(cj);
                 scalars.push(c_scalar);
                 c_scalar *= z_sq;
             }
@@ -568,16 +588,6 @@ impl BpPlusRef<'_> {
             h_scalar += w * proof.d1;
 
             let nm = n * m;
-            let mut d = vec![SparkScalar::ZERO; nm];
-            d[0] = z_sq;
-            for i in 1..n {
-                d[i] = d[i - 1] + d[i - 1];
-            }
-            for j in 1..m {
-                for i in 0..n {
-                    d[j * n + i] = d[(j - 1) * n + i] * z_sq;
-                }
-            }
 
             let mut sum_d = z_sq;
             let mut temp_z = sum_d;
@@ -589,35 +599,44 @@ impl BpPlusRef<'_> {
             }
             sum_d *= self.two_n_minus_one;
 
-            let mut sum_y = SparkScalar::ZERO;
-            let mut track = y;
-            for _ in 0..nm {
-                sum_y += track;
-                track *= y;
-            }
-
             g_scalar +=
                 w * (proof.r1 * y * proof.s1 + e1_sq * (y_nm_1 * z * sum_d + (z_sq - z) * sum_y));
 
+            // Expand Bulletproofs s-vector in nm - 1 multiplications instead of O(nm * rounds).
+            let mut s = vec![SparkScalar::ZERO; nm];
+            let mut s0 = SparkScalar::ONE;
+            for &ej_inv in e_inv {
+                s0 *= ej_inv;
+            }
+            s[0] = s0;
+            for k in 0..rounds {
+                let step = 1usize << k;
+                let e_sq = e[rounds - 1 - k].square();
+                for i in 0..step {
+                    s[step + i] = s[i] * e_sq;
+                }
+            }
+
+            let w_r1_e1 = w * proof.r1 * e1;
+            let w_s1_e1 = w * proof.s1 * e1;
+            let w_e1_sq = w * e1_sq;
+            let w_e1_sq_z = w_e1_sq * z;
+
             let mut iter_y_inv = SparkScalar::ONE;
             let mut iter_y_nm = y_nm;
-            for i in 0..nm {
-                let mut g_coeff = proof.r1 * e1 * iter_y_inv;
-                let mut h_coeff = proof.s1 * e1;
-                for j in 0..rounds {
-                    if ((i >> j) & 1) != 0 {
-                        g_coeff *= e[rounds - j - 1];
-                        h_coeff *= e_inv[rounds - j - 1];
-                    } else {
-                        h_coeff *= e[rounds - j - 1];
-                        g_coeff *= e_inv[rounds - j - 1];
-                    }
+            let mut z_chunk = z_sq;
+            for chunk_j in 0..m {
+                let mut d_val = z_chunk;
+                for bit_i in 0..n {
+                    let i = chunk_j * n + bit_i;
+                    scalars[2 * i] += w_r1_e1 * iter_y_inv * s[i] + w_e1_sq_z;
+                    scalars[2 * i + 1] +=
+                        w_s1_e1 * s[nm - 1 - i] - w_e1_sq * (d_val * iter_y_nm) - w_e1_sq_z;
+                    iter_y_inv *= y_inv;
+                    iter_y_nm *= y_inv;
+                    d_val = d_val + d_val;
                 }
-                scalars[2 * i] += w * (g_coeff + e1_sq * z);
-                scalars[2 * i + 1] += w * (h_coeff - e1_sq * (d[i] * iter_y_nm + z));
-
-                iter_y_inv *= y_inv;
-                iter_y_nm *= y_inv;
+                z_chunk *= z_sq;
             }
 
             for j in 0..rounds {
