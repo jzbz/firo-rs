@@ -184,6 +184,11 @@ pub fn segwit_v0_sighash(
     amount: Amount,
     sighash_type: SighashType,
 ) -> Sha256d {
+    if input_index >= tx.inputs.len() {
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        return Sha256d::from_bytes(one);
+    }
     let hash_none = sighash_type.base_type() == SighashType::NONE.0;
     let hash_single = sighash_type.base_type() == SighashType::SINGLE.0;
     let anyone_can_pay = sighash_type.anyone_can_pay();
@@ -224,7 +229,7 @@ pub fn segwit_v0_sighash(
 
     let txin = &tx.inputs[input_index];
     let mut engine = Sha256dEngine::new();
-    let _ = tx.version.consensus_encode(&mut engine);
+    let _ = tx.packed_version().consensus_encode(&mut engine);
     let _ = hash_prevouts.consensus_encode(&mut engine);
     let _ = hash_sequence.consensus_encode(&mut engine);
     let _ = txin.previous_output.consensus_encode(&mut engine);
@@ -280,5 +285,60 @@ mod tests {
         let mut expected = [0u8; 32];
         expected[0] = 1;
         assert_eq!(h.as_bytes(), &expected);
+    }
+
+    #[test]
+    fn segwit_v0_sighash_encodes_4byte_version_and_guards_oob() {
+        let script = ScriptBuf::new_p2pkh(&PubkeyHash::from_bytes([0x22; 20]));
+        let tx = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::new(Txid::from_bytes([0x11; 32]), 0),
+                ScriptBuf::new(),
+            )],
+            outputs: vec![TxOut::new(Amount::ONE_FIRO, script.clone())],
+            lock_time: 0x0000_0011,
+            extra_payload: vec![],
+        };
+        let amount = Amount::from_sat(600_000_000);
+        let got = segwit_v0_sighash(&tx, 0, &script, amount, SighashType::ALL);
+
+        // Compute BIP143 preimage explicitly with 4-byte LE nVersion:
+        let mut hp = Sha256dEngine::new();
+        let _ = tx.inputs[0].previous_output.consensus_encode(&mut hp);
+        let hash_prevouts = hp.finalize();
+
+        let mut hs = Sha256dEngine::new();
+        let _ = tx.inputs[0].sequence.consensus_encode(&mut hs);
+        let hash_sequence = hs.finalize();
+
+        let mut ho = Sha256dEngine::new();
+        let _ = tx.outputs[0].consensus_encode(&mut ho);
+        let hash_outputs = ho.finalize();
+
+        let mut preimage = Sha256dEngine::new();
+        let _ = 1i32.consensus_encode(&mut preimage);
+        let _ = hash_prevouts.consensus_encode(&mut preimage);
+        let _ = hash_sequence.consensus_encode(&mut preimage);
+        let _ = tx.inputs[0].previous_output.consensus_encode(&mut preimage);
+        let _ = script.consensus_encode(&mut preimage);
+        let _ = amount.consensus_encode(&mut preimage);
+        let _ = tx.inputs[0].sequence.consensus_encode(&mut preimage);
+        let _ = hash_outputs.consensus_encode(&mut preimage);
+        let _ = tx.lock_time.consensus_encode(&mut preimage);
+        let _ = SighashType::ALL.0.consensus_encode(&mut preimage);
+        let expected = preimage.finalize();
+
+        assert_eq!(
+            got, expected,
+            "segwit_v0_sighash must encode 4-byte nVersion"
+        );
+
+        // Out-of-bounds input_index must not panic (mirrors legacy_sighash returning 1).
+        let oob = segwit_v0_sighash(&tx, 1, &script, amount, SighashType::ALL);
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        assert_eq!(oob.as_bytes(), &one);
     }
 }
