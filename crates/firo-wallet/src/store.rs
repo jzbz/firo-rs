@@ -232,6 +232,20 @@ fn outpoint_key(op: &OutPoint) -> String {
     format!("{}:{}", op.txid, op.vout)
 }
 
+const fn earliest_confirmed_height(existing: Option<u32>, incoming: Option<u32>) -> Option<u32> {
+    match (existing, incoming) {
+        (Some(old), Some(new)) => {
+            if old < new {
+                Some(old)
+            } else {
+                Some(new)
+            }
+        }
+        (Some(old), None) => Some(old),
+        (None, new) => new,
+    }
+}
+
 /// Summary of wallet state changes produced by [`WalletStore::revert_to_height`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReorgReport {
@@ -396,19 +410,14 @@ impl WalletStore for MemoryStore {
 
     fn upsert_utxo(&mut self, utxo: TransparentUtxo) -> Result<(), WalletError> {
         let key = outpoint_key(&utxo.outpoint);
-        // Preserve spent status and spent height if an already-spent UTXO is re-scanned.
-        let prev_spent = self
-            .snapshot
-            .utxos
-            .get(&key)
-            .map(|existing| (existing.spent, existing.spent_height));
+        // Preserve confirmed height and earliest spent metadata across rescans.
         let mut record = utxo;
-        if let Some((was_spent, prev_spent_height)) = prev_spent
-            && was_spent
-        {
-            record.spent = true;
-            if record.spent_height.is_none() {
-                record.spent_height = prev_spent_height;
+        if let Some(existing) = self.snapshot.utxos.get(&key) {
+            record.height = earliest_confirmed_height(existing.height, record.height);
+            if existing.spent {
+                record.spent = true;
+                record.spent_height =
+                    earliest_confirmed_height(existing.spent_height, record.spent_height);
             }
         }
         self.snapshot.utxos.insert(key, record);
@@ -423,9 +432,7 @@ impl WalletStore for MemoryStore {
         let key = outpoint_key(outpoint);
         if let Some(u) = self.snapshot.utxos.get_mut(&key) {
             u.spent = true;
-            if spent_height.is_some() {
-                u.spent_height = spent_height;
-            }
+            u.spent_height = earliest_confirmed_height(u.spent_height, spent_height);
             return Ok(true);
         }
         Ok(false)
@@ -446,18 +453,19 @@ impl WalletStore for MemoryStore {
 
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
         let key = coin.coin_hash.to_string();
-        let prev_spent = self
-            .snapshot
-            .spark_coins
-            .get(&key)
-            .map(|existing| (existing.spent, existing.spent_height));
         let mut record = coin;
-        if let Some((was_spent, prev_spent_height)) = prev_spent
-            && was_spent
-        {
-            record.spent = true;
-            if record.spent_height.is_none() {
-                record.spent_height = prev_spent_height;
+        if let Some(existing) = self.snapshot.spark_coins.get(&key) {
+            record.height = earliest_confirmed_height(existing.height, record.height);
+            if record.serial_bytes == [0u8; 32] && existing.serial_bytes != [0u8; 32] {
+                record.serial_bytes = existing.serial_bytes;
+            }
+            if record.tag_bytes.is_empty() && !existing.tag_bytes.is_empty() {
+                record.tag_bytes.clone_from(&existing.tag_bytes);
+            }
+            if existing.spent {
+                record.spent = true;
+                record.spent_height =
+                    earliest_confirmed_height(existing.spent_height, record.spent_height);
             }
         }
         self.snapshot.spark_coins.insert(key, record);
@@ -473,9 +481,7 @@ impl WalletStore for MemoryStore {
         for coin in self.snapshot.spark_coins.values_mut() {
             if coin.tag_bytes == tag_bytes {
                 coin.spent = true;
-                if spent_height.is_some() {
-                    coin.spent_height = spent_height;
-                }
+                coin.spent_height = earliest_confirmed_height(coin.spent_height, spent_height);
                 found = true;
             }
         }
@@ -529,6 +535,10 @@ impl WalletStore for MemoryStore {
         if self.snapshot.synced_height > height {
             self.snapshot.synced_height = height;
         }
+
+        // Cached cover sets do not record a block height; invalidate them on reorg so
+        // callers refresh against the active chain tip before building new Spark spends.
+        self.snapshot.cover_sets.clear();
 
         Ok(report)
     }
@@ -1020,4 +1030,100 @@ impl WalletStore for EncryptedFileStore {
 #[allow(dead_code)]
 pub(crate) fn decode_stored<T: firo_primitives::Decodable>(bytes: &[u8]) -> Result<T, WalletError> {
     Ok(deserialize(bytes)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_utxo(height: Option<u32>) -> TransparentUtxo {
+        TransparentUtxo {
+            outpoint: OutPoint::new(Txid::from_bytes([0x11; 32]), 0),
+            value: Amount::from_sat(50_000),
+            script_pubkey_bytes: vec![0x76, 0xa9],
+            height,
+            spent: false,
+            spent_height: None,
+            derivation: Some((false, 0)),
+        }
+    }
+
+    fn sample_spark_coin(height: Option<u32>) -> SparkCoinRecord {
+        SparkCoinRecord {
+            coin_bytes: vec![0x01, 0x02],
+            coin_hash: Uint256::from_bytes([0x22; 32]),
+            txid: Txid::from_bytes([0x33; 32]),
+            vout: 0,
+            cover_set_id: 1,
+            height,
+            diversifier: 1,
+            value: 100_000,
+            k_bytes: [0x44; 32],
+            memo: String::new(),
+            serial_bytes: [0x55; 32],
+            tag_bytes: vec![0x02; 34],
+            spent: false,
+            spent_height: None,
+        }
+    }
+
+    #[test]
+    fn rescan_preserves_confirmed_heights_and_reorg_invalidates_cover_sets() {
+        let mut store = MemoryStore::new();
+
+        // Confirm UTXO at height 100, then rescan from mempool (height: None).
+        let utxo = sample_utxo(Some(100));
+        let op = utxo.outpoint;
+        store.upsert_utxo(utxo).unwrap();
+        store.upsert_utxo(sample_utxo(None)).unwrap();
+        assert_eq!(store.all_utxos()[0].height, Some(100));
+
+        // Spend at height 100, then see conflicting/replayed spend at height 102.
+        assert!(store.mark_utxo_spent(&op, Some(100)).unwrap());
+        assert!(store.mark_utxo_spent(&op, Some(102)).unwrap());
+        assert_eq!(store.all_utxos()[0].spent_height, Some(100));
+
+        // Spark coin: confirm at height 100, rescan from incoming-only/mempool view.
+        let coin = sample_spark_coin(Some(100));
+        let tag = coin.tag_bytes.clone();
+        store.upsert_spark_coin(coin).unwrap();
+        let mut partial = sample_spark_coin(None);
+        partial.serial_bytes = [0u8; 32];
+        partial.tag_bytes = Vec::new();
+        store.upsert_spark_coin(partial).unwrap();
+        let stored_coin = &store.all_spark_coins()[0];
+        assert_eq!(stored_coin.height, Some(100));
+        assert_eq!(stored_coin.serial_bytes, [0x55; 32]);
+        assert_eq!(stored_coin.tag_bytes, tag);
+
+        // Spend Spark coin at 100, replay at 102.
+        assert!(store.mark_spark_tag_spent(&tag, Some(100)).unwrap());
+        assert!(store.mark_spark_tag_spent(&tag, Some(102)).unwrap());
+        assert_eq!(store.all_spark_coins()[0].spent_height, Some(100));
+
+        // Cache a cover set snapshot.
+        store
+            .put_cover_set(CoverSetSnapshot {
+                cover_set_id: 1,
+                block_hash: BlockHash::from_bytes([0xaa; 32]),
+                set_hash: [0xbb; 32],
+                coin_bytes: vec![],
+            })
+            .unwrap();
+        assert!(store.get_cover_set(1).is_some());
+
+        // Revert to 101: neither height-100 spend should be falsely un-spent,
+        // and stale cover sets must be cleared.
+        let report = store.revert_to_height(101).unwrap();
+        assert_eq!(report.transparent_restored, 0);
+        assert_eq!(report.spark_restored, 0);
+        assert!(store.all_utxos()[0].spent);
+        assert!(store.all_spark_coins()[0].spent);
+        assert!(store.get_cover_set(1).is_none());
+
+        // Revert to 99: height-100 outputs should be removed (not stuck as None).
+        let report_99 = store.revert_to_height(99).unwrap();
+        assert_eq!(report_99.transparent_removed, 1);
+        assert_eq!(report_99.spark_removed, 1);
+    }
 }
