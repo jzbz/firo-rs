@@ -99,13 +99,22 @@ pub struct BpPlus {
     two_n_minus_one: SparkScalar,
 }
 
-impl BpPlus {
-    /// Creates a new [`BpPlus`] prover/verifier for `bit_len`-bit values.
-    pub fn new(
+/// Borrowed-generator Bulletproofs+ prover/verifier avoiding generator cloning.
+pub(crate) struct BpPlusRef<'a> {
+    g: SparkPoint,
+    h: SparkPoint,
+    gi: &'a [SparkPoint],
+    hi: &'a [SparkPoint],
+    bit_len: usize,
+    two_n_minus_one: SparkScalar,
+}
+
+impl<'a> BpPlusRef<'a> {
+    pub(crate) fn new(
         g: SparkPoint,
         h: SparkPoint,
-        gi: Vec<SparkPoint>,
-        hi: Vec<SparkPoint>,
+        gi: &'a [SparkPoint],
+        hi: &'a [SparkPoint],
         bit_len: usize,
     ) -> Result<Self, SparkError> {
         if gi.len() != hi.len() || !is_nonzero_pow2(bit_len) {
@@ -125,10 +134,75 @@ impl BpPlus {
             two_n_minus_one,
         })
     }
+}
+
+impl BpPlus {
+    /// Creates a new [`BpPlus`] prover/verifier for `bit_len`-bit values.
+    pub fn new(
+        g: SparkPoint,
+        h: SparkPoint,
+        gi: Vec<SparkPoint>,
+        hi: Vec<SparkPoint>,
+        bit_len: usize,
+    ) -> Result<Self, SparkError> {
+        let checked = BpPlusRef::new(g, h, &gi, &hi, bit_len)?;
+        let two_n_minus_one = checked.two_n_minus_one;
+        Ok(Self {
+            g,
+            h,
+            gi,
+            hi,
+            bit_len,
+            two_n_minus_one,
+        })
+    }
+
+    fn as_ref(&self) -> BpPlusRef<'_> {
+        BpPlusRef {
+            g: self.g,
+            h: self.h,
+            gi: &self.gi,
+            hi: &self.hi,
+            bit_len: self.bit_len,
+            two_n_minus_one: self.two_n_minus_one,
+        }
+    }
 
     /// Generates an aggregated [`BpPlusProof`] proving each `v[j]` lies in `[0, 2^bit_len)`
     /// for commitments `C[j] = v[j]*G + r[j]*H` (`BPPlus::prove`).
     pub fn prove(
+        &self,
+        unpadded_v: &[SparkScalar],
+        unpadded_r: &[SparkScalar],
+        unpadded_c: &[SparkPoint],
+        rng: &mut impl CryptoRng,
+    ) -> Result<BpPlusProof, SparkError> {
+        self.as_ref().prove(unpadded_v, unpadded_r, unpadded_c, rng)
+    }
+
+    /// Verifies a single [`BpPlusProof`].
+    pub fn verify_single(
+        &self,
+        unpadded_c: &[SparkPoint],
+        proof: &BpPlusProof,
+        rng: &mut impl CryptoRng,
+    ) -> bool {
+        self.verify_batch(&[unpadded_c], &[proof], rng)
+    }
+
+    /// Verifies a batch of [`BpPlusProof`]s in a single multi-scalar multiplication (`BPPlus::verify`).
+    pub fn verify_batch(
+        &self,
+        unpadded_c_batch: &[&[SparkPoint]],
+        proofs: &[&BpPlusProof],
+        rng: &mut impl CryptoRng,
+    ) -> bool {
+        self.as_ref().verify_batch(unpadded_c_batch, proofs, rng)
+    }
+}
+
+impl BpPlusRef<'_> {
+    pub(crate) fn prove(
         &self,
         unpadded_v: &[SparkScalar],
         unpadded_r: &[SparkScalar],
@@ -156,8 +230,8 @@ impl BpPlus {
         let mut tr = Transcript::new(LABEL_TRANSCRIPT_BPPLUS);
         tr.add_point("G", &self.g);
         tr.add_point("H", &self.h);
-        tr.add_points("Gi", &self.gi);
-        tr.add_points("Hi", &self.hi);
+        tr.add_points("Gi", self.gi);
+        tr.add_points("Hi", self.hi);
         tr.add_scalar("N", &SparkScalar::from_usize(n));
         tr.add_points("C", unpadded_c);
 
@@ -345,18 +419,7 @@ impl BpPlus {
         })
     }
 
-    /// Verifies a single [`BpPlusProof`].
-    pub fn verify_single(
-        &self,
-        unpadded_c: &[SparkPoint],
-        proof: &BpPlusProof,
-        rng: &mut impl CryptoRng,
-    ) -> bool {
-        self.verify_batch(&[unpadded_c], &[proof], rng)
-    }
-
-    /// Verifies a batch of [`BpPlusProof`]s in a single multi-scalar multiplication (`BPPlus::verify`).
-    pub fn verify_batch(
+    pub(crate) fn verify_batch(
         &self,
         unpadded_c_batch: &[&[SparkPoint]],
         proofs: &[&BpPlusProof],
@@ -409,21 +472,20 @@ impl BpPlus {
             scalars.push(SparkScalar::ZERO);
         }
 
-        // Pre-serialize Gi and Hi once for all proofs in the batch.
-        let ser_gi: Vec<[u8; 34]> = self.gi.iter().map(|p| p.to_bytes()).collect();
-        let ser_hi: Vec<[u8; 34]> = self.hi.iter().map(|p| p.to_bytes()).collect();
+        // Hash the generator prefix into a base transcript once for all proofs in the batch.
+        let mut base_tr = Transcript::new(LABEL_TRANSCRIPT_BPPLUS);
+        base_tr.add_point("G", &self.g);
+        base_tr.add_point("H", &self.h);
+        base_tr.add_points("Gi", self.gi);
+        base_tr.add_points("Hi", self.hi);
+        base_tr.add_scalar("N", &SparkScalar::from_usize(n));
 
         for (c_slice, &proof) in unpadded_c_batch.iter().zip(proofs.iter()) {
             let unpadded_m = c_slice.len();
             let rounds = proof.l.len();
             let w = SparkScalar::random(rng);
 
-            let mut tr = Transcript::new(LABEL_TRANSCRIPT_BPPLUS);
-            tr.add_point("G", &self.g);
-            tr.add_point("H", &self.h);
-            tr.add_bytes_vec("Gi", &ser_gi);
-            tr.add_bytes_vec("Hi", &ser_hi);
-            tr.add_scalar("N", &SparkScalar::from_usize(n));
+            let mut tr = base_tr.clone();
             tr.add_points("C", c_slice);
             tr.add_point("A", &proof.a);
 

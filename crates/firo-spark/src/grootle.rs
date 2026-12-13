@@ -88,6 +88,30 @@ pub struct Grootle {
     pub m: usize,
 }
 
+/// Borrowed-generator Grootle prover/verifier avoiding generator cloning.
+pub(crate) struct GrootleRef<'a> {
+    h: SparkPoint,
+    gi: &'a [SparkPoint],
+    hi: &'a [SparkPoint],
+    n: usize,
+    m: usize,
+}
+
+impl<'a> GrootleRef<'a> {
+    pub(crate) fn new(
+        h: SparkPoint,
+        gi: &'a [SparkPoint],
+        hi: &'a [SparkPoint],
+        n: usize,
+        m: usize,
+    ) -> Result<Self, SparkError> {
+        if n < 2 || m < 2 || gi.len() != n * m || hi.len() != n * m {
+            return Err(SparkError::InvalidProof("invalid Grootle parameters"));
+        }
+        Ok(Self { h, gi, hi, n, m })
+    }
+}
+
 impl Grootle {
     /// Constructs a new [`Grootle`] instance over `(h, gi, hi, n, m)`.
     pub fn new(
@@ -97,16 +121,76 @@ impl Grootle {
         n: usize,
         m: usize,
     ) -> Result<Self, SparkError> {
-        if n < 2 || m < 2 || gi.len() != n * m || hi.len() != n * m {
-            return Err(SparkError::InvalidProof("invalid Grootle parameters"));
-        }
+        let _ = GrootleRef::new(h, &gi, &hi, n, m)?;
         Ok(Self { h, gi, hi, n, m })
+    }
+
+    fn as_ref(&self) -> GrootleRef<'_> {
+        GrootleRef {
+            h: self.h,
+            gi: &self.gi,
+            hi: &self.hi,
+            n: self.n,
+            m: self.m,
+        }
     }
 
     /// Generates a [`GrootleProof`] proving `S[l] - S1 == s*H` and `V[l] - V1 == v*H`
     /// without revealing the secret index `l` (`Grootle::prove`).
     #[allow(clippy::too_many_arguments)]
     pub fn prove(
+        &self,
+        l: usize,
+        s_blind: SparkScalar,
+        s_set: &[SparkPoint],
+        s1: SparkPoint,
+        v_blind: SparkScalar,
+        v_set: &[SparkPoint],
+        v1: SparkPoint,
+        root: &[u8],
+        rng: &mut impl CryptoRng,
+    ) -> Result<GrootleProof, SparkError> {
+        self.as_ref()
+            .prove(l, s_blind, s_set, s1, v_blind, v_set, v1, root, rng)
+    }
+
+    /// Verifies a single [`GrootleProof`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_single(
+        &self,
+        s_set: &[SparkPoint],
+        s1: SparkPoint,
+        v_set: &[SparkPoint],
+        v1: SparkPoint,
+        root: &[u8],
+        size: usize,
+        proof: &GrootleProof,
+        rng: &mut impl CryptoRng,
+    ) -> bool {
+        self.verify_batch(s_set, &[s1], v_set, &[v1], &[root], &[size], &[proof], rng)
+    }
+
+    /// Verifies a batch of [`GrootleProof`]s sharing a monotonic cover set (`Grootle::verify`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_batch(
+        &self,
+        s_set: &[SparkPoint],
+        s1_batch: &[SparkPoint],
+        v_set: &[SparkPoint],
+        v1_batch: &[SparkPoint],
+        roots: &[&[u8]],
+        sizes: &[usize],
+        proofs: &[&GrootleProof],
+        rng: &mut impl CryptoRng,
+    ) -> bool {
+        self.as_ref()
+            .verify_batch(s_set, s1_batch, v_set, v1_batch, roots, sizes, proofs, rng)
+    }
+}
+
+impl GrootleRef<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove(
         &self,
         l: usize,
         s_blind: SparkScalar,
@@ -129,8 +213,8 @@ impl Grootle {
 
         let mut tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
         tr.add_point("H", &self.h);
-        tr.add_points("Gi", &self.gi);
-        tr.add_points("Hi", &self.hi);
+        tr.add_points("Gi", self.gi);
+        tr.add_points("Hi", self.hi);
         tr.add_scalar("n", &SparkScalar::from_usize(self.n));
         tr.add_scalar("m", &SparkScalar::from_usize(self.m));
         tr.add_bytes("root", root);
@@ -150,7 +234,7 @@ impl Grootle {
         }
         let d: Vec<SparkScalar> = a.iter().map(|ai| -ai.square()).collect();
         let mut r_a = SparkScalar::random(rng);
-        let commit_a = vector_commit(&self.gi, &self.hi, &a, &d, self.h, r_a);
+        let commit_a = vector_commit(self.gi, self.hi, &a, &d, self.h, r_a);
 
         // Compute B
         let sigma = convert_to_sigma(l, self.n, self.m);
@@ -159,7 +243,7 @@ impl Grootle {
             .map(|i| a[i] * (SparkScalar::ONE - two * sigma[i]))
             .collect();
         let mut r_b = SparkScalar::random(rng);
-        let commit_b = vector_commit(&self.gi, &self.hi, &sigma, &c, self.h, r_b);
+        let commit_b = vector_commit(self.gi, self.hi, &sigma, &c, self.h, r_b);
 
         // Compute polynomial convolutions P_i_j
         let mut p_i_j: Vec<Vec<SparkScalar>> = vec![Vec::new(); size];
@@ -278,25 +362,8 @@ impl Grootle {
         })
     }
 
-    /// Verifies a single [`GrootleProof`].
     #[allow(clippy::too_many_arguments)]
-    pub fn verify_single(
-        &self,
-        s_set: &[SparkPoint],
-        s1: SparkPoint,
-        v_set: &[SparkPoint],
-        v1: SparkPoint,
-        root: &[u8],
-        size: usize,
-        proof: &GrootleProof,
-        rng: &mut impl CryptoRng,
-    ) -> bool {
-        self.verify_batch(s_set, &[s1], v_set, &[v1], &[root], &[size], &[proof], rng)
-    }
-
-    /// Verifies a batch of [`GrootleProof`]s sharing a monotonic cover set (`Grootle::verify`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_batch(
+    pub(crate) fn verify_batch(
         &self,
         s_set: &[SparkPoint],
         s1_batch: &[SparkPoint],
@@ -361,13 +428,15 @@ impl Grootle {
             .map(|i| decompose(i, self.n, self.m))
             .collect();
 
+        let mut base_tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
+        base_tr.add_point("H", &self.h);
+        base_tr.add_points("Gi", self.gi);
+        base_tr.add_points("Hi", self.hi);
+        base_tr.add_scalar("n", &SparkScalar::from_usize(self.n));
+        base_tr.add_scalar("m", &SparkScalar::from_usize(self.m));
+
         for (t, &proof) in proofs.iter().enumerate() {
-            let mut tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
-            tr.add_point("H", &self.h);
-            tr.add_points("Gi", &self.gi);
-            tr.add_points("Hi", &self.hi);
-            tr.add_scalar("n", &SparkScalar::from_usize(self.n));
-            tr.add_scalar("m", &SparkScalar::from_usize(self.m));
+            let mut tr = base_tr.clone();
             tr.add_bytes("root", roots[t]);
             tr.add_point("S1", &s1_batch[t]);
             tr.add_point("V1", &v1_batch[t]);

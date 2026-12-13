@@ -14,11 +14,11 @@ use firo_primitives::encoding::{
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::bpplus::{BpPlus, BpPlusProof};
+use crate::bpplus::{BpPlusProof, BpPlusRef};
 use crate::chaum::{Chaum, ChaumProofV1, ChaumProofV2, ChaumV2Context, MAX_CHAUM_V2_INPUTS};
 use crate::coin::{Coin, CoinType};
 use crate::error::SparkError;
-use crate::grootle::{Grootle, GrootleProof};
+use crate::grootle::{GrootleProof, GrootleRef};
 use crate::group::SparkPoint;
 use crate::hash::{SparkHash, hash_ser1, hash_val, hash_val1};
 use crate::keys::{FullViewKey, SparkAddress, SpendKey};
@@ -194,10 +194,10 @@ impl SpendTransaction {
             cover_set_representations.insert(id, data.cover_set_representation.clone());
         }
 
-        let grootle = Grootle::new(
+        let grootle = GrootleRef::new(
             params.h,
-            params.g_grootle.clone(),
-            params.h_grootle.clone(),
+            &params.g_grootle,
+            &params.h_grootle,
             params.n_grootle,
             params.m_grootle,
         )?;
@@ -289,13 +289,7 @@ impl SpendTransaction {
             out_coins.push(coin);
         }
 
-        let bp = BpPlus::new(
-            params.g,
-            params.h,
-            params.g_range.clone(),
-            params.h_range.clone(),
-            64,
-        )?;
+        let bp = BpPlusRef::new(params.g, params.h, &params.g_range, &params.h_range, 64)?;
         let range_proof = bp.prove(&range_v, &range_r, &range_c, rng)?;
 
         // Balance proof: sum(C1) - sum(out_coins.C) - (fee + vout)*G == witness * H
@@ -567,23 +561,17 @@ impl SpendTransaction {
         }
 
         // Batch verify all Bulletproofs+ range proofs.
-        let bp = BpPlus::new(
-            params.g,
-            params.h,
-            params.g_range.clone(),
-            params.h_range.clone(),
-            64,
-        )?;
+        let bp = BpPlusRef::new(params.g, params.h, &params.g_range, &params.h_range, 64)?;
         let range_c_refs: Vec<&[SparkPoint]> = range_c_owned.iter().map(Vec::as_slice).collect();
         if !bp.verify_batch(&range_c_refs, &range_proofs, rng) {
             return Ok(false);
         }
 
         // Batch verify Grootle proofs grouped by cover_set_id.
-        let grootle = Grootle::new(
+        let grootle = GrootleRef::new(
             params.h,
-            params.g_grootle.clone(),
-            params.h_grootle.clone(),
+            &params.g_grootle,
+            &params.h_grootle,
             params.n_grootle,
             params.m_grootle,
         )?;
