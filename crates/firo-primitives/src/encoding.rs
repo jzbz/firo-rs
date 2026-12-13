@@ -5,7 +5,6 @@
 //! streaming directly into a hash engine.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -345,12 +344,20 @@ pub fn encode_bytes<W: Write + ?Sized>(bytes: &[u8], writer: &mut W) -> Result<u
 
 /// Decodes a `CompactSize`-prefixed byte vector with [`MAX_VEC_SIZE`] bounds check.
 pub fn decode_bytes<R: Read + ?Sized>(reader: &mut R) -> Result<Vec<u8>, EncodeError> {
+    const CHUNK_SIZE: usize = 64 * 1024;
+
     let len = CompactSize::consensus_decode(reader)?.0;
     if len > MAX_VEC_SIZE as u64 {
         return Err(EncodeError::OversizedVector { len });
     }
-    let mut buf = vec![0u8; len as usize];
-    reader.read_exact(&mut buf)?;
+    let total = len as usize;
+    let mut buf = Vec::with_capacity(total.min(CHUNK_SIZE));
+    while buf.len() < total {
+        let step = (total - buf.len()).min(CHUNK_SIZE);
+        let old_len = buf.len();
+        buf.resize(old_len + step, 0);
+        reader.read_exact(&mut buf[old_len..old_len + step])?;
+    }
     Ok(buf)
 }
 
@@ -486,5 +493,43 @@ mod tests {
             deserialize::<u32>(&[1, 2, 3, 4, 5]),
             Err(EncodeError::TrailingBytes(1))
         );
+    }
+
+    #[test]
+    fn decode_bytes_chunks_reads_without_upfront_allocation() {
+        struct TrackingReader<'a> {
+            inner: &'a [u8],
+            max_read_len: usize,
+        }
+        impl Read for TrackingReader<'_> {
+            fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), EncodeError> {
+                self.max_read_len = self.max_read_len.max(buf.len());
+                self.inner.read_exact(buf)
+            }
+        }
+
+        // 5-byte truncated CompactSize(MAX_VEC_SIZE = 32 MiB)
+        let truncated = [0xfe, 0x00, 0x00, 0x00, 0x02];
+        let mut reader = TrackingReader {
+            inner: &truncated,
+            max_read_len: 0,
+        };
+        assert_eq!(decode_bytes(&mut reader), Err(EncodeError::UnexpectedEof));
+        assert!(
+            reader.max_read_len <= 64 * 1024,
+            "decode_bytes requested {} bytes upfront (expected <= 65536)",
+            reader.max_read_len
+        );
+
+        // Multi-chunk round-trip (> 64 KiB)
+        let payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let encoded = serialize(&payload);
+        let mut reader2 = TrackingReader {
+            inner: &encoded,
+            max_read_len: 0,
+        };
+        let decoded = decode_bytes(&mut reader2).unwrap();
+        assert_eq!(decoded, payload);
+        assert!(reader2.max_read_len <= 64 * 1024);
     }
 }
