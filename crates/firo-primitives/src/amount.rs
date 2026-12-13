@@ -86,6 +86,9 @@ impl Amount {
             return Err(AmountError::Negative);
         }
         let s = s.strip_prefix('+').unwrap_or(s);
+        if s.is_empty() {
+            return Err(AmountError::InvalidFormat);
+        }
         let (whole_str, frac_str) = match s.split_once('.') {
             Some((w, f)) => {
                 if f.contains('.') || f.len() > 8 || (w.is_empty() && f.is_empty()) {
@@ -270,5 +273,19 @@ mod tests {
         let rate = FeeRate::from_sat_per_kb(1000);
         assert_eq!(rate.fee_for_bytes(250), Amount::from_sat(250));
         assert_eq!(rate.fee_for_bytes(0), Amount::ZERO);
+    }
+
+    #[test]
+    fn bare_plus_sign_is_rejected_as_invalid_format() {
+        assert_eq!(Amount::from_firo_str("+"), Err(AmountError::InvalidFormat));
+        assert_eq!(
+            Amount::from_firo_str(" + "),
+            Err(AmountError::InvalidFormat)
+        );
+        assert_eq!(Amount::from_firo_str("+0").unwrap(), Amount::ZERO);
+        assert_eq!(
+            Amount::from_firo_str("+1.5").unwrap(),
+            Amount::from_sat(150_000_000)
+        );
     }
 }
