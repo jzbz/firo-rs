@@ -54,9 +54,9 @@ impl Transcript {
         self.include_flag(FLAG_VECTOR);
         self.include_size(points.len());
         self.include_label(label);
-        for p in points {
-            self.include_data(&p.to_bytes());
-        }
+        SparkPoint::for_each_bytes_batch(points, |bytes| {
+            self.include_data(bytes);
+        });
     }
 
     /// Adds a labeled [`SparkScalar`].
@@ -114,7 +114,8 @@ impl Transcript {
 
     #[inline]
     fn include_size(&mut self, size: usize) {
-        let size_bytes = SparkScalar::from_usize(size).to_bytes();
+        let mut size_bytes = [0u8; 32];
+        size_bytes[24..32].copy_from_slice(&(size as u64).to_be_bytes());
         self.state.update(size_bytes);
     }
 

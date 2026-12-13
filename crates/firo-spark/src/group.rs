@@ -50,6 +50,38 @@ impl SparkPoint {
         bool::from(self.0.is_identity())
     }
 
+    /// Serializes a slice of points to Firo Core's exact 34-byte `GroupElement` format
+    /// using chunked Montgomery batch inversion (one field inversion per 64 points),
+    /// invoking `f` with each serialized 34-byte buffer in order.
+    pub(crate) fn for_each_bytes_batch(
+        points: &[Self],
+        mut f: impl FnMut(&[u8; GROUP_ELEMENT_LEN]),
+    ) {
+        const CHUNK: usize = 64;
+        for chunk in points.chunks(CHUNK) {
+            let mut proj = [ProjectivePoint::GENERATOR; CHUNK];
+            let mut is_id = [false; CHUNK];
+            for (i, p) in chunk.iter().enumerate() {
+                if p.is_identity() {
+                    is_id[i] = true;
+                } else {
+                    proj[i] = p.0;
+                }
+            }
+            let affines = ProjectivePoint::batch_normalize_vartime(&proj);
+            for i in 0..chunk.len() {
+                let mut out = [0u8; GROUP_ELEMENT_LEN];
+                if is_id[i] {
+                    out[33] = 1;
+                } else {
+                    out[0..32].copy_from_slice(&affines[i].x());
+                    out[32] = u8::from(bool::from(affines[i].y_is_odd()));
+                }
+                f(&out);
+            }
+        }
+    }
+
     /// Serializes to Firo Core's exact 34-byte `GroupElement` format.
     pub fn to_bytes(self) -> [u8; GROUP_ELEMENT_LEN] {
         let mut out = [0u8; GROUP_ELEMENT_LEN];
@@ -429,6 +461,21 @@ mod tests {
         }
         assert_eq!(SparkPoint::multi_exp(&pts, &scs), expected);
         assert_eq!(SparkPoint::multi_exp_vartime(&pts, &scs), expected);
+
+        // Verify chunked batch serialization matches `to_bytes` across identity and >64 points.
+        let mut batch_pts = Vec::with_capacity(70);
+        batch_pts.push(SparkPoint::IDENTITY);
+        let mut acc = g;
+        for i in 1..70 {
+            batch_pts.push(if i == 64 { SparkPoint::IDENTITY } else { acc });
+            acc += g;
+        }
+        let mut idx = 0usize;
+        SparkPoint::for_each_bytes_batch(&batch_pts, |b| {
+            assert_eq!(*b, batch_pts[idx].to_bytes());
+            idx += 1;
+        });
+        assert_eq!(idx, batch_pts.len());
 
         // Test edge scalars (0, +1, -1, n-1 with top bit set) and larger window tiers.
         for count in [1usize, 24, 60, 150] {
