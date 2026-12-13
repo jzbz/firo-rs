@@ -261,6 +261,11 @@ impl Coin {
         memo: &str,
         serial_context: Vec<u8>,
     ) -> Result<(Self, SparkScalar, SparkPoint), SparkError> {
+        if address.q1.is_identity() || address.q2.is_identity() {
+            return Err(SparkError::InvalidAddress(
+                "Spark address contains identity point",
+            ));
+        }
         if memo.len() > params.memo_bytes {
             return Err(SparkError::InvalidCoin("memo exceeds maximum length"));
         }

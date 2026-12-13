@@ -211,7 +211,13 @@ impl SpendTransaction {
         let mut chaum_y = Zeroizing::new(Vec::with_capacity(w));
         let mut chaum_z = Zeroizing::new(Vec::with_capacity(w));
 
+        let mut seen_input_tags = alloc::collections::BTreeSet::new();
         for inp in inputs {
+            if inp.tag.is_identity() || !seen_input_tags.insert(inp.tag.to_bytes()) {
+                return Err(SparkError::InvalidTransaction(
+                    "duplicate or identity linking tag in spend inputs",
+                ));
+            }
             let set_id = inp.cover_set_id;
             cover_set_ids.push(set_id);
 
@@ -471,6 +477,7 @@ impl SpendTransaction {
         let mut range_c_owned: Vec<Vec<SparkPoint>> = Vec::with_capacity(transactions.len());
         let mut range_proofs: Vec<&BpPlusProof> = Vec::with_capacity(transactions.len());
         let mut grootle_buckets: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
+        let mut seen_tags = alloc::collections::BTreeSet::new();
 
         for (tx_idx, tx) in transactions.iter().enumerate() {
             let w = tx.cover_set_ids.len();
@@ -487,6 +494,9 @@ impl SpendTransaction {
             {
                 return Ok(false);
             }
+            if tx.out_coins.iter().any(|c| c.coin_type != CoinType::Spend) {
+                return Ok(false);
+            }
             let Some(fee_plus_vout) = tx.fee.checked_add(tx.vout) else {
                 return Ok(false);
             };
@@ -499,6 +509,11 @@ impl SpendTransaction {
                 return Err(SparkError::InvalidTransaction(
                     "bad spend transaction semantics",
                 ));
+            }
+            for tag in &tx.tags {
+                if tag.is_identity() || !seen_tags.insert(tag.to_bytes()) {
+                    return Ok(false);
+                }
             }
 
             range_c_owned.push(tx.out_coins.iter().map(|c| c.c).collect());
@@ -728,7 +743,11 @@ impl SpendTransaction {
         match version {
             SpendTransactionVersion::V1 => {
                 let cover_set_ids: Vec<u64> = decode_vec(reader)?;
-                let map_len = CompactSize::consensus_decode(reader)?.0 as usize;
+                let raw_map_len = CompactSize::consensus_decode(reader)?.0;
+                if raw_map_len > (firo_primitives::encoding::MAX_VEC_SIZE / 40) as u64 {
+                    return Err(EncodeError::OversizedVector { len: raw_map_len });
+                }
+                let map_len = raw_map_len as usize;
                 let mut set_id_block_hash = BTreeMap::new();
                 for _ in 0..map_len {
                     let id = u64::consensus_decode(reader)?;
@@ -782,24 +801,27 @@ impl SpendTransaction {
                 "unsupported Spark spend proof version",
             ));
         }
-        let input_count = CompactSize::consensus_decode(reader)?.0 as usize;
-        let output_count = CompactSize::consensus_decode(reader)?.0 as usize;
-        if input_count == 0
-            || input_count > MAX_CHAUM_V2_INPUTS
-            || output_count == 0
-            || output_count > MAX_SPARK_V2_OUTPUTS
-            || output_count != expected_output_count
+        let raw_input_count = CompactSize::consensus_decode(reader)?.0;
+        let raw_output_count = CompactSize::consensus_decode(reader)?.0;
+        if raw_input_count == 0
+            || raw_input_count > MAX_CHAUM_V2_INPUTS as u64
+            || raw_output_count == 0
+            || raw_output_count > MAX_SPARK_V2_OUTPUTS as u64
+            || raw_output_count != expected_output_count as u64
         {
             return Err(EncodeError::InvalidData("bad Spark V2 dimensions"));
         }
+        let input_count = raw_input_count as usize;
+        let output_count = raw_output_count as usize;
 
         let cover_set_ids: Vec<u64> = decode_fixed_vec(reader, input_count)?;
-        let block_hash_count = CompactSize::consensus_decode(reader)?.0 as usize;
-        if block_hash_count > input_count {
+        let raw_block_hash_count = CompactSize::consensus_decode(reader)?.0;
+        if raw_block_hash_count > raw_input_count {
             return Err(EncodeError::InvalidData(
                 "too many Spark V2 cover-set hashes",
             ));
         }
+        let block_hash_count = raw_block_hash_count as usize;
 
         let mut set_id_block_hash = BTreeMap::new();
         let mut prev_id = 0u64;
@@ -953,15 +975,19 @@ mod tests {
         let sender_addr = ivk.address(1, &params);
         let recip_addr = ivk.address(2, &params);
 
-        // Build a small cover set of 6 coins where coins 2 and 4 belong to us.
+        // Build a small cover set of 6 coins where coins 1, 2, and 4 belong to us.
         let mut cover_set = Vec::new();
         let mut my_inputs = Vec::new();
         for idx in 0..6usize {
             let k = SparkScalar::random(&mut UnwrapErr(SysRng));
             let ctx = alloc::format!("mint-{idx}").into_bytes();
-            let v = if idx == 2 { 300_000_000 } else { 200_000_000 };
+            let v = if idx == 1 || idx == 2 {
+                300_000_000
+            } else {
+                200_000_000
+            };
             let coin = Coin::new(&params, CoinType::Mint, k, &sender_addr, v, "", ctx).unwrap();
-            if idx == 2 || idx == 4 {
+            if idx == 1 || idx == 2 || idx == 4 {
                 let id = coin.identify(&params, &ivk).unwrap();
                 let rec = coin.recover(&params, &fvk, &id).unwrap();
                 my_inputs.push(InputCoinData {
@@ -1056,7 +1082,7 @@ mod tests {
             &params,
             &fvk,
             &sk,
-            &my_inputs,
+            &my_inputs[1..3],
             &cover_set_data,
             &cover_sets,
             10_000_000,
@@ -1096,16 +1122,37 @@ mod tests {
                 .unwrap()
         );
 
-        // Batch verify V1 + V2 together!
+        // Batch verify disjoint V1 + V2 together!
         assert!(
             SpendTransaction::verify_batch(
                 &params,
-                &[dec_v1, dec_v2],
+                &[dec_v1.clone(), dec_v2.clone()],
                 &cover_sets,
                 true,
                 &mut UnwrapErr(SysRng)
             )
             .unwrap()
+        );
+
+        // Duplicate linking tag across a batch must fail verification.
+        assert!(
+            !SpendTransaction::verify_batch(
+                &params,
+                &[dec_v1.clone(), dec_v1],
+                &cover_sets,
+                true,
+                &mut UnwrapErr(SysRng)
+            )
+            .unwrap()
+        );
+
+        // Output coin with CoinType::Mint in a spend tx must fail verification.
+        let mut bad_out = dec_v2;
+        bad_out.out_coins[0].coin_type = CoinType::Mint;
+        assert!(
+            !bad_out
+                .verify(&params, &cover_sets, true, &mut UnwrapErr(SysRng))
+                .unwrap()
         );
     }
 }

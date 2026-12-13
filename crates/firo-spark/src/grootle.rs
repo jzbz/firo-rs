@@ -105,7 +105,14 @@ impl<'a> GrootleRef<'a> {
         n: usize,
         m: usize,
     ) -> Result<Self, SparkError> {
-        if n < 2 || m < 2 || gi.len() != n * m || hi.len() != n * m {
+        let Some(nm) = n.checked_mul(m) else {
+            return Err(SparkError::InvalidProof("Grootle n * m overflow"));
+        };
+        let pow_ok = u32::try_from(m)
+            .ok()
+            .and_then(|mu| n.checked_pow(mu))
+            .is_some();
+        if n < 2 || m < 2 || !pow_ok || gi.len() != nm || hi.len() != nm {
             return Err(SparkError::InvalidProof("invalid Grootle parameters"));
         }
         Ok(Self { h, gi, hi, n, m })

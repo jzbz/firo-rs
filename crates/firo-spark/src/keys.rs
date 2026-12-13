@@ -314,6 +314,20 @@ impl SparkAddress {
             .find(|n| n.spark_hrp().eq_ignore_ascii_case(hrp_str))
             .ok_or(SparkError::InvalidAddress("unknown Spark address HRP"))?;
 
+        // Enforce canonical Bech32m 5-bit stream length (ceil(84 * 8 / 5) = 135) and
+        // zero trailing 3 padding bits to prevent 7-way address malleability.
+        let mut fe_count = 0usize;
+        let mut last_fe = 0u8;
+        for fe in checked.fe32_iter() {
+            fe_count += 1;
+            last_fe = fe.to_u8();
+        }
+        if fe_count != 135 || (last_fe & 0x07) != 0 {
+            return Err(SparkError::InvalidAddress(
+                "non-canonical Bech32m padding or payload length",
+            ));
+        }
+
         let scrambled: Vec<u8> = checked.byte_iter().collect();
         if scrambled.len() != SPARK_ADDRESS_RAW_LEN {
             return Err(SparkError::InvalidAddress("bad Spark address payload size"));
@@ -331,10 +345,15 @@ impl SparkAddress {
             .try_into()
             .unwrap();
 
-        let q1 = SparkPoint::from_bytes(&q1_bytes)
+        let q1 = SparkPoint::from_bytes_strict(&q1_bytes)
             .map_err(|_| SparkError::InvalidAddress("invalid Q1 point"))?;
-        let q2 = SparkPoint::from_bytes(&q2_bytes)
+        let q2 = SparkPoint::from_bytes_strict(&q2_bytes)
             .map_err(|_| SparkError::InvalidAddress("invalid Q2 point"))?;
+        if q1.is_identity() || q2.is_identity() {
+            return Err(SparkError::InvalidAddress(
+                "Spark address contains identity point",
+            ));
+        }
 
         Ok((Self { d, q1, q2 }, network))
     }
@@ -418,7 +437,7 @@ impl SparkAddress {
         m: SparkScalar,
         proof: &OwnershipProof,
     ) -> Result<bool, SparkError> {
-        if proof.a.is_identity() {
+        if proof.a.is_identity() || self.q1.is_identity() || self.q2.is_identity() {
             return Ok(false);
         }
         let h_div = hash_div(&self.d);
@@ -483,5 +502,62 @@ mod tests {
         );
         let s = SparkScalar::member_from_seed(&[0x11; 32]).unwrap();
         assert!(!s.is_zero());
+    }
+
+    #[test]
+    fn spark_address_rejects_identity_points_and_nonzero_bech32m_padding() {
+        use bech32::Fe32IterExt;
+
+        let params = Params::test_params();
+        let sk = SpendKey::random(&mut UnwrapErr(SysRng));
+        let ivk = sk.incoming_view_key(&params);
+        let addr = ivk.address(7, &params);
+
+        // Identity Q1 or Q2 must fail decode, verify_ownership, and Coin::new.
+        let bad_addr = SparkAddress {
+            d: addr.d,
+            q1: SparkPoint::IDENTITY,
+            q2: addr.q2,
+        };
+        let encoded_bad = bad_addr.encode(Network::Mainnet);
+        assert!(SparkAddress::decode(&encoded_bad).is_err());
+        let dummy_proof = OwnershipProof {
+            a: params.g,
+            t1: SparkScalar::ONE,
+            t2: SparkScalar::ONE,
+            t3: SparkScalar::ONE,
+        };
+        assert!(
+            !bad_addr
+                .verify_ownership(&params, SparkScalar::ONE, &dummy_proof)
+                .unwrap()
+        );
+        assert!(
+            crate::Coin::new(
+                &params,
+                crate::CoinType::Mint,
+                SparkScalar::ONE,
+                &bad_addr,
+                1000,
+                "",
+                Vec::new(),
+            )
+            .is_err()
+        );
+
+        // Non-zero trailing Bech32m padding bits (bit 0 set on the 135th Fe32) must fail decode.
+        let valid = addr.encode(Network::Mainnet);
+        let checked = CheckedHrpstring::new::<Bech32m>(&valid).unwrap();
+        let mut fes: Vec<bech32::Fe32> = checked.fe32_iter().collect();
+        assert_eq!(fes.len(), 135);
+        let last_mutated = bech32::Fe32::try_from(fes[134].to_u8() | 0x01).unwrap();
+        fes[134] = last_mutated;
+        let hrp = Hrp::parse(Network::Mainnet.spark_hrp()).unwrap();
+        let malleated: String = fes
+            .into_iter()
+            .with_checksum::<Bech32m>(&hrp)
+            .chars()
+            .collect();
+        assert!(SparkAddress::decode(&malleated).is_err());
     }
 }

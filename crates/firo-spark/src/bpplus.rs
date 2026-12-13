@@ -117,7 +117,8 @@ impl<'a> BpPlusRef<'a> {
         hi: &'a [SparkPoint],
         bit_len: usize,
     ) -> Result<Self, SparkError> {
-        if gi.len() != hi.len() || !is_nonzero_pow2(bit_len) {
+        if gi.len() != hi.len() || !is_nonzero_pow2(bit_len) || bit_len > 128 || gi.len() < bit_len
+        {
             return Err(SparkError::InvalidProof("invalid BPPlus parameters"));
         }
         let mut two_n = SparkScalar::from_u64(2);

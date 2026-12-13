@@ -126,6 +126,40 @@ impl SparkPoint {
         out
     }
 
+    /// Strictly deserializes a canonical wire-encoded 34-byte `GroupElement`.
+    ///
+    /// Rejects non-canonical infinity encodings (`bytes[33] > 1` or non-zero prefix bytes
+    /// when `bytes[33] == 1`), `oddness > 1`, and unreduced `x >= p`. Use [`Self::from_bytes`]
+    /// only where Firo Core's permissive hash-to-curve `secp256k1_ge_set_xo_var` semantics
+    /// are required.
+    pub fn from_bytes_strict(bytes: &[u8; GROUP_ELEMENT_LEN]) -> Result<Self, SparkError> {
+        let oddness = bytes[32];
+        let infinity = bytes[33];
+        if infinity == 1 {
+            if bytes[0..33].iter().all(|&b| b == 0) {
+                return Ok(Self::IDENTITY);
+            }
+            return Err(SparkError::InvalidPoint);
+        }
+        if infinity != 0 || oddness > 1 {
+            return Err(SparkError::InvalidPoint);
+        }
+        let x_bytes: [u8; 32] = bytes[0..32].try_into().unwrap();
+        let x = Option::<FieldElement>::from(FieldElement::from_repr(x_bytes.into()))
+            .ok_or(SparkError::InvalidPoint)?;
+        let rhs = x.square() * x + FieldElement::from(7u64);
+        let mut y = Option::<FieldElement>::from(rhs.sqrt())
+            .ok_or(SparkError::InvalidPoint)?
+            .normalize();
+        if u8::from(bool::from(y.is_odd())) != oddness {
+            y = y.negate(1).normalize();
+        }
+        let ep = Sec1Point::from_affine_coordinates(&x.to_repr(), &y.to_repr(), false);
+        let affine = Option::<AffinePoint>::from(AffinePoint::from_sec1_point(&ep))
+            .ok_or(SparkError::InvalidPoint)?;
+        Ok(Self(ProjectivePoint::from(affine)))
+    }
+
     /// Deserializes a 34-byte `GroupElement` matching `GroupElement::deserialize`
     /// and `secp256k1_ge_set_xo_var` in Firo Core (including `odd >= 2` semantics
     /// used by `hash_generator` and `Hash::finalize_group`!).
@@ -470,7 +504,7 @@ impl Decodable for SparkPoint {
     #[inline]
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let bytes = <[u8; GROUP_ELEMENT_LEN]>::consensus_decode(reader)?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes_strict(&bytes)
             .map_err(|_| EncodeError::InvalidData("invalid Spark group element"))
     }
 }
@@ -489,6 +523,22 @@ mod tests {
         let id_bytes = SparkPoint::IDENTITY.to_bytes();
         assert_eq!(id_bytes[33], 1);
         assert!(SparkPoint::from_bytes(&id_bytes).unwrap().is_identity());
+        assert!(
+            SparkPoint::from_bytes_strict(&id_bytes)
+                .unwrap()
+                .is_identity()
+        );
+
+        let mut bad_inf = id_bytes;
+        bad_inf[33] = 2;
+        assert!(SparkPoint::from_bytes_strict(&bad_inf).is_err());
+        let mut dirty_inf = id_bytes;
+        dirty_inf[0] = 1;
+        assert!(SparkPoint::from_bytes_strict(&dirty_inf).is_err());
+        let mut x_ge_p = [0xffu8; GROUP_ELEMENT_LEN];
+        x_ge_p[32] = 0;
+        x_ge_p[33] = 0;
+        assert!(SparkPoint::from_bytes_strict(&x_ge_p).is_err());
 
         // Compare Pippenger MSM (> 32 terms) against naive sum
         let mut pts = Vec::new();

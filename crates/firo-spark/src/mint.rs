@@ -73,16 +73,31 @@ impl MintTransaction {
         Ok(Self { coins, value_proof })
     }
 
-    /// Verifies the mint transaction's value commitment Schnorr proof.
+    /// Verifies the mint transaction's value commitment Schnorr proof and monetary/coin invariants.
     pub fn verify(&self, params: &Params) -> Result<bool, SparkError> {
         if self.coins.is_empty() {
             return Ok(false);
         }
+        let mut total_value: u64 = 0;
+        let mut seen_s = alloc::collections::BTreeSet::new();
         let mut value_statement = Vec::with_capacity(self.coins.len());
         for coin in &self.coins {
-            if coin.coin_type != CoinType::Mint {
+            if coin.coin_type != CoinType::Mint
+                || coin.v == 0
+                || coin.v > firo_primitives::MAX_MONEY
+                || coin.s.is_identity()
+                || coin.k.is_identity()
+                || !seen_s.insert(coin.s.to_bytes())
+            {
                 return Ok(false);
             }
+            let Some(next_total) = total_value.checked_add(coin.v) else {
+                return Ok(false);
+            };
+            if next_total > firo_primitives::MAX_MONEY {
+                return Ok(false);
+            }
+            total_value = next_total;
             value_statement.push(coin.c + (-params.g) * SparkScalar::from_u64(coin.v));
         }
         let schnorr = Schnorr::new(params.h);
@@ -139,6 +154,9 @@ impl MintTransaction {
         for (idx, &raw) in streams.iter().enumerate() {
             let mut cursor = raw;
             let coin = Coin::decode_with_memo_bytes(&mut cursor, memo_bytes)?;
+            if coin.coin_type != CoinType::Mint {
+                return Err(EncodeError::InvalidData("expected Spark mint coin"));
+            }
             coins.push(coin);
             if idx == 0 {
                 value_proof = SchnorrProof::consensus_decode(&mut cursor)?;
@@ -186,5 +204,35 @@ mod tests {
         let decoded = MintTransaction::deserialize_coin_streams(&refs, params.memo_bytes).unwrap();
         assert_eq!(decoded, mint);
         assert!(decoded.verify(&params).unwrap());
+
+        // MintTransaction::verify rejects v == 0 and identity S/K.
+        let mut zero_tx = decoded.clone();
+        zero_tx.coins[0].v = 0;
+        assert!(!zero_tx.verify(&params).unwrap());
+
+        let mut id_s_tx = decoded;
+        id_s_tx.coins[0].s = crate::SparkPoint::IDENTITY;
+        assert!(!id_s_tx.verify(&params).unwrap());
+
+        // deserialize_coin_streams rejects CoinType::Spend streams.
+        let spend_coin = Coin::new(
+            &params,
+            CoinType::Spend,
+            SparkScalar::random(&mut UnwrapErr(SysRng)),
+            &ivk.address(3, &params),
+            1_000,
+            "",
+            b"ctx".to_vec(),
+        )
+        .unwrap();
+        let mut spend_stream = serialize(&spend_coin);
+        let _ = mint.value_proof.consensus_encode(&mut spend_stream);
+        assert!(
+            MintTransaction::deserialize_coin_streams(
+                &[spend_stream.as_slice()],
+                params.memo_bytes
+            )
+            .is_err()
+        );
     }
 }
