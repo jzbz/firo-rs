@@ -136,15 +136,10 @@ impl SparkPoint {
             y = y.negate(1).normalize();
         }
 
-        // Assemble SEC1 compressed form from normalized (x, y) to construct AffinePoint.
-        let final_odd = bool::from(y.is_odd());
-        let mut sec1 = [0u8; 33];
-        sec1[0] = if final_odd { 0x03 } else { 0x02 };
-        sec1[1..33].copy_from_slice(&x.to_repr());
-
-        let affine = Sec1Point::from_bytes(sec1)
-            .ok()
-            .and_then(|ep| Option::<AffinePoint>::from(AffinePoint::from_sec1_point(&ep)))
+        // Construct AffinePoint directly from normalized (x, y) via uncompressed SEC1
+        // so k256 does not re-compute the modular square root a second time.
+        let ep = Sec1Point::from_affine_coordinates(&x.to_repr(), &y.to_repr(), false);
+        let affine = Option::<AffinePoint>::from(AffinePoint::from_sec1_point(&ep))
             .ok_or(SparkError::InvalidPoint)?;
 
         // Sanity check x matches normalized x.
