@@ -260,6 +260,10 @@ impl ExtendedPrivKey {
 
     /// Derives a single child extended private key (hardened or normal).
     pub fn derive_child(&self, child: ChildNumber) -> Result<Self, CryptoError> {
+        let (ChildNumber::Normal(idx) | ChildNumber::Hardened(idx)) = child;
+        if idx >= HARDENED_BIT {
+            return Err(CryptoError::InvalidBip32("child index >= 2^31"));
+        }
         let depth = self
             .depth
             .checked_add(1)
@@ -353,6 +357,11 @@ impl ExtendedPrivKey {
             let depth = raw[4];
             let parent_fingerprint: [u8; 4] = raw[5..9].try_into().unwrap();
             let child_number = u32::from_be_bytes(raw[9..13].try_into().unwrap());
+            if depth == 0 && (parent_fingerprint != [0u8; 4] || child_number != 0) {
+                return Err(CryptoError::InvalidBip32(
+                    "depth-0 xprv must have zero parent fingerprint and child number",
+                ));
+            }
             let chain_code: [u8; 32] = raw[13..45].try_into().unwrap();
             let secret_key = SecretKey::from_slice(&raw[46..78])?;
             Ok(Self {
@@ -413,10 +422,16 @@ impl ExtendedPubKey {
 
     /// Derives a non-hardened child extended public key.
     pub fn derive_child(&self, child: ChildNumber) -> Result<Self, CryptoError> {
-        if child.is_hardened() {
-            return Err(CryptoError::InvalidBip32(
-                "cannot derive hardened child from extended public key",
-            ));
+        let idx = match child {
+            ChildNumber::Normal(i) => i,
+            ChildNumber::Hardened(_) => {
+                return Err(CryptoError::InvalidBip32(
+                    "cannot derive hardened child from extended public key",
+                ));
+            }
+        };
+        if idx >= HARDENED_BIT {
+            return Err(CryptoError::InvalidBip32("normal child index >= 2^31"));
         }
         let depth = self
             .depth
@@ -482,6 +497,11 @@ impl ExtendedPubKey {
         let depth = raw[4];
         let parent_fingerprint: [u8; 4] = raw[5..9].try_into().unwrap();
         let child_number = u32::from_be_bytes(raw[9..13].try_into().unwrap());
+        if depth == 0 && (parent_fingerprint != [0u8; 4] || child_number != 0) {
+            return Err(CryptoError::InvalidBip32(
+                "depth-0 xpub must have zero parent fingerprint and child number",
+            ));
+        }
         let chain_code: [u8; 32] = raw[13..45].try_into().unwrap();
         let public_key = PublicKey::from_slice(&raw[45..78])?;
         Ok(Self {
@@ -550,5 +570,38 @@ mod tests {
     fn firo_bip44_path() {
         let p = DerivationPath::bip44(Network::Mainnet, 0, 0, 5).unwrap();
         assert_eq!(alloc::format!("{p}"), "m/44'/136'/0'/0/5");
+    }
+
+    #[test]
+    fn rejects_out_of_range_child_number_and_invalid_depth_zero_keys() {
+        let seed = [0x42u8; 16];
+        let m = ExtendedPrivKey::from_seed(&seed, Network::Mainnet).unwrap();
+        let m_pub = m.to_xpub();
+
+        assert!(m.derive_child(ChildNumber::Normal(HARDENED_BIT)).is_err());
+        assert!(m.derive_child(ChildNumber::Hardened(HARDENED_BIT)).is_err());
+        assert!(
+            m_pub
+                .derive_child(ChildNumber::Normal(HARDENED_BIT))
+                .is_err()
+        );
+
+        // BIP32 Test Vector 5: depth == 0 with non-zero parent fingerprint or non-zero child number.
+        assert!(ExtendedPubKey::decode(
+            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6LBpB85b3D2yc8sfvZU521AAwdZafEz7mnzBBsz4wKY5fTtTQBm"
+        )
+        .is_err());
+        assert!(ExtendedPrivKey::decode(
+            "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFGTQQD3dC4H2D5GBj7vWvSQaaBv5cxi9gafk7NF3pnBju6dwKvH"
+        )
+        .is_err());
+        assert!(ExtendedPubKey::decode(
+            "xpub661MyMwAqRbcEYS8w7XLSVeEsBXy79zSzH1J8vCdxAZningWLdN3zgtU6Txnt3siSujt9RCVYsx4qHZGc62TG4McvMGcAUjeuwZdduYWWFn"
+        )
+        .is_err());
+        assert!(ExtendedPrivKey::decode(
+            "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFAzHGBP2UuGCqWLTAPLcMtD9y5gkZ6Eq3Rjuahrv17fEQ3Qen6J"
+        )
+        .is_err());
     }
 }
