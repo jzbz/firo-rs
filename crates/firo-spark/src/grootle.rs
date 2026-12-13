@@ -463,7 +463,7 @@ impl Grootle {
             scalars.push(commit_scalars[i]);
         }
 
-        SparkPoint::multi_exp(&points, &scalars).is_identity()
+        SparkPoint::multi_exp_vartime(&points, &scalars).is_identity()
     }
 }
 

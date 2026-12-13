@@ -150,7 +150,7 @@ impl Schnorr {
             c_power *= c;
         }
 
-        Ok(SparkPoint::multi_exp(&points, &scalars).is_identity())
+        Ok(SparkPoint::multi_exp_vartime(&points, &scalars).is_identity())
     }
 }
 

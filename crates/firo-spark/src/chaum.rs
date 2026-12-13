@@ -281,7 +281,7 @@ impl Chaum {
             scalars.push((-w) * proof.t1[i]);
         }
 
-        Ok(SparkPoint::multi_exp(&points, &scalars).is_identity())
+        Ok(SparkPoint::multi_exp_vartime(&points, &scalars).is_identity())
     }
 
     /// Verifies a single-input v1 proof directly (`Chaum::verify_single_input`).

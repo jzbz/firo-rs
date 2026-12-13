@@ -556,7 +556,7 @@ impl BpPlus {
         points.push(self.h);
         scalars.push(h_scalar);
 
-        SparkPoint::multi_exp(&points, &scalars).is_identity()
+        SparkPoint::multi_exp_vartime(&points, &scalars).is_identity()
     }
 }
 

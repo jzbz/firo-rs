@@ -10,12 +10,13 @@ use alloc::vec::Vec;
 use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
-use k256::elliptic_curve::Group;
 use k256::elliptic_curve::ff::PrimeField;
 use k256::elliptic_curve::hazmat::FieldArithmetic;
 use k256::elliptic_curve::point::AffineCoordinates;
 use k256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+use k256::elliptic_curve::{BatchNormalize, Group};
 use k256::{AffinePoint, ProjectivePoint, Sec1Point, Secp256k1};
+use zeroize::Zeroize;
 
 type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
 
@@ -121,9 +122,21 @@ impl SparkPoint {
 
     /// Computes a multi-scalar multiplication `sum_i (scalars[i] * points[i])`.
     ///
-    /// Uses Pippenger's bucket algorithm for larger batches (`>= 32` terms) and
-    /// direct accumulation for small inputs.
+    /// Uses signed-digit Pippenger bucket accumulation with batch-normalized mixed
+    /// affine additions for larger batches (`>= 24` non-trivial terms) and direct
+    /// accumulation for small inputs.
     pub fn multi_exp(points: &[Self], scalars: &[SparkScalar]) -> Self {
+        Self::multi_exp_inner(points, scalars, true)
+    }
+
+    /// Computes a variable-time multi-scalar multiplication `sum_i (scalars[i] * points[i])`
+    /// intended for public verifier inputs (where scalars are public Fiat-Shamir challenges
+    /// and batch weights).
+    pub fn multi_exp_vartime(points: &[Self], scalars: &[SparkScalar]) -> Self {
+        Self::multi_exp_inner(points, scalars, false)
+    }
+
+    fn multi_exp_inner(points: &[Self], scalars: &[SparkScalar], zeroize_scalars: bool) -> Self {
         assert_eq!(
             points.len(),
             scalars.len(),
@@ -133,71 +146,194 @@ impl SparkPoint {
         if n == 0 {
             return Self::IDENTITY;
         }
-        if n < 32 {
-            let mut acc = ProjectivePoint::IDENTITY;
-            for (p, s) in points.iter().zip(scalars.iter()) {
-                if !s.is_zero() && !p.is_identity() {
-                    acc += p.0 * s.0;
+
+        let neg_one = -SparkScalar::ONE;
+        let mut unit_acc = ProjectivePoint::IDENTITY;
+        let mut active_pts: Vec<ProjectivePoint> = Vec::with_capacity(n);
+        let mut active_scs: Vec<SparkScalar> = Vec::with_capacity(n);
+
+        for (&p, &s) in points.iter().zip(scalars.iter()) {
+            if s.is_zero() || p.is_identity() {
+                continue;
+            }
+            if s == SparkScalar::ONE {
+                unit_acc += p.0;
+            } else if s == neg_one {
+                unit_acc -= p.0;
+            } else {
+                active_pts.push(p.0);
+                active_scs.push(s);
+            }
+        }
+
+        let m = active_pts.len();
+        if m == 0 {
+            return Self(unit_acc);
+        }
+        if m < 24 {
+            let mut acc = unit_acc;
+            for (p, s) in active_pts.iter().zip(active_scs.iter()) {
+                acc += *p * s.0;
+            }
+            if zeroize_scalars {
+                for s in &mut active_scs {
+                    s.zeroize();
                 }
             }
             return Self(acc);
         }
 
-        // Pippenger bucketed MSM over 256-bit scalars.
-        let window_bits: usize = if n >= 2048 {
-            10
-        } else if n >= 512 {
-            8
-        } else if n >= 128 {
+        // Batch-normalize active points in 64-point stack chunks using Montgomery's trick
+        // (compatible with no_std/k256 without alloc feature) so bucket accumulation uses
+        // fast mixed projective+affine additions.
+        let mut affine_pts: Vec<AffinePoint> = Vec::with_capacity(m);
+        for chunk in active_pts.chunks(64) {
+            if chunk.len() == 64 {
+                let arr: [ProjectivePoint; 64] = chunk.try_into().unwrap();
+                affine_pts.extend_from_slice(&ProjectivePoint::batch_normalize_vartime(&arr));
+            } else {
+                let mut arr = [ProjectivePoint::GENERATOR; 64];
+                arr[..chunk.len()].copy_from_slice(chunk);
+                let norm = ProjectivePoint::batch_normalize_vartime(&arr);
+                affine_pts.extend_from_slice(&norm[..chunk.len()]);
+            }
+        }
+        drop(active_pts);
+
+        // Signed-digit (Booth) Pippenger bucketed MSM over 256-bit scalars.
+        // Using `num_windows = (256 / c) + 1` ensures the top window has at least
+        // one zero bit above bit 255, so the final carry after recoding is always 0.
+        let window_bits: usize = if m >= 2048 {
+            11
+        } else if m >= 512 {
+            9
+        } else if m >= 128 {
+            7
+        } else if m >= 48 {
             6
         } else {
             5
         };
-        let num_buckets = (1usize << window_bits) - 1;
-        let num_windows = 256usize.div_ceil(window_bits);
+        let half = 1usize << (window_bits - 1);
+        let radix = 1usize << window_bits;
+        let mask = radix - 1;
+        let num_buckets = half;
+        let num_windows = (256 / window_bits) + 1;
 
-        let scalar_bytes: Vec<[u8; 32]> = scalars.iter().map(|s| s.to_bytes()).collect();
-        let mut total = ProjectivePoint::IDENTITY;
-
-        for w in (0..num_windows).rev() {
-            for _ in 0..window_bits {
-                total = total.double();
+        // Precompute signed window digits in window-major order `[w * m + i]` for
+        // sequential cache access during bucket accumulation.
+        let mut digits = alloc::vec![0i16; num_windows * m];
+        for (i, s) in active_scs.iter().enumerate() {
+            let mut sb = s.to_bytes();
+            let limbs = [
+                u64::from_be_bytes(sb[24..32].try_into().unwrap()),
+                u64::from_be_bytes(sb[16..24].try_into().unwrap()),
+                u64::from_be_bytes(sb[8..16].try_into().unwrap()),
+                u64::from_be_bytes(sb[0..8].try_into().unwrap()),
+            ];
+            if zeroize_scalars {
+                sb.zeroize();
             }
 
-            let mut buckets = alloc::vec![ProjectivePoint::IDENTITY; num_buckets];
-            let bit_start = w * window_bits;
+            let mut carry = 0usize;
+            for w in 0..num_windows {
+                let bit_start = w * window_bits;
+                let raw = if bit_start >= 256 {
+                    0
+                } else {
+                    let word = bit_start >> 6;
+                    let bit = bit_start & 63;
+                    let lo = (limbs[word] >> bit) as usize;
+                    let combined = if bit + window_bits > 64 && word + 1 < 4 {
+                        lo | ((limbs[word + 1] << (64 - bit)) as usize)
+                    } else {
+                        lo
+                    };
+                    combined & mask
+                };
+                let val = raw + carry;
+                if val > half {
+                    digits[w * m + i] = (val as isize - radix as isize) as i16;
+                    carry = 1;
+                } else {
+                    digits[w * m + i] = val as i16;
+                    carry = 0;
+                }
+            }
+            debug_assert_eq!(carry, 0);
+        }
+        if zeroize_scalars {
+            for s in &mut active_scs {
+                s.zeroize();
+            }
+        }
 
-            for (pt, sb) in points.iter().zip(scalar_bytes.iter()) {
-                if pt.is_identity() {
-                    continue;
+        let mut buckets = alloc::vec![ProjectivePoint::IDENTITY; num_buckets];
+        let mut populated = alloc::vec![false; num_buckets];
+        let mut total = ProjectivePoint::IDENTITY;
+        let mut total_started = false;
+
+        for w in (0..num_windows).rev() {
+            if total_started {
+                for _ in 0..window_bits {
+                    total = total.double();
                 }
-                let mut val = 0usize;
-                for b in 0..window_bits {
-                    let bit_pos = bit_start + b;
-                    if bit_pos >= 256 {
-                        break;
+            }
+
+            let window_digits = &digits[w * m..(w + 1) * m];
+            for (pt, &digit) in affine_pts.iter().zip(window_digits.iter()) {
+                if digit > 0 {
+                    let idx = (digit as usize) - 1;
+                    if populated[idx] {
+                        buckets[idx] += pt;
+                    } else {
+                        buckets[idx] = ProjectivePoint::from(*pt);
+                        populated[idx] = true;
                     }
-                    let byte_idx = 31 - (bit_pos / 8);
-                    let bit_in_byte = bit_pos % 8;
-                    if (sb[byte_idx] >> bit_in_byte) & 1 != 0 {
-                        val |= 1 << b;
+                } else if digit < 0 {
+                    let idx = ((-digit) as usize) - 1;
+                    let neg_pt = -(*pt);
+                    if populated[idx] {
+                        buckets[idx] += &neg_pt;
+                    } else {
+                        buckets[idx] = ProjectivePoint::from(neg_pt);
+                        populated[idx] = true;
                     }
-                }
-                if val > 0 {
-                    buckets[val - 1] += pt.0;
                 }
             }
 
             let mut running = ProjectivePoint::IDENTITY;
             let mut window_sum = ProjectivePoint::IDENTITY;
-            for bucket in buckets.into_iter().rev() {
-                running += bucket;
-                window_sum += running;
+            let mut running_started = false;
+            for idx in (0..num_buckets).rev() {
+                if populated[idx] {
+                    populated[idx] = false;
+                    if running_started {
+                        running += buckets[idx];
+                    } else {
+                        running = buckets[idx];
+                        running_started = true;
+                    }
+                }
+                if running_started {
+                    window_sum += running;
+                }
             }
-            total += window_sum;
+            if running_started {
+                if total_started {
+                    total += window_sum;
+                } else {
+                    total = window_sum;
+                    total_started = true;
+                }
+            }
         }
 
-        Self(total)
+        if zeroize_scalars {
+            digits.zeroize();
+        }
+
+        Self(total + unit_acc)
     }
 }
 
@@ -292,5 +428,30 @@ mod tests {
             scs.push(s);
         }
         assert_eq!(SparkPoint::multi_exp(&pts, &scs), expected);
+        assert_eq!(SparkPoint::multi_exp_vartime(&pts, &scs), expected);
+
+        // Test edge scalars (0, +1, -1, n-1 with top bit set) and larger window tiers.
+        for count in [1usize, 24, 60, 150] {
+            let mut pts = Vec::with_capacity(count);
+            let mut scs = Vec::with_capacity(count);
+            let mut exp = SparkPoint::IDENTITY;
+            let mut cur_p = g;
+            for i in 0..count {
+                let s = match i % 5 {
+                    0 => SparkScalar::ZERO,
+                    1 => SparkScalar::ONE,
+                    2 => -SparkScalar::ONE,
+                    3 => -SparkScalar::from_u64((i as u64) + 2), // high MSB scalars
+                    _ => SparkScalar::from_u64((i as u64) * 1_000_003 + 17),
+                };
+                let p = if i == 4 { SparkPoint::IDENTITY } else { cur_p };
+                exp += p * s;
+                pts.push(p);
+                scs.push(s);
+                cur_p += g;
+            }
+            assert_eq!(SparkPoint::multi_exp(&pts, &scs), exp);
+            assert_eq!(SparkPoint::multi_exp_vartime(&pts, &scs), exp);
+        }
     }
 }
