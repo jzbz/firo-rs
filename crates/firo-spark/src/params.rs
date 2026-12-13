@@ -44,15 +44,32 @@ impl Params {
         n_grootle: usize,
         m_grootle: usize,
     ) -> Result<Self, SparkError> {
+        if memo_bytes > 251 {
+            return Err(SparkError::InvalidCoin("memo_bytes exceeds 251"));
+        }
+        if max_m_range == 0 {
+            return Err(SparkError::InvalidProof("max_m_range must be non-zero"));
+        }
         if n_grootle < 2 || m_grootle < 3 {
             return Err(SparkError::InvalidProof("invalid Grootle parameters"));
         }
+        let range_len = 64usize
+            .checked_mul(max_m_range)
+            .ok_or(SparkError::InvalidProof("range generator count overflow"))?;
+        let grootle_len = n_grootle
+            .checked_mul(m_grootle)
+            .ok_or(SparkError::InvalidProof("Grootle generator count overflow"))?;
+        let m_u32 = u32::try_from(m_grootle)
+            .map_err(|_| SparkError::InvalidProof("Grootle exponent overflow"))?;
+        n_grootle
+            .checked_pow(m_u32)
+            .ok_or(SparkError::InvalidProof("Grootle cover set size overflow"))?;
+
         let f = hash_generator("F");
         let g = SparkPoint::GENERATOR;
         let h = hash_generator("H");
         let u = hash_generator("U");
 
-        let range_len = 64 * max_m_range;
         let mut g_range = Vec::with_capacity(range_len);
         let mut h_range = Vec::with_capacity(range_len);
         for i in 0..range_len {
@@ -60,7 +77,6 @@ impl Params {
             h_range.push(hash_generator(&format!("H_RANGE {i}")));
         }
 
-        let grootle_len = n_grootle * m_grootle;
         let mut g_grootle = Vec::with_capacity(grootle_len);
         let mut h_grootle = Vec::with_capacity(grootle_len);
         for i in 0..grootle_len {
@@ -97,6 +113,27 @@ impl Params {
     /// Maximum cover-set size (`n_grootle^m_grootle`, i.e. 32,768 deployed).
     #[inline]
     pub fn max_cover_set_size(&self) -> usize {
-        self.n_grootle.pow(self.m_grootle as u32)
+        let exp = u32::try_from(self.m_grootle).unwrap_or(u32::MAX);
+        self.n_grootle.saturating_pow(exp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_new_rejects_invalid_memo_range_and_overflowing_dimensions() {
+        // memo_bytes > 251 breaks 1-byte CompactSize and u8 length prefix in Coin.
+        assert!(Params::new(252, 1, 2, 3).is_err());
+        assert!(Params::new(260, 1, 2, 3).is_err());
+        // max_m_range == 0 cannot prove any range.
+        assert!(Params::new(31, 0, 2, 3).is_err());
+        // Overflowing 64 * max_m_range, n * m, or n^m must return Err instead of panicking.
+        assert!(Params::new(31, usize::MAX, 2, 3).is_err());
+        assert!(Params::new(31, 1, usize::MAX, 3).is_err());
+        assert!(Params::new(31, 1, 2, 100).is_err());
+        // Boundary valid memo_bytes = 251 still works.
+        assert!(Params::new(251, 1, 2, 3).is_ok());
     }
 }
