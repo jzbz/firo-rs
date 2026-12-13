@@ -252,37 +252,44 @@ impl BpPlusRef<'_> {
 
         let mut a_l = Zeroizing::new(Vec::with_capacity(nm));
         let mut a_r = Zeroizing::new(Vec::with_capacity(nm));
+        let alpha = Zeroizing::new(SparkScalar::random(rng));
+        let mut proof_a = self.h * *alpha;
+        let mut bit_idx = 0usize;
         for vj in v.iter() {
             let bits = vj.to_bits_le();
             for &bit in bits.iter().take(n) {
                 let s = SparkScalar::from_u64(u64::from(bit));
                 a_l.push(s);
                 a_r.push(s - SparkScalar::ONE);
+                // When bit == 1: a_l = 1, a_r = 0 -> +gi[bit_idx].
+                // When bit == 0: a_l = 0, a_r = -1 -> -hi[bit_idx].
+                proof_a += SparkPoint::select_ct(-self.hi[bit_idx], self.gi[bit_idx], bit);
+                bit_idx += 1;
             }
         }
-
-        let alpha = Zeroizing::new(SparkScalar::random(rng));
-        let mut a_points = Vec::with_capacity(2 * nm + 1);
-        let mut a_scalars = Zeroizing::new(Vec::with_capacity(2 * nm + 1));
-        a_points.push(self.h);
-        a_scalars.push(*alpha);
-        for i in 0..nm {
-            a_points.push(self.gi[i]);
-            a_scalars.push(a_l[i]);
-            a_points.push(self.hi[i]);
-            a_scalars.push(a_r[i]);
-        }
-        let proof_a = SparkPoint::multi_exp(&a_points, &a_scalars);
         tr.add_point("A", &proof_a);
 
         let y = tr.challenge("y");
+        let y_inv = y.invert().ok_or(SparkError::InvalidScalar)?;
         let z = tr.challenge("z");
         let z_sq = z.square();
 
         let mut y_powers = vec![SparkScalar::ZERO; nm + 2];
+        y_powers[0] = SparkScalar::ONE;
         y_powers[1] = y;
         for i in 2..(nm + 2) {
             y_powers[i] = y_powers[i - 1] * y;
+        }
+        // Precompute y^(-2^k) for each halving round by squaring y_inv.
+        let rounds = floor_log2(nm);
+        let mut y_inv_pow2 = Vec::with_capacity(rounds);
+        if rounds > 0 {
+            let mut cur = y_inv;
+            y_inv_pow2.push(cur);
+            for _ in 1..rounds {
+                cur = cur.square();
+                y_inv_pow2.push(cur);
+            }
         }
 
         let two = SparkScalar::from_u64(2);
@@ -315,27 +322,37 @@ impl BpPlusRef<'_> {
         let mut gi1 = self.gi[..nm].to_vec();
         let mut hi1 = self.hi[..nm].to_vec();
         let mut n1 = nm;
-        let mut proof_l = Vec::new();
-        let mut proof_r = Vec::new();
+        let mut round_idx = rounds;
+        let mut proof_l = Vec::with_capacity(rounds);
+        let mut proof_r = Vec::with_capacity(rounds);
+
+        let mut l_pts = Vec::with_capacity(nm + 2);
+        let mut l_scs = Zeroizing::new(Vec::with_capacity(nm + 2));
+        let mut r_pts = Vec::with_capacity(nm + 2);
+        let mut r_scs = Zeroizing::new(Vec::with_capacity(nm + 2));
 
         while n1 > 1 {
             n1 /= 2;
+            round_idx -= 1;
             let mut d_l = SparkScalar::random(rng);
             let mut d_r = SparkScalar::random(rng);
+
+            let y_n1 = y_powers[n1];
+            let y_n1_inv = y_inv_pow2[round_idx];
 
             let mut c_l = SparkScalar::ZERO;
             let mut c_r = SparkScalar::ZERO;
             for i in 0..n1 {
-                c_l += a1[i] * y_powers[i + 1] * b1[i + n1];
-                c_r += a1[i + n1] * y_powers[n1] * y_powers[i + 1] * b1[i];
+                let y_i1 = y_powers[i + 1];
+                c_l += a1[i] * y_i1 * b1[i + n1];
+                c_r += a1[i + n1] * y_i1 * b1[i];
             }
+            c_r *= y_n1;
 
-            let y_n1_inv = y_powers[n1].invert().ok_or(SparkError::InvalidScalar)?;
-
-            let mut l_pts = Vec::with_capacity(2 * n1 + 2);
-            let mut l_scs = Vec::with_capacity(2 * n1 + 2);
-            let mut r_pts = Vec::with_capacity(2 * n1 + 2);
-            let mut r_scs = Vec::with_capacity(2 * n1 + 2);
+            l_pts.clear();
+            l_scs.clear();
+            r_pts.clear();
+            r_scs.clear();
 
             for i in 0..n1 {
                 l_pts.push(gi1[i + n1]);
@@ -344,7 +361,7 @@ impl BpPlusRef<'_> {
                 l_scs.push(b1[i + n1]);
 
                 r_pts.push(gi1[i]);
-                r_scs.push(a1[i + n1] * y_powers[n1]);
+                r_scs.push(a1[i + n1] * y_n1);
                 r_pts.push(hi1[i + n1]);
                 r_scs.push(b1[i]);
             }
@@ -367,11 +384,13 @@ impl BpPlusRef<'_> {
             tr.add_point("R", &r_pt);
             let e = tr.challenge("e");
             let e_inv = e.invert().ok_or(SparkError::InvalidScalar)?;
+            let e_y_n1_inv = e * y_n1_inv;
+            let y_n1_e_inv = y_n1 * e_inv;
 
             for i in 0..n1 {
-                gi1[i] = gi1[i] * e_inv + gi1[i + n1] * (e * y_n1_inv);
-                hi1[i] = hi1[i] * e + hi1[i + n1] * e_inv;
-                a1[i] = a1[i] * e + a1[i + n1] * y_powers[n1] * e_inv;
+                gi1[i] = SparkPoint::lincomb2_vartime(gi1[i], e_inv, gi1[i + n1], e_y_n1_inv);
+                hi1[i] = SparkPoint::lincomb2_vartime(hi1[i], e, hi1[i + n1], e_inv);
+                a1[i] = a1[i] * e + a1[i + n1] * y_n1_e_inv;
                 b1[i] = b1[i] * e_inv + b1[i + n1] * e;
             }
             gi1.truncate(n1);

@@ -12,8 +12,10 @@ use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
 use k256::elliptic_curve::ff::PrimeField;
 use k256::elliptic_curve::hazmat::FieldArithmetic;
+use k256::elliptic_curve::ops::LinearCombination;
 use k256::elliptic_curve::point::AffineCoordinates;
 use k256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+use k256::elliptic_curve::subtle::{Choice, ConditionallySelectable};
 use k256::elliptic_curve::{BatchNormalize, Group};
 use k256::{AffinePoint, ProjectivePoint, Sec1Point, Secp256k1};
 use zeroize::Zeroize;
@@ -170,6 +172,26 @@ impl SparkPoint {
         // Sanity check x matches normalized x.
         debug_assert_eq!(affine.x().as_slice(), x.to_repr().as_slice());
         Ok(Self(ProjectivePoint::from(affine)))
+    }
+
+    /// Constant-time selection: returns `if_true` when `choice` is `true`, else `if_false`.
+    #[inline]
+    pub(crate) fn select_ct(if_false: Self, if_true: Self, choice: bool) -> Self {
+        Self(ProjectivePoint::conditional_select(
+            &if_false.0,
+            &if_true.0,
+            Choice::from(u8::from(choice)),
+        ))
+    }
+
+    /// Computes `s1 * p1 + s2 * p2` using k256's GLV-accelerated variable-time linear combination
+    /// (for public Fiat-Shamir scalars).
+    #[inline]
+    pub(crate) fn lincomb2_vartime(p1: Self, s1: SparkScalar, p2: Self, s2: SparkScalar) -> Self {
+        Self(ProjectivePoint::lincomb_vartime(&[
+            (p1.0, s1.0),
+            (p2.0, s2.0),
+        ]))
     }
 
     /// Computes a multi-scalar multiplication `sum_i (scalars[i] * points[i])`.
