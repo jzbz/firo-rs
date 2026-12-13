@@ -409,24 +409,18 @@ impl GrootleRef<'_> {
         }
 
         let bind_weight = SparkScalar::random(rng);
-        let commits: Vec<SparkPoint> = s_set
-            .iter()
-            .zip(v_set.iter())
-            .map(|(&s, &v)| s + v * bind_weight)
-            .collect();
+        let set_len = s_set.len();
 
         let nm = self.n * self.m;
         let mut h_scalar = SparkScalar::ZERO;
         let mut gi_scalars = vec![SparkScalar::ZERO; nm];
         let mut hi_scalars = vec![SparkScalar::ZERO; nm];
-        let mut commit_scalars = vec![SparkScalar::ZERO; commits.len()];
+        let mut commit_scalars = vec![SparkScalar::ZERO; set_len];
 
         let mut points = Vec::new();
         let mut scalars = Vec::new();
 
-        let indices: Vec<Vec<usize>> = (0..commits.len())
-            .map(|i| decompose(i, self.n, self.m))
-            .collect();
+        let indices: Vec<Vec<usize>> = (0..set_len).map(|i| decompose(i, self.n, self.m)).collect();
 
         let mut base_tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
         base_tr.add_point("H", &self.h);
@@ -469,7 +463,7 @@ impl GrootleRef<'_> {
             h_scalar += (proof.z_s + bind_weight * proof.z_v) * (-w2);
 
             let mut f_sum = SparkScalar::ZERO;
-            let start_idx = commits.len() - size;
+            let start_idx = set_len - size;
             let end_idx = start_idx + size - 1;
             let mut cursor = start_idx;
             compute_batch_fis(
@@ -503,18 +497,24 @@ impl GrootleRef<'_> {
             }
 
             f_sum += pow;
-            commit_scalars[commits.len() - 1] += pow * w2;
+            commit_scalars[set_len - 1] += pow * w2;
 
-            points.push(s1_batch[t] + v1_batch[t] * bind_weight);
-            scalars.push(f_sum * (-w2));
+            let s1_scalar = f_sum * (-w2);
+            points.push(s1_batch[t]);
+            scalars.push(s1_scalar);
+            points.push(v1_batch[t]);
+            scalars.push(s1_scalar * bind_weight);
 
             let mut x_pow = SparkScalar::ONE;
             for j in 0..self.m {
                 if x_pow.is_zero() {
                     return false;
                 }
-                points.push(proof.x[j] + proof.x1[j] * bind_weight);
-                scalars.push((-x_pow) * w2);
+                let x_scalar = (-x_pow) * w2;
+                points.push(proof.x[j]);
+                scalars.push(x_scalar);
+                points.push(proof.x1[j]);
+                scalars.push(x_scalar * bind_weight);
                 x_pow *= x_chal;
             }
         }
@@ -527,9 +527,14 @@ impl GrootleRef<'_> {
             points.push(self.hi[i]);
             scalars.push(hi_scalars[i]);
         }
-        for i in 0..commits.len() {
-            points.push(commits[i]);
-            scalars.push(commit_scalars[i]);
+        for i in 0..set_len {
+            let sc = commit_scalars[i];
+            if !sc.is_zero() {
+                points.push(s_set[i]);
+                scalars.push(sc);
+                points.push(v_set[i]);
+                scalars.push(sc * bind_weight);
+            }
         }
 
         SparkPoint::multi_exp_vartime(&points, &scalars).is_identity()
