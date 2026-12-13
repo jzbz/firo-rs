@@ -140,14 +140,21 @@ impl Schnorr {
             }
         }
 
-        let mut points = Vec::with_capacity(y_points.len() + 2);
-        let mut scalars = Vec::with_capacity(y_points.len() + 2);
+        let c = self.challenge(y_points, proof.a);
+        if y_points.len() == 1 {
+            if c.is_zero() {
+                return Err(SparkError::InvalidProof(
+                    "unexpected zero Schnorr challenge",
+                ));
+            }
+            return Ok(SparkPoint::lincomb2_vartime(self.g, proof.t, y_points[0], c) == proof.a);
+        }
+
+        let mut points = Vec::with_capacity(y_points.len() + 1);
+        let mut scalars = Vec::with_capacity(y_points.len() + 1);
         points.push(self.g);
         scalars.push(proof.t);
-        points.push(proof.a);
-        scalars.push(-SparkScalar::ONE);
 
-        let c = self.challenge(y_points, proof.a);
         let mut c_power = c;
         for &yp in y_points {
             if c_power.is_zero() {
@@ -160,7 +167,7 @@ impl Schnorr {
             c_power *= c;
         }
 
-        Ok(SparkPoint::multi_exp_vartime(&points, &scalars).is_identity())
+        Ok(SparkPoint::multi_exp_vartime(&points, &scalars) == proof.a)
     }
 }
 

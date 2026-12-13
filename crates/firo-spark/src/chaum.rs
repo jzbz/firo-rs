@@ -378,10 +378,11 @@ impl Chaum {
             return Err(SparkError::InvalidProof("bad Chaum v2 statement sizes"));
         }
         for i in 0..n {
-            if s_pts[i].is_identity()
-                || t_pts[i].is_identity()
-                || self.f * xs[i] + self.g * ys[i] + self.h * zs[i] != s_pts[i]
-                || t_pts[i] * xs[i] + self.g * ys[i] != self.u
+            if s_pts[i].is_identity() || t_pts[i].is_identity() {
+                return Err(SparkError::InvalidProof("invalid Chaum v2 witness"));
+            }
+            let g_y = self.g * ys[i];
+            if self.f * xs[i] + g_y + self.h * zs[i] != s_pts[i] || t_pts[i] * xs[i] + g_y != self.u
             {
                 return Err(SparkError::InvalidProof("invalid Chaum v2 witness"));
             }
@@ -397,8 +398,9 @@ impl Chaum {
             r[i] = SparkScalar::random(rng);
             s[i] = SparkScalar::random(rng);
             t[i] = SparkScalar::random(rng);
-            a1.push(self.f * r[i] + self.g * s[i] + self.h * t[i]);
-            a2.push(t_pts[i] * r[i] + self.g * s[i]);
+            let g_s = self.g * s[i];
+            a1.push(self.f * r[i] + g_s + self.h * t[i]);
+            a2.push(t_pts[i] * r[i] + g_s);
         }
 
         let c = self.challenge_v2(mu, context, s_pts, t_pts, &a1, &a2);
@@ -460,10 +462,12 @@ impl Chaum {
             return false;
         }
 
+        let u_c = self.u * c;
         for i in 0..n {
-            if proof.a1[i] + s_pts[i] * c
-                != self.f * proof.t1[i] + self.g * proof.t2[i] + self.h * proof.t3[i]
-                || proof.a2[i] + self.u * c != t_pts[i] * proof.t1[i] + self.g * proof.t2[i]
+            let g_t2 = self.g * proof.t2[i];
+            let f_t1_h_t3 = SparkPoint::lincomb2_vartime(self.f, proof.t1[i], self.h, proof.t3[i]);
+            if proof.a1[i] + s_pts[i] * c != f_t1_h_t3 + g_t2
+                || proof.a2[i] + u_c != t_pts[i] * proof.t1[i] + g_t2
             {
                 return false;
             }
