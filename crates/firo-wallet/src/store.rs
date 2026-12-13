@@ -1,6 +1,6 @@
 //! Pluggable wallet state storage (`WalletStore`), in-memory store, and JSON file store.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -333,6 +333,8 @@ pub trait WalletStore {
 #[derive(Debug, Clone, Default)]
 pub struct MemoryStore {
     snapshot: WalletSnapshot,
+    /// Secondary index from non-empty Spark linking tag bytes to `spark_coins` map keys.
+    tag_index: HashMap<Vec<u8>, Vec<String>>,
 }
 
 impl MemoryStore {
@@ -343,18 +345,43 @@ impl MemoryStore {
                 next_spark_diversifier: 1,
                 ..WalletSnapshot::default()
             },
+            tag_index: HashMap::new(),
         }
     }
 
     /// Creates a store initialized from an existing [`WalletSnapshot`].
     pub fn from_snapshot(snapshot: WalletSnapshot) -> Self {
-        Self { snapshot }
+        let mut tag_index: HashMap<Vec<u8>, Vec<String>> = HashMap::new();
+        for (key, coin) in &snapshot.spark_coins {
+            if !coin.tag_bytes.is_empty() {
+                tag_index
+                    .entry(coin.tag_bytes.clone())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+        Self {
+            snapshot,
+            tag_index,
+        }
     }
 
     /// Returns a reference to the underlying [`WalletSnapshot`].
     #[inline]
     pub fn snapshot(&self) -> &WalletSnapshot {
         &self.snapshot
+    }
+
+    fn rebuild_tag_index(&mut self) {
+        self.tag_index.clear();
+        for (key, coin) in &self.snapshot.spark_coins {
+            if !coin.tag_bytes.is_empty() {
+                self.tag_index
+                    .entry(coin.tag_bytes.clone())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
     }
 }
 
@@ -456,7 +483,11 @@ impl WalletStore for MemoryStore {
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
         let key = coin.coin_hash.to_string();
         let mut record = coin;
+        let mut prev_tag: Option<Vec<u8>> = None;
         if let Some(existing) = self.snapshot.spark_coins.get(&key) {
+            if !existing.tag_bytes.is_empty() {
+                prev_tag = Some(existing.tag_bytes.clone());
+            }
             record.height = earliest_confirmed_height(existing.height, record.height);
             if record.serial_bytes == [0u8; 32] && existing.serial_bytes != [0u8; 32] {
                 record.serial_bytes = existing.serial_bytes;
@@ -468,6 +499,22 @@ impl WalletStore for MemoryStore {
                 record.spent = true;
                 record.spent_height =
                     earliest_confirmed_height(existing.spent_height, record.spent_height);
+            }
+        }
+        if prev_tag.as_deref() != Some(record.tag_bytes.as_slice()) {
+            if let Some(old_tag) = prev_tag
+                && let Some(keys) = self.tag_index.get_mut(&old_tag)
+            {
+                keys.retain(|k| k != &key);
+                if keys.is_empty() {
+                    self.tag_index.remove(&old_tag);
+                }
+            }
+            if !record.tag_bytes.is_empty() {
+                let entry = self.tag_index.entry(record.tag_bytes.clone()).or_default();
+                if !entry.contains(&key) {
+                    entry.push(key.clone());
+                }
             }
         }
         self.snapshot.spark_coins.insert(key, record);
@@ -482,9 +529,12 @@ impl WalletStore for MemoryStore {
         if tag_bytes.is_empty() {
             return Ok(false);
         }
+        let Some(keys) = self.tag_index.get(tag_bytes) else {
+            return Ok(false);
+        };
         let mut found = false;
-        for coin in self.snapshot.spark_coins.values_mut() {
-            if coin.tag_bytes == tag_bytes {
+        for key in keys {
+            if let Some(coin) = self.snapshot.spark_coins.get_mut(key) {
                 coin.spent = true;
                 coin.spent_height = earliest_confirmed_height(coin.spent_height, spent_height);
                 found = true;
@@ -528,6 +578,9 @@ impl WalletStore for MemoryStore {
             .spark_coins
             .retain(|_, c| c.height.is_none_or(|h| h <= height));
         report.spark_removed = before_spark - self.snapshot.spark_coins.len();
+        if report.spark_removed > 0 {
+            self.rebuild_tag_index();
+        }
 
         for c in self.snapshot.spark_coins.values_mut() {
             if c.spent && c.spent_height.is_some_and(|h| h > height) {
@@ -1189,5 +1242,23 @@ mod tests {
 
         assert!(!store.mark_spark_tag_spent(&[], Some(11)).unwrap());
         assert!(!store.all_spark_coins()[0].spent);
+    }
+
+    #[test]
+    fn spark_tag_index_tracks_snapshot_upsert_and_reorg_removal() {
+        let coin = sample_spark_coin(Some(20));
+        let tag = coin.tag_bytes.clone();
+        let mut store = MemoryStore::new();
+        store.upsert_spark_coin(coin).unwrap();
+
+        // Reloading from snapshot populates the secondary index.
+        let mut reloaded = MemoryStore::from_snapshot(store.snapshot().clone());
+        assert!(reloaded.mark_spark_tag_spent(&tag, Some(25)).unwrap());
+        assert!(reloaded.all_spark_coins()[0].spent);
+
+        // Removing the coin via reorg clears the index entry too.
+        let rep = reloaded.revert_to_height(19).unwrap();
+        assert_eq!(rep.spark_removed, 1);
+        assert!(!reloaded.mark_spark_tag_spent(&tag, Some(30)).unwrap());
     }
 }
