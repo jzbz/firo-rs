@@ -138,6 +138,11 @@ impl BlsSecretKey {
             return Err(CryptoError::InvalidBls("empty master secret key vector"));
         }
         let x = Fr::from_be_bytes_mod_order(id);
+        if x.is_zero() {
+            return Err(CryptoError::InvalidBls(
+                "threshold member ID must be non-zero mod r",
+            ));
+        }
         let mut acc = Fr::zero();
         let mut x_pow = Fr::one();
         for coeff in msk {
@@ -154,10 +159,10 @@ impl BlsSecretKey {
 
     /// Recovers the threshold secret key at `x = 0` via Lagrange interpolation over `(shares, ids)`.
     pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
-        let coeffs = lagrange_coefficients(ids)?;
-        if shares.len() != coeffs.len() {
+        if shares.len() != ids.len() {
             return Err(CryptoError::InvalidBls("shares and ids length mismatch"));
         }
+        let coeffs = lagrange_coefficients(ids)?;
         let mut acc = Fr::zero();
         for (share, lambda) in shares.iter().zip(coeffs.iter()) {
             acc += share.to_scalar() * lambda;
@@ -232,6 +237,11 @@ impl BlsPublicKey {
             return Err(CryptoError::InvalidBls("empty master public key vector"));
         }
         let x = Fr::from_be_bytes_mod_order(id);
+        if x.is_zero() {
+            return Err(CryptoError::InvalidBls(
+                "threshold member ID must be non-zero mod r",
+            ));
+        }
         let mut acc = G1Projective::zero();
         let mut x_pow = Fr::one();
         for coeff in mpk {
@@ -243,10 +253,10 @@ impl BlsPublicKey {
 
     /// Recovers the threshold public key at `x = 0` via Lagrange interpolation.
     pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
-        let coeffs = lagrange_coefficients(ids)?;
-        if shares.len() != coeffs.len() {
+        if shares.len() != ids.len() {
             return Err(CryptoError::InvalidBls("shares and ids length mismatch"));
         }
+        let coeffs = lagrange_coefficients(ids)?;
         let mut acc = G1Projective::zero();
         for (share, lambda) in shares.iter().zip(coeffs.iter()) {
             acc += G1Projective::from(share.0) * lambda;
@@ -326,6 +336,13 @@ impl BlsSignature {
         if self.is_identity() {
             return Ok(false);
         }
+        // Require pairwise distinct messages to prevent BLS rogue-key forgery.
+        let mut seen_msgs = alloc::collections::BTreeSet::new();
+        for &msg in messages {
+            if !seen_msgs.insert(msg) {
+                return Ok(false);
+            }
+        }
         let mut g1s = Vec::with_capacity(pubkeys.len() + 1);
         let mut g2s = Vec::with_capacity(messages.len() + 1);
         g1s.push(G1Affine::generator().neg());
@@ -345,10 +362,10 @@ impl BlsSignature {
     /// Recovers a threshold G2 signature at `x = 0` via Lagrange interpolation
     /// (`bls::Threshold::SignatureRecover`).
     pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
-        let coeffs = lagrange_coefficients(ids)?;
-        if shares.len() != coeffs.len() {
+        if shares.len() != ids.len() {
             return Err(CryptoError::InvalidBls("shares and ids length mismatch"));
         }
+        let coeffs = lagrange_coefficients(ids)?;
         let mut acc = G2Projective::zero();
         for (share, lambda) in shares.iter().zip(coeffs.iter()) {
             acc += G2Projective::from(share.0) * lambda;
@@ -366,6 +383,11 @@ fn lagrange_coefficients(ids: &[[u8; BLS_ID_SIZE]]) -> Result<Vec<Fr>, CryptoErr
         .iter()
         .map(|id| Fr::from_be_bytes_mod_order(id))
         .collect();
+    if xs.iter().any(Fr::is_zero) {
+        return Err(CryptoError::InvalidBls(
+            "threshold member ID must be non-zero mod r",
+        ));
+    }
     let mut coeffs = Vec::with_capacity(xs.len());
     for (i, xi) in xs.iter().enumerate() {
         let mut num = Fr::one();
@@ -1008,6 +1030,25 @@ mod tests {
                 agg.verify_aggregate(&[sk1.public_key(), sk2.public_key()], &[&m1, &m2], scheme)
                     .unwrap()
             );
+            // Duplicate messages must be rejected (rogue-key defense).
+            let s2_dup = sk2.sign(&m1, scheme).unwrap();
+            let agg_dup = BlsSignature::aggregate(&[s1, s2_dup]);
+            assert!(
+                !agg_dup
+                    .verify_aggregate(&[sk1.public_key(), sk2.public_key()], &[&m1, &m1], scheme)
+                    .unwrap()
+            );
         }
+
+        // Zero member ID must be rejected in threshold share evaluation and recovery.
+        let zero_id = [0u8; BLS_ID_SIZE];
+        let one_id = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 1,
+        ];
+        assert!(BlsSecretKey::secret_key_share(core::slice::from_ref(&sk1), &zero_id).is_err());
+        assert!(BlsPublicKey::public_key_share(&[sk1.public_key()], &zero_id).is_err());
+        assert!(BlsSecretKey::recover(&[sk1.clone(), sk2.clone()], &[zero_id, one_id]).is_err());
+        assert!(BlsPublicKey::recover(&[sk1.public_key()], &[one_id, zero_id]).is_err());
     }
 }

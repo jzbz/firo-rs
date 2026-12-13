@@ -63,19 +63,30 @@ fn strip_code_separators(script: &[u8]) -> alloc::vec::Vec<u8> {
         // Skip pushdata payload bytes verbatim so 0xab inside data is preserved.
         let push_len: usize = match op {
             1..=75 => op as usize,
-            0x4c if i < script.len() => {
+            0x4c => {
+                if i >= script.len() {
+                    break;
+                }
                 let n = script[i] as usize;
                 out.push(script[i]);
                 i += 1;
                 n
             }
-            0x4d if i + 2 <= script.len() => {
+            0x4d => {
+                if i + 2 > script.len() {
+                    out.extend_from_slice(&script[i..]);
+                    break;
+                }
                 let n = u16::from_le_bytes([script[i], script[i + 1]]) as usize;
                 out.extend_from_slice(&script[i..i + 2]);
                 i += 2;
                 n
             }
-            0x4e if i + 4 <= script.len() => {
+            0x4e => {
+                if i + 4 > script.len() {
+                    out.extend_from_slice(&script[i..]);
+                    break;
+                }
                 let n = u32::from_le_bytes([script[i], script[i + 1], script[i + 2], script[i + 3]])
                     as usize;
                 out.extend_from_slice(&script[i..i + 4]);
@@ -84,7 +95,7 @@ fn strip_code_separators(script: &[u8]) -> alloc::vec::Vec<u8> {
             }
             _ => 0,
         };
-        let end = (i + push_len).min(script.len());
+        let end = i.saturating_add(push_len).min(script.len());
         out.extend_from_slice(&script[i..end]);
         i = end;
     }
@@ -340,5 +351,21 @@ mod tests {
         let mut one = [0u8; 32];
         one[0] = 1;
         assert_eq!(oob.as_bytes(), &one);
+    }
+
+    #[test]
+    fn strip_code_separators_preserves_truncated_pushdata_and_huge_len() {
+        // Truncated OP_PUSHDATA2 whose single length byte happens to be OP_CODESEPARATOR (0xab).
+        assert_eq!(strip_code_separators(&[0x4d, 0xab]), vec![0x4d, 0xab]);
+        // Truncated OP_PUSHDATA4 with 0xab in length bytes.
+        assert_eq!(
+            strip_code_separators(&[0x4e, 0xab, 0x00]),
+            vec![0x4e, 0xab, 0x00]
+        );
+        // Huge OP_PUSHDATA4 length (u32::MAX) must not overflow on 32-bit targets.
+        assert_eq!(
+            strip_code_separators(&[0x4e, 0xff, 0xff, 0xff, 0xff, 0xab]),
+            vec![0x4e, 0xff, 0xff, 0xff, 0xff, 0xab]
+        );
     }
 }

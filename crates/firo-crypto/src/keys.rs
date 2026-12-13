@@ -160,11 +160,11 @@ pub struct PublicKey {
 }
 
 impl PublicKey {
-    /// Parses a SEC1 compressed (33-byte) or uncompressed (65-byte) public key.
+    /// Parses a SEC1 compressed (33-byte, `0x02`/`0x03`) or uncompressed (65-byte, `0x04`) public key.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let compressed = match bytes.len() {
-            33 => true,
-            65 => false,
+        let compressed = match bytes {
+            [0x02 | 0x03, ..] if bytes.len() == 33 => true,
+            [0x04, ..] if bytes.len() == 65 => false,
             _ => return Err(CryptoError::InvalidPublicKey),
         };
         let key =
@@ -330,5 +330,13 @@ mod tests {
         let (rsig, recid) = sk.sign_digest_recoverable(&digest);
         let recovered = PublicKey::recover_from_digest(&digest, &rsig, recid, true).unwrap();
         assert_eq!(recovered, pk);
+
+        // Non-standard SEC1 Tag::Compact (0x05) 33-byte key must be rejected.
+        let mut compact = pk.to_compressed_bytes();
+        compact[0] = 0x05;
+        assert_eq!(
+            PublicKey::from_slice(&compact),
+            Err(CryptoError::InvalidPublicKey)
+        );
     }
 }
