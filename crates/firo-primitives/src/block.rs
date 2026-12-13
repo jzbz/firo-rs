@@ -191,8 +191,12 @@ impl BlockHeader {
                 n += mtp_hash_value.consensus_encode(writer)?;
                 n += reserved[0].consensus_encode(writer)?;
                 n += reserved[1].consensus_encode(writer)?;
-                if include_mtp_data && let Some(data) = mtp_hash_data {
-                    n += data.consensus_encode(writer)?;
+                if include_mtp_data {
+                    if let Some(data) = mtp_hash_data {
+                        n += data.consensus_encode(writer)?;
+                    } else {
+                        n += MtpHashData::stripped().consensus_encode(writer)?;
+                    }
                 }
             }
             HeaderPow::ProgPow {
@@ -544,5 +548,38 @@ mod tests {
 
         let (_, mut_dup) = compute_merkle_root(&[a, a]);
         assert!(mut_dup);
+    }
+
+    #[test]
+    fn mtp_block_with_none_hash_data_encodes_stripped_marker_and_roundtrips() {
+        let block = Block {
+            header: BlockHeader {
+                version: 0x2000_0000,
+                prev_blockhash: BlockHash::ZERO,
+                merkle_root: MerkleRoot::ZERO,
+                time: 1_550_000_000, // mainnet MTP era
+                bits: 0x1d00_ffff,
+                pow: HeaderPow::Mtp {
+                    nonce: 7,
+                    version_mtp: 0x1000,
+                    mtp_hash_value: Uint256::from_bytes([0x11; 32]),
+                    reserved: [Uint256::ZERO, Uint256::ZERO],
+                    mtp_hash_data: None,
+                },
+            },
+            transactions: alloc::vec![],
+        };
+        let raw = serialize(&block);
+        let mut cursor = raw.as_slice();
+        let decoded = Block::decode_for_network(&mut cursor, Network::Mainnet).unwrap();
+        assert_eq!(cursor, []);
+        assert_eq!(decoded.header.block_hash(), block.header.block_hash());
+        assert!(matches!(
+            decoded.header.pow,
+            HeaderPow::Mtp {
+                mtp_hash_data: Some(ref d),
+                ..
+            } if d.is_stripped()
+        ));
     }
 }
