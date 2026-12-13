@@ -212,38 +212,29 @@ impl EpochContext {
         let num_cache = light_cache_num_items(epoch);
         let num_dataset = full_dataset_num_items(epoch);
         let seed = calculate_epoch_seed(epoch);
+        let num_cache_u32 = num_cache as u32;
+        let fastmod_m = fastmod_compute_m(num_cache_u32);
 
-        let mut cache_bytes = vec![[0u8; 64]; num_cache];
+        let mut light_cache = vec![[0u32; 16]; num_cache];
         let mut item: [u8; 64] = Keccak512::digest(seed).into();
-        cache_bytes[0] = item;
-        for slot in cache_bytes.iter_mut().skip(1) {
+        light_cache[0] = words_from_64(&item);
+        for slot in light_cache.iter_mut().skip(1) {
             item = keccak512_64(&item);
-            *slot = item;
+            *slot = words_from_64(&item);
         }
 
         for _ in 0..LIGHT_CACHE_ROUNDS {
             for i in 0..num_cache {
-                let t = u32::from_le_bytes([
-                    cache_bytes[i][0],
-                    cache_bytes[i][1],
-                    cache_bytes[i][2],
-                    cache_bytes[i][3],
-                ]);
-                let v = (t as usize) % num_cache;
-                let w = (num_cache + i - 1) % num_cache;
-                let mut x = [0u8; 64];
-                for b in 0..64 {
-                    x[b] = cache_bytes[v][b] ^ cache_bytes[w][b];
+                let v = fastmod_u32(light_cache[i][0], fastmod_m, num_cache_u32) as usize;
+                let w = if i == 0 { num_cache - 1 } else { i - 1 };
+                let mut x_words = [0u32; 16];
+                for lane in 0..16 {
+                    x_words[lane] = light_cache[v][lane] ^ light_cache[w][lane];
                 }
-                cache_bytes[i] = keccak512_64(&x);
+                let hashed = keccak512_64(&bytes_from_16_words(&x_words));
+                light_cache[i] = words_from_64(&hashed);
             }
         }
-
-        let light_cache: Vec<[u32; 16]> = cache_bytes.iter().map(words_from_64).collect();
-        drop(cache_bytes);
-
-        let num_cache_u32 = num_cache as u32;
-        let fastmod_m = fastmod_compute_m(num_cache_u32);
 
         let mut ctx = Self {
             epoch,
