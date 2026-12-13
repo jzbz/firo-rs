@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use firo_hashes::{Sha256dEngine, Uint256};
 use firo_primitives::encoding::{
@@ -98,6 +98,7 @@ impl fmt::Debug for RecoveredCoinData {
 }
 
 /// Encrypted recipient payload for [`CoinType::Mint`].
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct MintCoinRecipientData {
     d: [u8; AES_BLOCK_SIZE],
     k: SparkScalar,
@@ -130,6 +131,7 @@ impl Decodable for MintCoinRecipientData {
 }
 
 /// Encrypted recipient payload for [`CoinType::Spend`].
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct SpendCoinRecipientData {
     v: u64,
     d: [u8; AES_BLOCK_SIZE],
@@ -253,7 +255,8 @@ impl Coin {
                     k: nonce_k,
                     padded_memo,
                 };
-                aead_encrypt(prekey, b"Mint coin data", &serialize(&rec))
+                let pt = Zeroizing::new(serialize(&rec));
+                aead_encrypt(prekey, b"Mint coin data", &pt)
             }
             CoinType::Spend => {
                 let rec = SpendCoinRecipientData {
@@ -262,7 +265,8 @@ impl Coin {
                     k: nonce_k,
                     padded_memo,
                 };
-                aead_encrypt(prekey, b"Spend coin data", &serialize(&rec))
+                let pt = Zeroizing::new(serialize(&rec));
+                aead_encrypt(prekey, b"Spend coin data", &pt)
             }
         };
 
@@ -289,14 +293,27 @@ impl Coin {
         let prekey = self.k * ivk.s1();
         let (d, v, nonce_k, padded_memo) = match self.coin_type {
             CoinType::Mint => {
-                let pt = aead_decrypt_and_verify(prekey, b"Mint coin data", &self.r_encrypted)?;
+                let pt = Zeroizing::new(aead_decrypt_and_verify(
+                    prekey,
+                    b"Mint coin data",
+                    &self.r_encrypted,
+                )?);
                 let rec: MintCoinRecipientData = deserialize(&pt)?;
-                (rec.d, self.v, rec.k, rec.padded_memo)
+                (
+                    rec.d,
+                    self.v,
+                    rec.k,
+                    Zeroizing::new(rec.padded_memo.clone()),
+                )
             }
             CoinType::Spend => {
-                let pt = aead_decrypt_and_verify(prekey, b"Spend coin data", &self.r_encrypted)?;
+                let pt = Zeroizing::new(aead_decrypt_and_verify(
+                    prekey,
+                    b"Spend coin data",
+                    &self.r_encrypted,
+                )?);
                 let rec: SpendCoinRecipientData = deserialize(&pt)?;
-                (rec.d, rec.v, rec.k, rec.padded_memo)
+                (rec.d, rec.v, rec.k, Zeroizing::new(rec.padded_memo.clone()))
             }
         };
 

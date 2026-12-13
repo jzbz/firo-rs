@@ -112,9 +112,11 @@ impl SparkScalar {
     pub fn member_from_seed(seed: &[u8; 32]) -> Result<Self, SparkError> {
         let mut cur = Self::from_bytes(seed)?;
         let mut buf = cur.to_bytes();
-        let digest: [u8; 32] = Sha256::digest(buf).into();
+        let mut digest: [u8; 32] = Sha256::digest(buf).into();
         buf.zeroize();
-        cur = Self::from_bytes(&digest)?;
+        let res = Self::from_bytes(&digest);
+        digest.zeroize();
+        cur = res?;
         Ok(cur)
     }
 

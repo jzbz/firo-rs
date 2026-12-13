@@ -12,7 +12,7 @@ use firo_hashes::Sha256dEngine;
 use firo_primitives::Network;
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::SparkError;
 use crate::f4grumble::F4Grumble;
@@ -50,22 +50,18 @@ impl SpendKey {
     /// - `s1 = memberFromSeed(SHA256d("s1_generation" || ser(r)))`
     /// - `s2 = memberFromSeed(SHA256d("s2_generation"))` (pinned historical quirk!)
     pub fn from_r(r: SparkScalar) -> Result<Self, SparkError> {
-        let mut r_bytes = r.to_bytes();
+        let r_bytes = Zeroizing::new(r.to_bytes());
 
         let mut h1 = Sha256dEngine::new();
         h1.input(b"s1_generation");
-        h1.input(&r_bytes);
-        let mut seed1 = h1.finalize().to_bytes();
+        h1.input(&*r_bytes);
+        let seed1 = Zeroizing::new(h1.finalize().to_bytes());
         let s1 = SparkScalar::member_from_seed(&seed1)?;
 
         let mut h2 = Sha256dEngine::new();
         h2.input(b"s2_generation");
-        let mut seed2 = h2.finalize().to_bytes();
+        let seed2 = Zeroizing::new(h2.finalize().to_bytes());
         let s2 = SparkScalar::member_from_seed(&seed2)?;
-
-        r_bytes.zeroize();
-        seed1.zeroize();
-        seed2.zeroize();
 
         Ok(Self { s1, s2, r })
     }
