@@ -413,8 +413,12 @@ pub enum PowError {
         /// Epoch number carried by the supplied [`EpochContext`].
         got: u32,
     },
-    /// Header compact `nBits` target is negative or overflows 256 bits.
+    /// Header compact `nBits` target is negative, zero, or overflows 256 bits.
     InvalidCompactBits(u32),
+    /// Header compact `nBits` target exceeds the network's consensus `powLimit`.
+    TargetAbovePowLimit,
+    /// Requested epoch exceeds [`MAX_SUPPORTED_EPOCH`](crate::MAX_SUPPORTED_EPOCH).
+    EpochOutOfRange(u32),
     /// Recomputed FiroPoW final hash exceeded the target boundary.
     TargetExceeded,
     /// Recomputed `mix_hash` did not match the `mix_hash` committed in the header.
@@ -432,6 +436,12 @@ impl core::fmt::Display for PowError {
                 )
             }
             Self::InvalidCompactBits(bits) => write!(f, "invalid compact nBits: 0x{bits:08x}"),
+            Self::TargetAbovePowLimit => {
+                write!(f, "compact nBits target exceeds network powLimit")
+            }
+            Self::EpochOutOfRange(epoch) => {
+                write!(f, "FiroPoW epoch {epoch} exceeds maximum supported epoch")
+            }
             Self::TargetExceeded => write!(f, "FiroPoW final hash exceeds target boundary"),
             Self::MixHashMismatch => write!(f, "FiroPoW mix_hash mismatch"),
         }
@@ -473,6 +483,12 @@ pub fn verify_header(
     let mix_h256 = reverse_32(*mix_hash.as_bytes());
     let boundary =
         compact_bits_to_boundary(header.bits).ok_or(PowError::InvalidCompactBits(header.bits))?;
+    if boundary == [0u8; 32] {
+        return Err(PowError::InvalidCompactBits(header.bits));
+    }
+    if boundary > network.pow_limit() {
+        return Err(PowError::TargetAbovePowLimit);
+    }
 
     let seed_hash = hash_seed(&header_h256, nonce64);
     let final_h256 = hash_final(&seed_hash, &mix_h256);
@@ -585,5 +601,62 @@ mod tests {
     fn mainnet_epoch_clamping() {
         assert_eq!(clamped_epoch_number(1_205_099, Network::Mainnet), 926);
         assert_eq!(clamped_epoch_number(1_205_100, Network::Mainnet), 650);
+    }
+
+    #[test]
+    fn verify_header_enforces_pow_limit_and_nonzero_bits() {
+        use firo_hashes::{BlockHash, MerkleRoot, MixHash};
+
+        let ctx = EpochContext::new(0);
+        let mk_header = |bits: u32| BlockHeader {
+            version: 0x2000_0000,
+            prev_blockhash: BlockHash::ZERO,
+            merkle_root: MerkleRoot::ZERO,
+            time: 1_700_000_000,
+            bits,
+            pow: HeaderPow::ProgPow {
+                height: 1,
+                nonce64: 0,
+                mix_hash: MixHash::ZERO,
+            },
+        };
+
+        // Mainnet rejects regtest-easy target (0x207fffff > 00ff...ff) before hashing.
+        assert_eq!(
+            verify_header(&mk_header(0x207f_ffff), Network::Mainnet, &ctx),
+            Err(PowError::TargetAbovePowLimit)
+        );
+        // Zero compact target (0x00000000) and zero-mantissa with sign bit (0x1d800000) are rejected.
+        assert_eq!(
+            verify_header(&mk_header(0), Network::Mainnet, &ctx),
+            Err(PowError::InvalidCompactBits(0))
+        );
+        assert_eq!(
+            verify_header(&mk_header(0x1d80_0000), Network::Mainnet, &ctx),
+            Err(PowError::InvalidCompactBits(0x1d80_0000))
+        );
+        // Negative non-zero target is also rejected as InvalidCompactBits.
+        assert_eq!(
+            verify_header(&mk_header(0x1d80_0001), Network::Mainnet, &ctx),
+            Err(PowError::InvalidCompactBits(0x1d80_0001))
+        );
+
+        // Regtest accepts 0x207fffff against its 7fff...ff powLimit (fails on mix_hash or target instead).
+        let regtest_res = verify_header(&mk_header(0x207f_ffff), Network::Regtest, &ctx);
+        assert!(
+            matches!(
+                regtest_res,
+                Err(PowError::MixHashMismatch | PowError::TargetExceeded)
+            ),
+            "regtest 0x207fffff must pass powLimit check, got {regtest_res:?}"
+        );
+
+        // EpochContext::try_new rejects epochs above MAX_SUPPORTED_EPOCH without allocating.
+        assert_eq!(
+            EpochContext::try_new(crate::ethash::MAX_SUPPORTED_EPOCH + 1).err(),
+            Some(PowError::EpochOutOfRange(
+                crate::ethash::MAX_SUPPORTED_EPOCH + 1
+            ))
+        );
     }
 }

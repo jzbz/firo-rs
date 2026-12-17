@@ -359,6 +359,66 @@ impl BlsSignature {
         Ok(res.is_zero())
     }
 
+    /// Aggregates multiple G2 signatures using Dash/Chia's rogue-key-resistant
+    /// secure aggregation (`CoreMPL::AggregateSecure`).
+    ///
+    /// Public keys are serialized under `scheme` and sorted lexicographically
+    /// alongside their signatures before deriving per-signer weighting scalars
+    /// `t_i = SHA256(be_u32(i) || SHA256(concat_sorted_pks)) mod r`.
+    pub fn aggregate_secure(
+        pubkeys: &[BlsPublicKey],
+        sigs: &[Self],
+        scheme: BlsScheme,
+    ) -> Result<Self, CryptoError> {
+        if pubkeys.is_empty() || pubkeys.len() != sigs.len() {
+            return Err(CryptoError::InvalidBls(
+                "pubkeys and signatures must be non-empty and equal length",
+            ));
+        }
+        let mut pairs: Vec<([u8; BLS_PUBLIC_KEY_SIZE], Self)> = pubkeys
+            .iter()
+            .zip(sigs.iter())
+            .map(|(pk, sig)| (pk.to_bytes(scheme), *sig))
+            .collect();
+        pairs.sort_by_key(|a| a.0);
+
+        let ts = hash_pubkeys_secure(pairs.iter().map(|(bytes, _)| bytes));
+        let mut acc = G2Projective::zero();
+        for ((_, sig), t) in pairs.iter().zip(ts.iter()) {
+            acc += G2Projective::from(sig.0) * t;
+        }
+        Ok(Self(acc.into_affine()))
+    }
+
+    /// Verifies a secure-aggregated signature over a single `message` signed by
+    /// `pubkeys` (`CoreMPL::VerifySecure`, used by Firo/Dash LLMQ `FinalCommitment`).
+    pub fn verify_secure(
+        &self,
+        pubkeys: &[BlsPublicKey],
+        message: &[u8],
+        scheme: BlsScheme,
+    ) -> Result<bool, CryptoError> {
+        if pubkeys.is_empty() {
+            return Err(CryptoError::InvalidBls("pubkeys must be non-empty"));
+        }
+        if self.is_identity() || pubkeys.iter().any(BlsPublicKey::is_identity) {
+            return Ok(false);
+        }
+        let mut sorted: Vec<([u8; BLS_PUBLIC_KEY_SIZE], BlsPublicKey)> = pubkeys
+            .iter()
+            .map(|pk| (pk.to_bytes(scheme), *pk))
+            .collect();
+        sorted.sort_by_key(|a| a.0);
+
+        let ts = hash_pubkeys_secure(sorted.iter().map(|(bytes, _)| bytes));
+        let mut agg_pk = G1Projective::zero();
+        for ((_, pk), t) in sorted.iter().zip(ts.iter()) {
+            agg_pk += G1Projective::from(pk.0) * t;
+        }
+        let agg_pk = BlsPublicKey(agg_pk.into_affine());
+        self.verify(&agg_pk, message, scheme)
+    }
+
     /// Recovers a threshold G2 signature at `x = 0` via Lagrange interpolation
     /// (`bls::Threshold::SignatureRecover`).
     pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
@@ -372,6 +432,31 @@ impl BlsSignature {
         }
         Ok(Self(acc.into_affine()))
     }
+}
+
+/// Computes Dash/Chia `HashPubKeys` rogue-key-defense weighting scalars
+/// `t_i = SHA256(be_u32(i) || SHA256(concat_sorted_pks)) mod r` for a
+/// lexicographically sorted sequence of 48-byte serialized G1 public keys.
+fn hash_pubkeys_secure<'a, I>(sorted_pk_bytes: I) -> Vec<Fr>
+where
+    I: ExactSizeIterator<Item = &'a [u8; BLS_PUBLIC_KEY_SIZE]>,
+{
+    let count = sorted_pk_bytes.len();
+    let mut hasher = Sha256::new();
+    for pk_bytes in sorted_pk_bytes {
+        hasher.update(pk_bytes);
+    }
+    let pk_hash: [u8; 32] = hasher.finalize().into();
+
+    let mut ts = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut buf = [0u8; 4 + 32];
+        buf[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        buf[4..].copy_from_slice(&pk_hash);
+        let digest: [u8; 32] = Sha256::digest(buf).into();
+        ts.push(Fr::from_be_bytes_mod_order(&digest));
+    }
+    ts
 }
 
 /// Computes Lagrange basis coefficients `L_i(0)` for distinct evaluation points `ids`.
@@ -1049,6 +1134,57 @@ mod tests {
         assert!(BlsSecretKey::secret_key_share(core::slice::from_ref(&sk1), &zero_id).is_err());
         assert!(BlsPublicKey::public_key_share(&[sk1.public_key()], &zero_id).is_err());
         assert!(BlsSecretKey::recover(&[sk1.clone(), sk2.clone()], &[zero_id, one_id]).is_err());
-        assert!(BlsPublicKey::recover(&[sk1.public_key()], &[one_id, zero_id]).is_err());
+        assert!(
+            BlsPublicKey::recover(&[sk1.public_key(), sk2.public_key()], &[one_id, zero_id])
+                .is_err()
+        );
+        let sig1 = sk1.sign(&m1, BlsScheme::Legacy).unwrap();
+        let sig2 = sk2.sign(&m1, BlsScheme::Legacy).unwrap();
+        assert!(BlsSignature::recover(&[sig1, sig2], &[one_id, zero_id]).is_err());
+    }
+
+    #[test]
+    fn bls_secure_aggregate_verify_and_rogue_key_rejection() {
+        let sk1 = BlsSecretKey::from_bytes([0x11; 32]).unwrap();
+        let sk2 = BlsSecretKey::from_bytes([0x22; 32]).unwrap();
+        let sk3 = BlsSecretKey::from_bytes([0x33; 32]).unwrap();
+        let pk1 = sk1.public_key();
+        let pk2 = sk2.public_key();
+        let pk3 = sk3.public_key();
+        let msg = [0x55; 32];
+
+        for scheme in [BlsScheme::Legacy, BlsScheme::Basic] {
+            let s1 = sk1.sign(&msg, scheme).unwrap();
+            let s2 = sk2.sign(&msg, scheme).unwrap();
+            let s3 = sk3.sign(&msg, scheme).unwrap();
+
+            let pks = [pk1, pk2, pk3];
+            let sigs = [s1, s2, s3];
+            let agg = BlsSignature::aggregate_secure(&pks, &sigs, scheme).unwrap();
+
+            // Verifies regardless of input public key ordering.
+            assert!(agg.verify_secure(&pks, &msg, scheme).unwrap());
+            assert!(agg.verify_secure(&[pk3, pk1, pk2], &msg, scheme).unwrap());
+            assert!(!agg.verify_secure(&pks, &[0x66; 32], scheme).unwrap());
+
+            // Plain insecure aggregate signature MUST fail verify_secure.
+            let insecure_agg = BlsSignature::aggregate(&sigs);
+            assert!(!insecure_agg.verify_secure(&pks, &msg, scheme).unwrap());
+
+            // Classic rogue-key attack: attacker chooses pk_rogue = sk_a*G - pk1 so
+            // pk1 + pk_rogue = sk_a*G, and signs only with sk_a.
+            let sk_a = BlsSecretKey::from_bytes([0x44; 32]).unwrap();
+            let pk_rogue =
+                BlsPublicKey((G1Projective::from(sk_a.public_key().0) - pk1.0).into_affine());
+            let forged_sig = sk_a.sign(&msg, scheme).unwrap();
+            // Plain sum(pk) verification would accept forged_sig, but verify_secure rejects it!
+            let naive_agg_pk = BlsPublicKey::aggregate(&[pk1, pk_rogue]);
+            assert!(forged_sig.verify(&naive_agg_pk, &msg, scheme).unwrap());
+            assert!(
+                !forged_sig
+                    .verify_secure(&[pk1, pk_rogue], &msg, scheme)
+                    .unwrap()
+            );
+        }
     }
 }

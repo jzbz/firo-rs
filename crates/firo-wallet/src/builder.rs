@@ -79,15 +79,48 @@ pub fn mint_serial_context(inputs: &[TxIn]) -> Vec<u8> {
     buf
 }
 
-/// Selects transparent UTXOs (largest-first) to cover `target_amount` plus fee at `fee_rate`,
-/// given `extra_output_bytes` for non-change outputs.
+/// Selects unspent non-coinbase transparent UTXOs (largest-first) to cover
+/// `target_amount` plus fee at `fee_rate`, given `extra_output_bytes` for non-change outputs.
+///
+/// Coinbase UTXOs are skipped because maturity cannot be checked without `synced_height`;
+/// use [`select_utxos_at_height`] when spending coinbase outputs.
 pub fn select_utxos(
     utxos: &[TransparentUtxo],
     target_amount: Amount,
     extra_output_bytes: usize,
     fee_rate: FeeRate,
 ) -> Result<CoinSelection, WalletError> {
-    let mut candidates: Vec<TransparentUtxo> = utxos.iter().filter(|u| !u.spent).cloned().collect();
+    let candidates: Vec<TransparentUtxo> = utxos
+        .iter()
+        .filter(|u| !u.spent && !u.is_coinbase)
+        .cloned()
+        .collect();
+    select_utxos_from_candidates(candidates, target_amount, extra_output_bytes, fee_rate)
+}
+
+/// Selects unspent transparent UTXOs mature at `synced_height` (largest-first) to cover
+/// `target_amount` plus fee at `fee_rate`, given `extra_output_bytes` for non-change outputs.
+pub fn select_utxos_at_height(
+    utxos: &[TransparentUtxo],
+    target_amount: Amount,
+    extra_output_bytes: usize,
+    fee_rate: FeeRate,
+    synced_height: u32,
+) -> Result<CoinSelection, WalletError> {
+    let candidates: Vec<TransparentUtxo> = utxos
+        .iter()
+        .filter(|u| !u.spent && u.is_mature(synced_height))
+        .cloned()
+        .collect();
+    select_utxos_from_candidates(candidates, target_amount, extra_output_bytes, fee_rate)
+}
+
+fn select_utxos_from_candidates(
+    mut candidates: Vec<TransparentUtxo>,
+    target_amount: Amount,
+    extra_output_bytes: usize,
+    fee_rate: FeeRate,
+) -> Result<CoinSelection, WalletError> {
     candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
 
     let mut selected = Vec::new();
@@ -283,7 +316,21 @@ pub(crate) fn build_transparent_tx_with_change(
         outputs.push(TxOut::new(r.amount, script));
     }
 
-    let selection = select_utxos(utxos, Amount::from_sat(target_sat), output_bytes, fee_rate)?;
+    let selection = select_utxos_from_candidates(
+        utxos.iter().filter(|u| !u.spent).cloned().collect(),
+        Amount::from_sat(target_sat),
+        output_bytes,
+        fee_rate,
+    )?;
+
+    for utxo in &selection.selected {
+        if utxo.derivation.is_none() {
+            return Err(WalletError::UnsupportedScript(format!(
+                "missing BIP44 derivation for UTXO {}:{}",
+                utxo.outpoint.txid, utxo.outpoint.vout
+            )));
+        }
+    }
 
     if selection.change.to_sat() > 0 {
         let change_address = alloc_change()?;
@@ -384,12 +431,21 @@ pub(crate) fn build_spark_mint_tx_with_change(
 
     // Approximate serialized size of each OP_SPARKMINT output (~250 B per coin + ~70 B Schnorr proof).
     let estimated_mint_output_bytes = recipients.len() * 260 + 80;
-    let selection = select_utxos(
-        utxos,
+    let selection = select_utxos_from_candidates(
+        utxos.iter().filter(|u| !u.spent).cloned().collect(),
         Amount::from_sat(target_sat),
         estimated_mint_output_bytes,
         fee_rate,
     )?;
+
+    for utxo in &selection.selected {
+        if utxo.derivation.is_none() {
+            return Err(WalletError::UnsupportedScript(format!(
+                "missing BIP44 derivation for UTXO {}:{}",
+                utxo.outpoint.txid, utxo.outpoint.vout
+            )));
+        }
+    }
 
     let inputs: Vec<TxIn> = selection
         .selected
@@ -519,7 +575,43 @@ pub fn build_spark_spend_tx_with_rng(
         .and_then(|v| v.checked_add(fee.to_sat()))
         .ok_or_else(|| WalletError::InvalidRecipient("spend total overflow".to_string()))?;
 
-    let (selected, total_in) = select_spark_coins(spark_coins, Amount::from_sat(total_needed_sat))?;
+    let (selected, total_in) = match version {
+        SpendTransactionVersion::V1 => {
+            // Post-activation Firo consensus restricts V1 Spark spends to a single input (w == 1).
+            let mut candidates: Vec<SparkCoinRecord> =
+                spark_coins.iter().filter(|c| !c.spent).cloned().collect();
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
+            match candidates.into_iter().next() {
+                Some(coin) if coin.value >= total_needed_sat => {
+                    let v = coin.value;
+                    (vec![coin], Amount::from_sat(v))
+                }
+                Some(largest) => {
+                    return Err(WalletError::InsufficientFunds {
+                        needed: Amount::from_sat(total_needed_sat),
+                        available: Amount::from_sat(largest.value),
+                    });
+                }
+                None => {
+                    return Err(WalletError::InsufficientFunds {
+                        needed: Amount::from_sat(total_needed_sat),
+                        available: Amount::ZERO,
+                    });
+                }
+            }
+        }
+        SpendTransactionVersion::V2 => {
+            let (sel, total) = select_spark_coins(spark_coins, Amount::from_sat(total_needed_sat))?;
+            if sel.len() > firo_spark::MAX_CHAUM_V2_INPUTS {
+                return Err(WalletError::Spark(
+                    firo_spark::SparkError::InvalidTransaction(
+                        "selected Spark inputs exceed MAX_CHAUM_V2_INPUTS",
+                    ),
+                ));
+            }
+            (sel, total)
+        }
+    };
     let change_sat = total_in.to_sat() - total_needed_sat;
 
     // Add Spark change output when change > 0, or a 0-value output when no private outputs exist

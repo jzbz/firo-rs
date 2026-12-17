@@ -4,15 +4,15 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use firo_primitives::encoding::{
-    Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
-};
+use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, encode_vec};
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
+use crate::decode_bounded_vec;
 use crate::error::SparkError;
 use crate::group::SparkPoint;
 use crate::scalar::SparkScalar;
+use crate::spend::MAX_V1_SPEND_INPUTS;
 use crate::transcript::{LABEL_TRANSCRIPT_CHAUM, LABEL_TRANSCRIPT_CHAUM_V2, Transcript};
 
 /// Maximum number of inputs allowed in a Chaum v2 proof (`MAX_CHAUM_V2_INPUTS = 100`).
@@ -47,8 +47,8 @@ impl Encodable for ChaumProofV1 {
 impl Decodable for ChaumProofV1 {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let a1 = SparkPoint::consensus_decode(reader)?;
-        let a2 = decode_vec(reader)?;
-        let t1 = decode_vec(reader)?;
+        let a2 = decode_bounded_vec(reader, MAX_V1_SPEND_INPUTS)?;
+        let t1 = decode_bounded_vec(reader, MAX_V1_SPEND_INPUTS)?;
         let t2 = SparkScalar::consensus_decode(reader)?;
         let t3 = SparkScalar::consensus_decode(reader)?;
         Ok(Self { a1, a2, t1, t2, t3 })
@@ -83,11 +83,11 @@ impl Encodable for ChaumProofV2 {
 
 impl Decodable for ChaumProofV2 {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
-        let a1 = decode_vec(reader)?;
-        let a2 = decode_vec(reader)?;
-        let t1 = decode_vec(reader)?;
-        let t2 = decode_vec(reader)?;
-        let t3 = decode_vec(reader)?;
+        let a1 = decode_bounded_vec(reader, MAX_CHAUM_V2_INPUTS)?;
+        let a2 = decode_bounded_vec(reader, MAX_CHAUM_V2_INPUTS)?;
+        let t1 = decode_bounded_vec(reader, MAX_CHAUM_V2_INPUTS)?;
+        let t2 = decode_bounded_vec(reader, MAX_CHAUM_V2_INPUTS)?;
+        let t3 = decode_bounded_vec(reader, MAX_CHAUM_V2_INPUTS)?;
         Ok(Self { a1, a2, t1, t2, t3 })
     }
 }

@@ -376,12 +376,16 @@ pub fn encode_bytes<W: Write + ?Sized>(bytes: &[u8], writer: &mut W) -> Result<u
     Ok(len)
 }
 
-/// Decodes a `CompactSize`-prefixed byte vector with [`MAX_VEC_SIZE`] bounds check.
-pub fn decode_bytes<R: Read + ?Sized>(reader: &mut R) -> Result<Vec<u8>, EncodeError> {
+/// Decodes a `CompactSize`-prefixed byte vector bounded by `max_len` (at most [`MAX_VEC_SIZE`]).
+pub fn decode_bytes_bounded<R: Read + ?Sized>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>, EncodeError> {
     const CHUNK_SIZE: usize = 64 * 1024;
 
+    let cap_limit = max_len.min(MAX_VEC_SIZE);
     let len = CompactSize::consensus_decode(reader)?.0;
-    if len > MAX_VEC_SIZE as u64 {
+    if len > cap_limit as u64 {
         return Err(EncodeError::OversizedVector { len });
     }
     let total = len as usize;
@@ -393,6 +397,11 @@ pub fn decode_bytes<R: Read + ?Sized>(reader: &mut R) -> Result<Vec<u8>, EncodeE
         reader.read_exact(&mut buf[old_len..old_len + step])?;
     }
     Ok(buf)
+}
+
+/// Decodes a `CompactSize`-prefixed byte vector with [`MAX_VEC_SIZE`] bounds check.
+pub fn decode_bytes<R: Read + ?Sized>(reader: &mut R) -> Result<Vec<u8>, EncodeError> {
+    decode_bytes_bounded(reader, MAX_VEC_SIZE)
 }
 
 impl Encodable for Vec<u8> {
@@ -439,14 +448,20 @@ pub fn encode_vec<T: Encodable, W: Write + ?Sized>(
 /// Decodes a `CompactSize`-prefixed vector of `Decodable` items, bounding the
 /// backing `Vec<T>` allocation to [`MAX_VEC_SIZE`] bytes.
 pub fn decode_vec<T: Decodable, R: Read + ?Sized>(reader: &mut R) -> Result<Vec<T>, EncodeError> {
+    const STEP: usize = 1024;
+
     let count = CompactSize::consensus_decode(reader)?.0;
     let max_items = (MAX_VEC_SIZE / core::mem::size_of::<T>().max(1)) as u64;
     if count > max_items {
         return Err(EncodeError::OversizedVector { len: count });
     }
-    let cap = (count as usize).min(1024);
-    let mut items = Vec::with_capacity(cap);
-    for _ in 0..count {
+    let total = count as usize;
+    let mut items = Vec::with_capacity(total.min(STEP));
+    for _ in 0..total {
+        if items.len() == items.capacity() {
+            let remaining = total - items.len();
+            items.reserve_exact(remaining.min(items.capacity().max(STEP)));
+        }
         items.push(T::consensus_decode(reader)?);
     }
     Ok(items)

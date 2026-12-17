@@ -27,8 +27,8 @@ pub mod keccakf800;
 pub use ethash::{
     EPOCH_LENGTH, EpochContext, FULL_DATASET_GROWTH, FULL_DATASET_INIT_SIZE,
     FULL_DATASET_ITEM_PARENTS, L1_CACHE_SIZE, LIGHT_CACHE_GROWTH, LIGHT_CACHE_INIT_SIZE,
-    calculate_epoch_seed, clamped_epoch_number, epoch_number, full_dataset_num_items,
-    light_cache_num_items,
+    MAX_SUPPORTED_EPOCH, calculate_epoch_seed, clamped_epoch_number, epoch_number,
+    full_dataset_num_items, light_cache_num_items,
 };
 pub use firopow::{
     FiroPowResult, NUM_CACHE_ACCESSES, NUM_LANES, NUM_MATH_OPERATIONS, NUM_REGS, NUM_ROUNDS,

@@ -208,6 +208,7 @@ async fn live_firod_regtest_p2p_rpc_transparent_spark_mint_and_spark_v2_spend() 
         let report = alice.scan_block(&blk, (idx + 1) as u32, 1).unwrap();
         assert_eq!(report.transparent_received, 1);
     }
+    alice.store_mut().set_synced_height(705).unwrap();
     assert!(alice.transparent_balance().to_sat() >= 10 * COIN);
 
     // 4. Live P2P handshake, ping/pong, and getheaders against firod!

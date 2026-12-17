@@ -13,7 +13,7 @@ use core::fmt;
 use core::str::FromStr;
 
 use firo_hashes::{PubkeyHash, ScriptHash, sha256d};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::network::Network;
 use crate::script::ScriptBuf;
@@ -85,23 +85,20 @@ pub fn base58check_decode(s: &str) -> Result<Vec<u8>, AddressError> {
     if s.len() > MAX_BASE58_INPUT_LEN {
         return Err(AddressError::InvalidBase58);
     }
-    let mut raw = bs58::decode(s)
-        .into_vec()
+    let mut raw = Zeroizing::new([0u8; MAX_BASE58_INPUT_LEN]);
+    let decoded_len = bs58::decode(s)
+        .onto(&mut raw[..])
         .map_err(|_| AddressError::InvalidBase58)?;
-    let res = (|| {
-        if raw.len() < 5 {
-            return Err(AddressError::TooShort);
-        }
-        let split = raw.len() - 4;
-        let (payload, checksum) = raw.split_at(split);
-        let expected = sha256d(payload);
-        if &expected.as_bytes()[..4] != checksum {
-            return Err(AddressError::InvalidChecksum);
-        }
-        Ok(payload.to_vec())
-    })();
-    raw.zeroize();
-    res
+    if decoded_len < 5 {
+        return Err(AddressError::TooShort);
+    }
+    let split = decoded_len - 4;
+    let (payload, checksum) = raw[..decoded_len].split_at(split);
+    let expected = sha256d(payload);
+    if &expected.as_bytes()[..4] != checksum {
+        return Err(AddressError::InvalidChecksum);
+    }
+    Ok(payload.to_vec())
 }
 
 /// Payload variant of a transparent Firo address.

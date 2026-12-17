@@ -71,18 +71,20 @@ impl RpcAuth {
             Self::None => Ok(None),
             Self::UserPass { username, password } => {
                 let mut raw = format!("{username}:{password}");
-                let encoded = STANDARD.encode(raw.as_bytes());
+                let mut encoded = STANDARD.encode(raw.as_bytes());
                 raw.zeroize();
-                Ok(Some(format!("Basic {encoded}")))
+                let header = format!("Basic {encoded}");
+                encoded.zeroize();
+                Ok(Some(header))
             }
             Self::CookieFile(path) => {
                 let mut contents = std::fs::read_to_string(path).map_err(RpcError::CookieIo)?;
                 let trimmed = contents.trim();
                 let res = if trimmed.contains(':') {
-                    Ok(Some(format!(
-                        "Basic {}",
-                        STANDARD.encode(trimmed.as_bytes())
-                    )))
+                    let mut encoded = STANDARD.encode(trimmed.as_bytes());
+                    let header = format!("Basic {encoded}");
+                    encoded.zeroize();
+                    Ok(Some(header))
                 } else {
                     Err(RpcError::InvalidCookieFormat)
                 };

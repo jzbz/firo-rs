@@ -39,7 +39,7 @@ pub mod wallet;
 pub use builder::{
     CoinSelection, DUST_THRESHOLD, SparkRecipient, TransparentRecipient,
     build_spark_mint_tx_with_rng, build_spark_spend_tx_with_rng, build_transparent_tx,
-    mint_serial_context, select_spark_coins, select_utxos,
+    mint_serial_context, select_spark_coins, select_utxos, select_utxos_at_height,
 };
 pub use error::WalletError;
 pub use keys::{
@@ -52,9 +52,9 @@ pub use scanner::{
     scan_transaction, scan_transaction_view, transaction_serial_context,
 };
 pub use store::{
-    CoverSetSnapshot, DEFAULT_KDF_ITERATIONS, EncryptedFileStore, JsonFileStore,
-    MAX_KDF_ITERATIONS, MemoryStore, ReorgReport, SparkCoinRecord, TrackedAddress, TransparentUtxo,
-    WalletSnapshot, WalletStore,
+    COINBASE_MATURITY, CoverSetSnapshot, DEFAULT_KDF_ITERATIONS, EncryptedFileStore, JsonFileStore,
+    MAX_KDF_ITERATIONS, MAX_WALLET_FILE_BYTES, MemoryStore, ReorgReport, SparkCoinRecord,
+    TrackedAddress, TransparentUtxo, WalletSnapshot, WalletStore,
 };
 pub use wallet::{ViewWallet, Wallet};
 
@@ -135,7 +135,7 @@ mod tests {
             version: 2,
             tx_type: TxType::Normal,
             inputs: vec![TxIn::new(
-                OutPoint::NULL,
+                OutPoint::new(Txid::from_bytes([0x99; 32]), 0),
                 ScriptBuf::from_bytes(vec![1, 2, 3]),
             )],
             outputs: vec![TxOut::new(
@@ -360,6 +360,7 @@ mod tests {
                     height: Some(50),
                     spent: false,
                     spent_height: None,
+                    is_coinbase: false,
                     derivation: Some((false, 0)),
                 })
                 .unwrap();
@@ -402,6 +403,7 @@ mod tests {
                     height: Some(77),
                     spent: false,
                     spent_height: None,
+                    is_coinbase: false,
                     derivation: Some((false, 0)),
                 })
                 .unwrap();
@@ -484,7 +486,7 @@ mod tests {
             version: 2,
             tx_type: TxType::Normal,
             inputs: vec![TxIn {
-                previous_output: OutPoint::NULL,
+                previous_output: OutPoint::new(Txid::from_bytes([0x99; 32]), 0),
                 script_sig: ScriptBuf::from_bytes(vec![0x01, 0x64]),
                 sequence: u32::MAX,
                 witness: firo_primitives::Witness::default(),
@@ -648,7 +650,7 @@ mod tests {
             version: 2,
             tx_type: TxType::Normal,
             inputs: vec![TxIn {
-                previous_output: OutPoint::NULL,
+                previous_output: OutPoint::new(Txid::from_bytes([0x99; 32]), 0),
                 script_sig: ScriptBuf::from_bytes(vec![0x01, 0x0a]),
                 sequence: u32::MAX,
                 witness: firo_primitives::Witness::default(),
@@ -858,6 +860,7 @@ mod tests {
             height: Some(1),
             spent: false,
             spent_height: None,
+            is_coinbase: false,
             derivation: None,
         };
         let u2 = TransparentUtxo {
@@ -867,6 +870,7 @@ mod tests {
             height: Some(1),
             spent: false,
             spent_height: None,
+            is_coinbase: false,
             derivation: None,
         };
         assert!(
@@ -916,5 +920,147 @@ mod tests {
         assert_eq!(extract_spark_coins(&spoofed_tx, params).unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coinbase_maturity_view_keyring_validation_rescan_idempotency_and_v1_single_input() {
+        let mut alice = test_wallet_from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            Network::Regtest,
+        );
+        let addr = alice.new_transparent_address().unwrap();
+
+        // 1. Coinbase maturity: mined at height 1 -> immature through height 99, mature at height 100.
+        let cb_tx = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::NULL,
+                ScriptBuf::from_bytes(vec![0x01, 0x01]),
+            )],
+            outputs: vec![TxOut::new(Amount::from_sat(6 * COIN), addr.script_pubkey())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        let rep1 = alice.scan_transaction(&cb_tx, Some(1), 1).unwrap();
+        assert_eq!(rep1.transparent_received, 1);
+        // Rescanning the same tx reports 0 duplicate state transitions.
+        let rep2 = alice.scan_transaction(&cb_tx, Some(1), 1).unwrap();
+        assert_eq!(rep2.transparent_received, 0);
+
+        alice.store_mut().set_synced_height(99).unwrap();
+        assert_eq!(alice.transparent_balance(), Amount::ZERO);
+        assert_eq!(
+            alice.immature_transparent_balance(),
+            Amount::from_sat(6 * COIN)
+        );
+        assert!(
+            alice
+                .create_transparent_tx(
+                    &[TransparentRecipient {
+                        address: addr,
+                        amount: Amount::from_sat(COIN),
+                    }],
+                    FeeRate::from_sat_per_kb(1_000),
+                )
+                .is_err()
+        );
+
+        alice.store_mut().set_synced_height(100).unwrap();
+        assert_eq!(alice.transparent_balance(), Amount::from_sat(6 * COIN));
+        assert_eq!(alice.immature_transparent_balance(), Amount::ZERO);
+        assert!(
+            alice
+                .create_transparent_tx(
+                    &[TransparentRecipient {
+                        address: addr,
+                        amount: Amount::from_sat(COIN),
+                    }],
+                    FeeRate::from_sat_per_kb(1_000),
+                )
+                .is_ok()
+        );
+
+        // 2. ViewKeyring rejects depth-3 account xpub and swapped external/internal chains.
+        let acct = alice.keyring().account_xpub();
+        let ext = alice.keyring().external_xpub().unwrap();
+        let int = alice.keyring().internal_xpub().unwrap();
+        let fvk = alice.keyring().spark_full_view_key().clone();
+        assert!(ViewKeyring::from_full_view_key(Network::Regtest, acct, int, fvk.clone()).is_err());
+        assert!(ViewKeyring::from_full_view_key(Network::Regtest, int, ext, fvk).is_err());
+
+        // 3. Missing derivation on selected UTXO fails before burning next_internal_index.
+        let mut w_noderiv = test_wallet_from_phrase(
+            "legal winner thank year wave sausage worth useful legal winner thank yellow",
+            Network::Regtest,
+        );
+        let dest = w_noderiv.new_transparent_address().unwrap();
+        w_noderiv
+            .store_mut()
+            .upsert_utxo(TransparentUtxo {
+                outpoint: OutPoint::new(Txid::from_bytes([0x77; 32]), 0),
+                value: Amount::from_sat(5 * COIN),
+                script_pubkey_bytes: dest.script_pubkey().into_bytes(),
+                height: Some(10),
+                spent: false,
+                spent_height: None,
+                is_coinbase: false,
+                derivation: None,
+            })
+            .unwrap();
+        assert_eq!(w_noderiv.store().snapshot().next_internal_index, 0);
+        assert!(matches!(
+            w_noderiv.create_transparent_tx(
+                &[TransparentRecipient {
+                    address: dest,
+                    amount: Amount::from_sat(COIN),
+                }],
+                FeeRate::from_sat_per_kb(1_000),
+            ),
+            Err(WalletError::UnsupportedScript(_))
+        ));
+        assert_eq!(w_noderiv.store().snapshot().next_internal_index, 0);
+
+        // 4. V1 Spark spend refuses to combine two 2-FIRO coins for a 3-FIRO payment (w == 1 limit).
+        let alice_spark = alice.spark_default_address().unwrap();
+        let (mint_tx, mint_proof) = alice
+            .create_spark_mint_tx(
+                &[
+                    SparkRecipient {
+                        address: alice_spark,
+                        amount: Amount::from_sat(2 * COIN),
+                        memo: "c1".to_string(),
+                    },
+                    SparkRecipient {
+                        address: alice_spark,
+                        amount: Amount::from_sat(2 * COIN),
+                        memo: "c2".to_string(),
+                    },
+                ],
+                FeeRate::from_sat_per_kb(1_000),
+            )
+            .unwrap();
+        alice.scan_transaction(&mint_tx, Some(101), 1).unwrap();
+        alice
+            .put_cover_set(CoverSetSnapshot::from_coins(
+                1,
+                BlockHash::from_bytes([0xaa; 32]),
+                [0xbb; 32],
+                &mint_proof.coins,
+            ))
+            .unwrap();
+        assert!(matches!(
+            alice.create_spark_spend_tx(
+                &[],
+                &[SparkRecipient {
+                    address: alice_spark,
+                    amount: Amount::from_sat(3 * COIN),
+                    memo: String::new(),
+                }],
+                Amount::from_sat(10_000),
+                SpendTransactionVersion::V1,
+            ),
+            Err(WalletError::InsufficientFunds { .. })
+        ));
     }
 }

@@ -77,7 +77,8 @@ async fn read_bounded_text(mut resp: reqwest::Response, limit: usize) -> Result<
         }
         buf.extend_from_slice(&chunk);
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn attach_auth_header(
@@ -251,6 +252,21 @@ impl FiroRpcClient {
         let status = resp.status();
         let text = read_bounded_text(resp, MAX_RPC_RESPONSE_BYTES).await?;
         if !status.is_success() {
+            // Preserve structured JSON-RPC errors returned with non-2xx HTTP status
+            // (matching firod's HTTP 500 JSON-RPC error responses).
+            if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(&text)
+                && let Some(err) = parsed.error
+            {
+                return Err(RpcError::Rpc {
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+            if let Ok(responses) = serde_json::from_str::<Vec<JsonRpcResponse>>(&text)
+                && responses.len() == requests.len()
+            {
+                return Self::order_batch_responses(responses, requests.len(), base_id, max_id);
+            }
             return Err(RpcError::HttpStatus {
                 status: status.as_u16(),
                 body: truncate_error_body(&text),
@@ -258,9 +274,18 @@ impl FiroRpcClient {
         }
 
         let responses: Vec<JsonRpcResponse> = serde_json::from_str(&text)?;
-        if responses.len() != requests.len() {
+        Self::order_batch_responses(responses, requests.len(), base_id, max_id)
+    }
+
+    fn order_batch_responses(
+        responses: Vec<JsonRpcResponse>,
+        expected_len: usize,
+        base_id: u64,
+        max_id: u64,
+    ) -> Result<Vec<Result<Value, RpcError>>, RpcError> {
+        if responses.len() != expected_len {
             return Err(RpcError::BatchLengthMismatch {
-                expected: requests.len(),
+                expected: expected_len,
                 got: responses.len(),
             });
         }
@@ -296,8 +321,8 @@ impl FiroRpcClient {
             }
         }
 
-        let mut ordered = Vec::with_capacity(requests.len());
-        for i in 0..requests.len() {
+        let mut ordered = Vec::with_capacity(expected_len);
+        for i in 0..expected_len {
             let id = base_id + i as u64;
             ordered.push(by_id.remove(&id).unwrap_or(Err(RpcError::MissingResult)));
         }

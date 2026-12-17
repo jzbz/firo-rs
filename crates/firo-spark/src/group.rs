@@ -126,12 +126,14 @@ impl SparkPoint {
         out
     }
 
-    /// Strictly deserializes a canonical wire-encoded 34-byte `GroupElement`.
+    /// Strictly deserializes a canonical wire-encoded 34-byte `GroupElement`
+    /// (matching Firo Core's Spark V2 byte-exact re-serialization check in
+    /// `src/spark/state.cpp`).
     ///
     /// Rejects non-canonical infinity encodings (`bytes[33] > 1` or non-zero prefix bytes
     /// when `bytes[33] == 1`), `oddness > 1`, and unreduced `x >= p`. Use [`Self::from_bytes`]
-    /// only where Firo Core's permissive hash-to-curve `secp256k1_ge_set_xo_var` semantics
-    /// are required.
+    /// where Firo Core's permissive `GroupElement::deserialize` / `secp256k1_ge_set_xo_var`
+    /// semantics apply (V1 spends, coins, addresses, and hash-to-curve).
     pub fn from_bytes_strict(bytes: &[u8; GROUP_ELEMENT_LEN]) -> Result<Self, SparkError> {
         let oddness = bytes[32];
         let infinity = bytes[33];
@@ -206,6 +208,15 @@ impl SparkPoint {
         // Sanity check x matches normalized x.
         debug_assert_eq!(affine.x().as_slice(), x.to_repr().as_slice());
         Ok(Self(ProjectivePoint::from(affine)))
+    }
+
+    /// Strictly consensus-decodes a canonical 34-byte `GroupElement` (used for Spark V2
+    /// spend payloads).
+    #[inline]
+    pub(crate) fn decode_strict<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        let bytes = <[u8; GROUP_ELEMENT_LEN]>::consensus_decode(reader)?;
+        Self::from_bytes_strict(&bytes)
+            .map_err(|_| EncodeError::InvalidData("non-canonical Spark group element"))
     }
 
     /// Constant-time selection: returns `if_true` when `choice` is `true`, else `if_false`.
@@ -333,7 +344,7 @@ impl SparkPoint {
         let mut digits = alloc::vec![0i16; num_windows * m];
         for (i, s) in active_scs.iter().enumerate() {
             let mut sb = s.to_bytes();
-            let limbs = [
+            let mut limbs = [
                 u64::from_be_bytes(sb[24..32].try_into().unwrap()),
                 u64::from_be_bytes(sb[16..24].try_into().unwrap()),
                 u64::from_be_bytes(sb[8..16].try_into().unwrap()),
@@ -367,6 +378,9 @@ impl SparkPoint {
                     digits[w * m + i] = val as i16;
                     carry = 0;
                 }
+            }
+            if zeroize_scalars {
+                limbs.zeroize();
             }
             debug_assert_eq!(carry, 0);
         }
@@ -504,7 +518,7 @@ impl Decodable for SparkPoint {
     #[inline]
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let bytes = <[u8; GROUP_ELEMENT_LEN]>::consensus_decode(reader)?;
-        Self::from_bytes_strict(&bytes)
+        Self::from_bytes(&bytes)
             .map_err(|_| EncodeError::InvalidData("invalid Spark group element"))
     }
 }

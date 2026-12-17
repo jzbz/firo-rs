@@ -12,8 +12,15 @@ use alloc::vec::Vec;
 use firo_primitives::Network;
 use sha3::{Digest, Keccak256, Keccak512};
 
+use crate::firopow::PowError;
+
 /// Number of blocks per FiroPoW epoch (`ETHASH_EPOCH_LENGTH = 1300`).
 pub const EPOCH_LENGTH: u32 = 1300;
+
+/// Upper bound on epoch numbers accepted by [`EpochContext::try_new`] (`4096`,
+/// well above Firo mainnet's `max_pp_epoch = 926`, bounding light-cache memory
+/// to ~528 MiB).
+pub const MAX_SUPPORTED_EPOCH: u32 = 4_096;
 
 /// Initial light cache size in bytes (16 MiB).
 pub const LIGHT_CACHE_INIT_SIZE: usize = 1 << 24;
@@ -104,7 +111,8 @@ fn is_prime(n: u32) -> bool {
     true
 }
 
-/// Returns the largest prime `<= upper_bound`.
+/// Returns the largest prime `<= upper_bound`, or `2` if `upper_bound <= 2`
+/// (matching Ethash's `ethash_find_largest_prime` clamping convention).
 pub fn find_largest_prime(mut upper_bound: u32) -> u32 {
     if upper_bound <= 2 {
         return 2;
@@ -139,6 +147,10 @@ pub fn full_dataset_num_items(epoch: u32) -> usize {
 }
 
 /// Computes the 32-byte Ethash epoch seed (`keccak256^epoch([0; 32])`).
+///
+/// Runs `epoch` sequential Keccak-256 iterations (`O(epoch)` time). Callers
+/// handling untrusted block heights should clamp via [`clamped_epoch_number`]
+/// or cap against [`MAX_SUPPORTED_EPOCH`] first.
 pub fn calculate_epoch_seed(epoch: u32) -> [u8; 32] {
     let mut seed = [0u8; 32];
     for _ in 0..epoch {
@@ -193,9 +205,9 @@ const fn fastmod_u32(n: u32, m: u64, d: u32) -> u32 {
 #[derive(Clone)]
 pub struct EpochContext {
     /// Epoch number this context was generated for.
-    pub epoch: u32,
+    pub(crate) epoch: u32,
     /// Number of 128-byte items in the full DAG dataset.
-    pub full_dataset_num_items: usize,
+    pub(crate) full_dataset_num_items: usize,
     /// Light cache stored as `[u32; 16]` little-endian words per 64-byte item.
     light_cache: Vec<[u32; 16]>,
     /// Cached `light_cache.len() as u32` for fastmod indexing.
@@ -203,11 +215,15 @@ pub struct EpochContext {
     /// Precomputed Lemire fastmod reciprocal for `num_cache_u32`.
     fastmod_m: u64,
     /// Precomputed 16 KiB L1 cache (`4096` `u32` words = first 64 `hash2048` dataset items).
-    pub l1_cache: [u32; L1_CACHE_NUM_ITEMS],
+    pub(crate) l1_cache: [u32; L1_CACHE_NUM_ITEMS],
 }
 
 impl EpochContext {
     /// Generates the light verification context (light cache + L1 cache) for `epoch`.
+    ///
+    /// Both allocation size (`16 MiB + 128 KiB * epoch`) and CPU cost scale linearly
+    /// with `epoch`. For untrusted epoch numbers prefer [`Self::try_new`] or
+    /// [`Self::for_height`].
     pub fn new(epoch: u32) -> Self {
         let num_cache = light_cache_num_items(epoch);
         let num_dataset = full_dataset_num_items(epoch);
@@ -253,6 +269,39 @@ impl EpochContext {
         }
 
         ctx
+    }
+
+    /// Generates the light verification context for `epoch`, rejecting epochs above
+    /// [`MAX_SUPPORTED_EPOCH`] before allocating or hashing.
+    pub fn try_new(epoch: u32) -> Result<Self, PowError> {
+        if epoch > MAX_SUPPORTED_EPOCH {
+            return Err(PowError::EpochOutOfRange(epoch));
+        }
+        Ok(Self::new(epoch))
+    }
+
+    /// Generates the light verification context for `height` on `network` using
+    /// Firo's clamped epoch schedule ([`clamped_epoch_number`]).
+    pub fn for_height(height: u32, network: Network) -> Self {
+        Self::new(clamped_epoch_number(height, network))
+    }
+
+    /// Returns the epoch number this context was generated for.
+    #[inline]
+    pub const fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// Returns the number of 128-byte items in the full DAG dataset for this epoch.
+    #[inline]
+    pub const fn full_dataset_num_items(&self) -> usize {
+        self.full_dataset_num_items
+    }
+
+    /// Returns the precomputed 16 KiB ProgPoW L1 cache (`4096` `u32` words).
+    #[inline]
+    pub const fn l1_cache(&self) -> &[u32; L1_CACHE_NUM_ITEMS] {
+        &self.l1_cache
     }
 
     /// Computes a 256-byte (`64 x u32`, `hash2048`) dataset item used by ProgPoW rounds

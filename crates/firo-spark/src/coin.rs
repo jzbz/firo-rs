@@ -52,7 +52,8 @@ impl CoinType {
 
 /// Decrypted coin fields recovered by an [`IncomingViewKey`] (`IdentifiedCoinData`).
 ///
-/// Zeroizes the blinding scalar `k` and memo on drop, and redacts `k` in [`fmt::Debug`].
+/// Zeroizes the blinding scalar `k` and memo on drop, and redacts both `k` and
+/// `memo` in [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct IdentifiedCoinData {
     /// Decrypted diversifier index `i`.
@@ -73,7 +74,7 @@ impl fmt::Debug for IdentifiedCoinData {
             .field("i", &self.i)
             .field("v", &self.v)
             .field("k", &"[REDACTED]")
-            .field("memo", &self.memo)
+            .field("memo", &"[REDACTED]")
             .finish_non_exhaustive()
     }
 }
@@ -266,6 +267,9 @@ impl Coin {
                 "Spark address contains identity point",
             ));
         }
+        if params.memo_bytes > 251 {
+            return Err(SparkError::InvalidCoin("memo_bytes exceeds 251"));
+        }
         if memo.len() > params.memo_bytes {
             return Err(SparkError::InvalidCoin("memo exceeds maximum length"));
         }
@@ -342,6 +346,9 @@ impl Coin {
         ivk: &IncomingViewKey,
         prekey_bytes: &[u8; GROUP_ELEMENT_LEN],
     ) -> Result<IdentifiedCoinData, SparkError> {
+        if params.memo_bytes > 251 {
+            return Err(SparkError::InvalidCoin("memo_bytes exceeds 251"));
+        }
         let (d, v, nonce_k, padded_memo) = match self.coin_type {
             CoinType::Mint => {
                 let pt = Zeroizing::new(aead_decrypt_and_verify_bytes(
@@ -473,6 +480,9 @@ impl Coin {
         reader: &mut R,
         memo_bytes: usize,
     ) -> Result<Self, EncodeError> {
+        if memo_bytes > 251 {
+            return Err(EncodeError::InvalidData("memo_bytes exceeds 251"));
+        }
         let raw_type = u8::consensus_decode(reader)?;
         let coin_type = CoinType::from_u8(raw_type)
             .ok_or(EncodeError::InvalidData("invalid Spark coin type"))?;

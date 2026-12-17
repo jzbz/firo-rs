@@ -421,6 +421,22 @@ impl ScriptBuf {
         self.0.first() == Some(&Opcode::OP_SPARKSPEND.to_u8())
     }
 
+    /// Returns `true` if the script begins with a legacy Firo privacy spend/remint
+    /// opcode (`OP_ZEROCOINSPEND`, `OP_SIGMASPEND`, `OP_ZEROCOINTOSIGMAREMINT`,
+    /// `OP_LELANTUSJOINSPLIT`, or `OP_LELANTUSJOINSPLITPAYLOAD`).
+    #[inline]
+    pub fn is_legacy_privacy_spend(&self) -> bool {
+        matches!(
+            self.0.first().copied(),
+            Some(b)
+                if b == Opcode::OP_ZEROCOINSPEND.to_u8()
+                    || b == Opcode::OP_SIGMASPEND.to_u8()
+                    || b == Opcode::OP_ZEROCOINTOSIGMAREMINT.to_u8()
+                    || b == Opcode::OP_LELANTUSJOINSPLIT.to_u8()
+                    || b == Opcode::OP_LELANTUSJOINSPLITPAYLOAD.to_u8()
+        )
+    }
+
     /// Returns `true` if the script is provably unspendable (`OP_RETURN` or `> 10_000` bytes).
     #[inline]
     pub fn is_unspendable(&self) -> bool {

@@ -14,9 +14,11 @@ pub enum CryptoError {
     InvalidPublicKey,
     /// Signature bytes were malformed or failed verification.
     InvalidSignature,
-    /// Invalid WIF encoding, checksum, or compression flag.
+    /// Invalid WIF payload length, unknown network prefix, or invalid compression flag
+    /// (Base58/checksum failures are reported via [`Self::Address`]).
     InvalidWif,
-    /// WIF or extended key network did not match the expected network.
+    /// WIF or BIP32 extended key network prefix did not match the expected network
+    /// (returned by `from_wif_for_network` and `decode_for_network`).
     NetworkMismatch,
     /// Invalid Base58Check encoding or checksum.
     Address(AddressError),

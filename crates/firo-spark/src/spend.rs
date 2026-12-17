@@ -8,8 +8,8 @@ use core::fmt;
 
 use firo_hashes::Uint256;
 use firo_primitives::encoding::{
-    CompactSize, Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_bytes,
-    encode_vec, serialize,
+    CompactSize, Decodable, Encodable, EncodeError, Read, Write, encode_bytes, encode_vec,
+    serialize,
 };
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -17,6 +17,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::bpplus::{BpPlusProof, BpPlusRef};
 use crate::chaum::{Chaum, ChaumProofV1, ChaumProofV2, ChaumV2Context, MAX_CHAUM_V2_INPUTS};
 use crate::coin::{Coin, CoinType};
+use crate::decode_bounded_vec;
 use crate::error::SparkError;
 use crate::grootle::{GrootleProof, GrootleRef};
 use crate::group::SparkPoint;
@@ -29,7 +30,16 @@ use crate::schnorr::{Schnorr, SchnorrProof};
 /// Maximum number of Spark output coins permitted in a V2 spend transaction (`MAX_SPARK_V2_OUTPUTS = 16`).
 pub const MAX_SPARK_V2_OUTPUTS: usize = 16;
 
+/// Maximum number of inputs permitted when decoding a historical Spark V1 spend payload.
+pub const MAX_V1_SPEND_INPUTS: usize = 512;
+
 /// Wire version of a Spark spend transaction (`SpendTransactionVersion`).
+///
+/// Note on [`SpendTransactionVersion::V1`]: matching historical Firo Core
+/// (`TRANSACTION_SPARK = 9`), V1 `ChaumProofV1` binds `fee + vout` as a single
+/// sum and does not authenticate `set_id_block_hash` or the `fee` vs. `vout`
+/// split inside the proof transcript. Prefer [`SpendTransactionVersion::V2`]
+/// (`TRANSACTION_SPARK_V2 = 11`) for all newly constructed spend transactions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum SpendTransactionVersion {
@@ -695,7 +705,19 @@ impl SpendTransaction {
                 "wrong Spark V2 Grootle proof count",
             ));
         }
+        let expected_m = self.grootle_proofs[0].x.len();
+        let expected_f = self.grootle_proofs[0].f.len();
+        if expected_m == 0 || expected_f == 0 || !expected_f.is_multiple_of(expected_m) {
+            return Err(EncodeError::InvalidData(
+                "invalid Spark V2 Grootle proof dimensions",
+            ));
+        }
         for gp in &self.grootle_proofs {
+            if gp.x.len() != expected_m || gp.x1.len() != expected_m || gp.f.len() != expected_f {
+                return Err(EncodeError::InvalidData(
+                    "inconsistent Spark V2 Grootle proof dimensions",
+                ));
+            }
             n += gp.a.consensus_encode(writer)?;
             n += gp.b.consensus_encode(writer)?;
             for pt in &gp.x {
@@ -742,9 +764,9 @@ impl SpendTransaction {
     ) -> Result<Self, EncodeError> {
         match version {
             SpendTransactionVersion::V1 => {
-                let cover_set_ids: Vec<u64> = decode_vec(reader)?;
+                let cover_set_ids: Vec<u64> = decode_bounded_vec(reader, MAX_V1_SPEND_INPUTS)?;
                 let raw_map_len = CompactSize::consensus_decode(reader)?.0;
-                if raw_map_len > (firo_primitives::encoding::MAX_VEC_SIZE / 40) as u64 {
+                if raw_map_len > MAX_V1_SPEND_INPUTS as u64 {
                     return Err(EncodeError::OversizedVector { len: raw_map_len });
                 }
                 let map_len = raw_map_len as usize;
@@ -755,10 +777,19 @@ impl SpendTransaction {
                     set_id_block_hash.insert(id, h);
                 }
                 let fee = u64::consensus_decode(reader)?;
-                let s1 = decode_vec(reader)?;
-                let c1 = decode_vec(reader)?;
-                let tags = decode_vec(reader)?;
-                let grootle_proofs = decode_vec(reader)?;
+                let s1 = decode_bounded_vec(reader, MAX_V1_SPEND_INPUTS)?;
+                let c1 = decode_bounded_vec(reader, MAX_V1_SPEND_INPUTS)?;
+                let tags = decode_bounded_vec(reader, MAX_V1_SPEND_INPUTS)?;
+                let grootle_proofs = decode_bounded_vec(reader, MAX_V1_SPEND_INPUTS)?;
+                if s1.len() != cover_set_ids.len()
+                    || c1.len() != cover_set_ids.len()
+                    || tags.len() != cover_set_ids.len()
+                    || grootle_proofs.len() != cover_set_ids.len()
+                {
+                    return Err(EncodeError::InvalidData(
+                        "mismatched Spark V1 input vector lengths",
+                    ));
+                }
                 let chaum_proof_v1 = ChaumProofV1::consensus_decode(reader)?;
                 let balance_proof = SchnorrProof::consensus_decode(reader)?;
                 let range_proof = BpPlusProof::consensus_decode(reader)?;
@@ -845,18 +876,18 @@ impl SpendTransaction {
 
         let fee = u64::consensus_decode(reader)?;
         let extension_commitment = Uint256::consensus_decode(reader)?;
-        let s1 = decode_fixed_vec(reader, input_count)?;
-        let c1 = decode_fixed_vec(reader, input_count)?;
-        let tags = decode_fixed_vec(reader, input_count)?;
+        let s1 = decode_fixed_points_strict(reader, input_count)?;
+        let c1 = decode_fixed_points_strict(reader, input_count)?;
+        let tags = decode_fixed_points_strict(reader, input_count)?;
 
         let m = params.m_grootle;
         let f_size = m * (params.n_grootle - 1);
         let mut grootle_proofs = Vec::with_capacity(input_count);
         for _ in 0..input_count {
-            let a = SparkPoint::consensus_decode(reader)?;
-            let b = SparkPoint::consensus_decode(reader)?;
-            let x = decode_fixed_vec(reader, m)?;
-            let x1 = decode_fixed_vec(reader, m)?;
+            let a = SparkPoint::decode_strict(reader)?;
+            let b = SparkPoint::decode_strict(reader)?;
+            let x = decode_fixed_points_strict(reader, m)?;
+            let x1 = decode_fixed_points_strict(reader, m)?;
             let f = decode_fixed_vec(reader, f_size)?;
             let z = SparkScalar::consensus_decode(reader)?;
             let z_s = SparkScalar::consensus_decode(reader)?;
@@ -874,25 +905,28 @@ impl SpendTransaction {
         }
 
         let chaum_proof_v2 = ChaumProofV2 {
-            a1: decode_fixed_vec(reader, input_count)?,
-            a2: decode_fixed_vec(reader, input_count)?,
+            a1: decode_fixed_points_strict(reader, input_count)?,
+            a2: decode_fixed_points_strict(reader, input_count)?,
             t1: decode_fixed_vec(reader, input_count)?,
             t2: decode_fixed_vec(reader, input_count)?,
             t3: decode_fixed_vec(reader, input_count)?,
         };
 
-        let balance_proof = SchnorrProof::consensus_decode(reader)?;
+        let balance_proof = SchnorrProof {
+            a: SparkPoint::decode_strict(reader)?,
+            t: SparkScalar::consensus_decode(reader)?,
+        };
 
         let rounds = bpplus_rounds_for_outputs(output_count);
         let range_proof = BpPlusProof {
-            a: SparkPoint::consensus_decode(reader)?,
-            a1: SparkPoint::consensus_decode(reader)?,
-            b: SparkPoint::consensus_decode(reader)?,
+            a: SparkPoint::decode_strict(reader)?,
+            a1: SparkPoint::decode_strict(reader)?,
+            b: SparkPoint::decode_strict(reader)?,
             r1: SparkScalar::consensus_decode(reader)?,
             s1: SparkScalar::consensus_decode(reader)?,
             d1: SparkScalar::consensus_decode(reader)?,
-            l: decode_fixed_vec(reader, rounds)?,
-            r: decode_fixed_vec(reader, rounds)?,
+            l: decode_fixed_points_strict(reader, rounds)?,
+            r: decode_fixed_points_strict(reader, rounds)?,
         };
 
         Ok(Self {
@@ -954,6 +988,17 @@ fn decode_fixed_vec<T: Decodable, R: Read + ?Sized>(
     let mut out = Vec::with_capacity(expected);
     for _ in 0..expected {
         out.push(T::consensus_decode(reader)?);
+    }
+    Ok(out)
+}
+
+fn decode_fixed_points_strict<R: Read + ?Sized>(
+    reader: &mut R,
+    expected: usize,
+) -> Result<Vec<SparkPoint>, EncodeError> {
+    let mut out = Vec::with_capacity(expected);
+    for _ in 0..expected {
+        out.push(SparkPoint::decode_strict(reader)?);
     }
     Ok(out)
 }

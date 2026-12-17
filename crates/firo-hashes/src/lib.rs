@@ -42,20 +42,22 @@ use core::str::FromStr;
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256 as Sha2_256};
 
-/// Error returned when parsing a hex-encoded hash digest fails.
+/// Error returned when parsing a hex-encoded hash digest or constructing one from a byte slice fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HexError {
-    /// Hex string had an unexpected length in characters.
+    /// Input had an unexpected length: hex characters (excluding any optional
+    /// `0x`/`0X` prefix) when returned by `FromStr`, or raw bytes when returned
+    /// by `from_slice`.
     InvalidLength {
-        /// Expected number of hex characters (`2 * byte_len`).
+        /// Expected number of hex characters (`2 * byte_len`) or raw bytes (`byte_len`).
         expected: usize,
-        /// Actual number of characters encountered.
+        /// Actual number of hex characters or raw bytes encountered.
         got: usize,
     },
     /// Encountered a non-hexadecimal ASCII byte.
     InvalidChar {
-        /// Byte offset within the input string.
+        /// Byte offset within the hex payload after stripping any optional `0x`/`0X` prefix.
         index: usize,
         /// Invalid byte value.
         byte: u8,
@@ -66,10 +68,7 @@ impl fmt::Display for HexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::InvalidLength { expected, got } => {
-                write!(
-                    f,
-                    "invalid hex length: expected {expected} chars, got {got}"
-                )
+                write!(f, "invalid length: expected {expected}, got {got}")
             }
             Self::InvalidChar { index, byte } => {
                 write!(

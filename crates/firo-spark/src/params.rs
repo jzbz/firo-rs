@@ -7,6 +7,11 @@ use crate::error::SparkError;
 use crate::group::SparkPoint;
 use crate::hash::hash_generator;
 
+/// Upper bound on generator vector lengths (`64 * max_m_range` and
+/// `n_grootle * m_grootle`) accepted by [`Params::new`] (deployed mainnet uses
+/// `1024` range generators and `40` Grootle generators).
+pub const MAX_SPARK_GENERATORS: usize = 16_384;
+
 /// Spark protocol public parameters and precomputed domain-separated generators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Params {
@@ -56,9 +61,19 @@ impl Params {
         let range_len = 64usize
             .checked_mul(max_m_range)
             .ok_or(SparkError::InvalidProof("range generator count overflow"))?;
+        if range_len > MAX_SPARK_GENERATORS {
+            return Err(SparkError::InvalidProof(
+                "range generator count exceeds MAX_SPARK_GENERATORS",
+            ));
+        }
         let grootle_len = n_grootle
             .checked_mul(m_grootle)
             .ok_or(SparkError::InvalidProof("Grootle generator count overflow"))?;
+        if grootle_len > MAX_SPARK_GENERATORS {
+            return Err(SparkError::InvalidProof(
+                "Grootle generator count exceeds MAX_SPARK_GENERATORS",
+            ));
+        }
         let m_u32 = u32::try_from(m_grootle)
             .map_err(|_| SparkError::InvalidProof("Grootle exponent overflow"))?;
         n_grootle
@@ -133,6 +148,9 @@ mod tests {
         assert!(Params::new(31, usize::MAX, 2, 3).is_err());
         assert!(Params::new(31, 1, usize::MAX, 3).is_err());
         assert!(Params::new(31, 1, 2, 100).is_err());
+        // Oversized generator counts beyond MAX_SPARK_GENERATORS are rejected before allocating.
+        assert!(Params::new(31, (MAX_SPARK_GENERATORS / 64) + 1, 2, 3).is_err());
+        assert!(Params::new(31, 1, MAX_SPARK_GENERATORS, 3).is_err());
         // Boundary valid memo_bytes = 251 still works.
         assert!(Params::new(251, 1, 2, 3).is_ok());
     }

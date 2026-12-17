@@ -328,14 +328,11 @@ impl ViewKeyring {
         )
     }
 
-    /// Creates a full-view watch-only keyring with explicit Spark [`Params`].
-    pub fn from_full_view_key_with_params(
+    fn validate_chain_xpubs(
         network: Network,
-        external_xpub: ExtendedPubKey,
-        internal_xpub: ExtendedPubKey,
-        spark_fvk: FullViewKey,
-        spark_params: Params,
-    ) -> Result<Self, WalletError> {
+        external_xpub: &ExtendedPubKey,
+        internal_xpub: &ExtendedPubKey,
+    ) -> Result<(), WalletError> {
         if external_xpub.network() != network {
             return Err(WalletError::NetworkMismatch {
                 expected: network,
@@ -348,6 +345,35 @@ impl ViewKeyring {
                 got: internal_xpub.network(),
             });
         }
+        if external_xpub.depth() != 4 || internal_xpub.depth() != 4 {
+            return Err(WalletError::Crypto(firo_crypto::CryptoError::InvalidBip32(
+                "ViewKeyring requires depth-4 BIP44 chain xpubs (m/44'/coin'/0'/0 and /1)",
+            )));
+        }
+        if external_xpub.child_number() != BIP44_EXTERNAL_CHAIN
+            || internal_xpub.child_number() != BIP44_INTERNAL_CHAIN
+        {
+            return Err(WalletError::Crypto(firo_crypto::CryptoError::InvalidBip32(
+                "ViewKeyring requires external child 0 and internal child 1 chain xpubs",
+            )));
+        }
+        if external_xpub.parent_fingerprint() != internal_xpub.parent_fingerprint() {
+            return Err(WalletError::Crypto(firo_crypto::CryptoError::InvalidBip32(
+                "ViewKeyring external and internal xpubs must share the same account parent",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Creates a full-view watch-only keyring with explicit Spark [`Params`].
+    pub fn from_full_view_key_with_params(
+        network: Network,
+        external_xpub: ExtendedPubKey,
+        internal_xpub: ExtendedPubKey,
+        spark_fvk: FullViewKey,
+        spark_params: Params,
+    ) -> Result<Self, WalletError> {
+        Self::validate_chain_xpubs(network, &external_xpub, &internal_xpub)?;
         let spark_ivk = IncomingViewKey::from_full_view_key(&spark_fvk);
         Ok(Self {
             network,
@@ -386,18 +412,7 @@ impl ViewKeyring {
         spark_ivk: IncomingViewKey,
         spark_params: Params,
     ) -> Result<Self, WalletError> {
-        if external_xpub.network() != network {
-            return Err(WalletError::NetworkMismatch {
-                expected: network,
-                got: external_xpub.network(),
-            });
-        }
-        if internal_xpub.network() != network {
-            return Err(WalletError::NetworkMismatch {
-                expected: network,
-                got: internal_xpub.network(),
-            });
-        }
+        Self::validate_chain_xpubs(network, &external_xpub, &internal_xpub)?;
         Ok(Self {
             network,
             external_xpub,

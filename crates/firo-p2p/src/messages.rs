@@ -1084,10 +1084,12 @@ impl NetworkMessage {
         Ok(RawMessage::new(network.magic(), self.command(), payload))
     }
 
-    /// Decodes a typed [`NetworkMessage`] from a validated [`RawMessage`] using `network` rules.
-    pub fn from_raw(raw: &RawMessage, network: Network) -> Result<Self, P2pError> {
-        let p = raw.payload.as_slice();
-        let msg = match raw.command.as_str() {
+    fn decode_known_command(
+        command: &str,
+        p: &[u8],
+        network: Network,
+    ) -> Result<Option<Self>, P2pError> {
+        let msg = match command {
             "version" => Self::Version(deserialize(p)?),
             "verack" => {
                 if !p.is_empty() {
@@ -1149,11 +1151,31 @@ impl NetworkMessage {
             "islock" => Self::InstantSendLock(deserialize(p)?),
             "mnauth" => Self::MnAuth(deserialize(p)?),
             "qsendrecsigs" => Self::QSendRecSigs(deserialize(p)?),
-            other => Self::Unknown {
-                command: other.to_string(),
-                payload: raw.payload.clone(),
-            },
+            _ => return Ok(None),
         };
-        Ok(msg)
+        Ok(Some(msg))
+    }
+
+    /// Decodes a typed [`NetworkMessage`] from a validated [`RawMessage`] using `network` rules.
+    pub fn from_raw(raw: &RawMessage, network: Network) -> Result<Self, P2pError> {
+        if let Some(msg) = Self::decode_known_command(&raw.command, &raw.payload, network)? {
+            return Ok(msg);
+        }
+        Ok(Self::Unknown {
+            command: raw.command.clone(),
+            payload: raw.payload.clone(),
+        })
+    }
+
+    /// Decodes a typed [`NetworkMessage`] by consuming an owned [`RawMessage`],
+    /// moving `command` and `payload` into [`Self::Unknown`] without cloning.
+    pub fn from_raw_owned(raw: RawMessage, network: Network) -> Result<Self, P2pError> {
+        if let Some(msg) = Self::decode_known_command(&raw.command, &raw.payload, network)? {
+            return Ok(msg);
+        }
+        Ok(Self::Unknown {
+            command: raw.command,
+            payload: raw.payload,
+        })
     }
 }

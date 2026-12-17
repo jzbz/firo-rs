@@ -4,16 +4,19 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use firo_primitives::encoding::{
-    Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
-};
+use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, encode_vec};
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::decode_bounded_vec;
 use crate::error::SparkError;
 use crate::group::SparkPoint;
 use crate::scalar::SparkScalar;
 use crate::transcript::{LABEL_TRANSCRIPT_BPPLUS, Transcript};
+
+/// Maximum inner-product reduction rounds permitted when decoding a [`BpPlusProof`]
+/// (deployed Spark uses `log2(64 * 16) = 10` rounds).
+pub const MAX_BPPLUS_ROUNDS: usize = 64;
 
 /// Bulletproofs+ range proof (`spark::BPPlusProof`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -58,8 +61,8 @@ impl Decodable for BpPlusProof {
         let r1 = SparkScalar::consensus_decode(reader)?;
         let s1 = SparkScalar::consensus_decode(reader)?;
         let d1 = SparkScalar::consensus_decode(reader)?;
-        let l = decode_vec(reader)?;
-        let r = decode_vec(reader)?;
+        let l = decode_bounded_vec(reader, MAX_BPPLUS_ROUNDS)?;
+        let r = decode_bounded_vec(reader, MAX_BPPLUS_ROUNDS)?;
         Ok(Self {
             a,
             a1,
@@ -96,7 +99,6 @@ pub struct BpPlus {
     pub hi: Vec<SparkPoint>,
     /// Bit length `N` (must be a non-zero power of 2, `64` in Spark).
     pub bit_len: usize,
-    two_n_minus_one: SparkScalar,
 }
 
 /// Borrowed-generator Bulletproofs+ prover/verifier avoiding generator cloning.
@@ -146,27 +148,18 @@ impl BpPlus {
         hi: Vec<SparkPoint>,
         bit_len: usize,
     ) -> Result<Self, SparkError> {
-        let checked = BpPlusRef::new(g, h, &gi, &hi, bit_len)?;
-        let two_n_minus_one = checked.two_n_minus_one;
+        let _ = BpPlusRef::new(g, h, &gi, &hi, bit_len)?;
         Ok(Self {
             g,
             h,
             gi,
             hi,
             bit_len,
-            two_n_minus_one,
         })
     }
 
-    fn as_ref(&self) -> BpPlusRef<'_> {
-        BpPlusRef {
-            g: self.g,
-            h: self.h,
-            gi: &self.gi,
-            hi: &self.hi,
-            bit_len: self.bit_len,
-            two_n_minus_one: self.two_n_minus_one,
-        }
+    fn as_ref(&self) -> Result<BpPlusRef<'_>, SparkError> {
+        BpPlusRef::new(self.g, self.h, &self.gi, &self.hi, self.bit_len)
     }
 
     /// Generates an aggregated [`BpPlusProof`] proving each `v[j]` lies in `[0, 2^bit_len)`
@@ -178,7 +171,8 @@ impl BpPlus {
         unpadded_c: &[SparkPoint],
         rng: &mut impl CryptoRng,
     ) -> Result<BpPlusProof, SparkError> {
-        self.as_ref().prove(unpadded_v, unpadded_r, unpadded_c, rng)
+        self.as_ref()?
+            .prove(unpadded_v, unpadded_r, unpadded_c, rng)
     }
 
     /// Verifies a single [`BpPlusProof`].
@@ -198,7 +192,10 @@ impl BpPlus {
         proofs: &[&BpPlusProof],
         rng: &mut impl CryptoRng,
     ) -> bool {
-        self.as_ref().verify_batch(unpadded_c_batch, proofs, rng)
+        let Ok(inner) = self.as_ref() else {
+            return false;
+        };
+        inner.verify_batch(unpadded_c_batch, proofs, rng)
     }
 }
 
@@ -258,6 +255,11 @@ impl BpPlusRef<'_> {
         let mut bit_idx = 0usize;
         for vj in v.iter() {
             let bits = vj.to_bits_le();
+            if bits[n..].iter().any(|&b| b) {
+                return Err(SparkError::InvalidProof(
+                    "BPPlus witness value exceeds 2^bit_len - 1",
+                ));
+            }
             for &bit in bits.iter().take(n) {
                 let s = SparkScalar::from_u64(u64::from(bit));
                 a_l.push(s);
@@ -728,5 +730,24 @@ mod tests {
             &[&proof1, &bad_proof3],
             &mut UnwrapErr(SysRng),
         ));
+
+        // Out-of-range witness value v = 2^64 must be rejected by prove().
+        let v_oob = SparkScalar::from_u64(u64::MAX) + SparkScalar::ONE;
+        let r_oob = SparkScalar::random(&mut UnwrapErr(SysRng));
+        let c_oob = params.g * v_oob + params.h * r_oob;
+        assert!(
+            bp.prove(&[v_oob], &[r_oob], &[c_oob], &mut UnwrapErr(SysRng))
+                .is_err()
+        );
+
+        // Mutating public BpPlus fields to invalid parameters fails gracefully instead of panicking.
+        let mut mutated = bp.clone();
+        mutated.bit_len = 3; // not a power of two
+        assert!(
+            mutated
+                .prove(&v1, &r1, &c1, &mut UnwrapErr(SysRng))
+                .is_err()
+        );
+        assert!(!mutated.verify_single(&c1, &proof1, &mut UnwrapErr(SysRng)));
     }
 }

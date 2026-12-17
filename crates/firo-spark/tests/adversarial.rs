@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use firo_hashes::Uint256;
 use firo_primitives::encoding::Decodable;
 use firo_spark::{
-    Coin, CoinType, CoverSetData, FullViewKey, GROUP_ELEMENT_LEN, IncomingViewKey, InputCoinData,
-    MintTransaction, MintedCoinData, OutputCoinData, Params, SparkAddress, SparkPoint, SparkScalar,
-    SpendKey, SpendTransaction, SpendTransactionVersion, aead_decrypt_and_verify, aead_encrypt,
+    Coin, CoinType, CoverSetData, FullViewKey, GROUP_ELEMENT_LEN, Grootle, IncomingViewKey,
+    InputCoinData, MintTransaction, MintedCoinData, OutputCoinData, Params, SparkAddress,
+    SparkPoint, SparkScalar, SpendKey, SpendTransaction, SpendTransactionVersion,
+    aead_decrypt_and_verify, aead_encrypt,
 };
 use getrandom::SysRng;
 use rand_core::UnwrapErr;
@@ -48,6 +49,11 @@ fn tampered_mint_transaction_fails_verification() {
     let mut bad_proof = mint.clone();
     bad_proof.value_proof.t += SparkScalar::ONE;
     assert!(!bad_proof.verify(&params).unwrap());
+
+    // Identity coin.k fails verification.
+    let mut id_k = mint;
+    id_k.coins[0].k = SparkPoint::IDENTITY;
+    assert!(!id_k.verify(&params).unwrap());
 }
 
 #[test]
@@ -178,6 +184,24 @@ fn tampered_spark_v2_spend_proofs_fail_verification() {
     assert!(
         !SpendTransaction::verify_batch(&params, &[bad_rep], &cover_sets, false, &mut rng).unwrap()
     );
+
+    // 7. V2 wire payload strictly rejects non-canonical 34-byte points (oddness = 2).
+    let mut raw_v2 = Vec::new();
+    spend.encode_payload(&mut raw_v2).unwrap();
+    // Locate the first S1 point inside the V2 payload:
+    // version(1) + input_count(1) + output_count(1) + cover_set_ids(8) + map_len(1) +
+    // map_entry(8+32) + fee(8) + extension_commitment(32) = 92 bytes -> s1[0] at [92..126].
+    let s1_offset = 1 + 1 + 1 + 8 + 1 + (8 + 32) + 8 + 32;
+    assert_eq!(
+        &raw_v2[s1_offset..s1_offset + GROUP_ELEMENT_LEN],
+        &spend.s1[0].to_bytes()
+    );
+    raw_v2[s1_offset + 32] = 2; // non-canonical oddness >= 2
+    let mut cursor = raw_v2.as_slice();
+    assert!(
+        SpendTransaction::decode_payload(&mut cursor, &params, SpendTransactionVersion::V2, 1)
+            .is_err()
+    );
 }
 
 #[test]
@@ -234,6 +258,49 @@ fn tampered_aead_ownership_proof_and_point_edge_cases() {
         SparkPoint::GENERATOR
     };
     assert_eq!(p_odd2, expected);
+    // General consensus_decode matches Firo Core's permissive GroupElement::deserialize,
+    // while from_bytes_strict rejects oddness = 2.
+    let mut odd2_slice = g_bytes.as_slice();
+    assert_eq!(
+        SparkPoint::consensus_decode(&mut odd2_slice).unwrap(),
+        p_odd2
+    );
+    assert!(SparkPoint::from_bytes_strict(&g_bytes).is_err());
+
+    // 4. Direct Grootle::verify_single rejects a tampered cover-set root.
+    let grootle = Grootle::new(
+        params.h,
+        params.g_grootle.clone(),
+        params.h_grootle.clone(),
+        params.n_grootle,
+        params.m_grootle,
+    )
+    .unwrap();
+    let s_blind = SparkScalar::random(&mut rng);
+    let v_blind = SparkScalar::random(&mut rng);
+    let s_set: Vec<SparkPoint> = (1..=4u64)
+        .map(|i| params.g * SparkScalar::from_u64(i * 11))
+        .collect();
+    let v_set: Vec<SparkPoint> = (1..=4u64)
+        .map(|i| params.f * SparkScalar::from_u64(i * 17))
+        .collect();
+    let s1 = s_set[2] - params.h * s_blind;
+    let v1 = v_set[2] - params.h * v_blind;
+    let root = b"cover-set-root-v1";
+    let gproof = grootle
+        .prove(2, s_blind, &s_set, s1, v_blind, &v_set, v1, root, &mut rng)
+        .unwrap();
+    assert!(grootle.verify_single(&s_set, s1, &v_set, v1, root, s_set.len(), &gproof, &mut rng));
+    assert!(!grootle.verify_single(
+        &s_set,
+        s1,
+        &v_set,
+        v1,
+        b"tampered-root",
+        s_set.len(),
+        &gproof,
+        &mut rng,
+    ));
 
     // Truncated point slice must fail decoding.
     let mut short = &g_bytes[..GROUP_ELEMENT_LEN - 1];

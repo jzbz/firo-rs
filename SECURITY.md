@@ -43,8 +43,10 @@ that pin an affected version in `Cargo.lock`.
 `SecretKey`, `ExtendedPrivKey`, `SpendKey`, `FullViewKey`, `IncomingViewKey`,
 `BlsSecretKey`, `IdentifiedCoinData`, `RecoveredCoinData`, `InputCoinData`,
 `SparkCoinRecord`, and intermediate BIP39/Spark/Base58Check derivation and
-decode buffers implement `Zeroize` / `ZeroizeOnDrop`. Every secret-bearing type
-redacts secret fields in `Debug` output.
+decode buffers implement `Zeroize` / `ZeroizeOnDrop`, and `sha2`, `aes`, and
+`chacha20poly1305` are compiled with their `zeroize` features enabled so digest
+and cipher states wipe on drop. Every secret-bearing type redacts secret fields
+(including decrypted coin memos in `IdentifiedCoinData`) in `Debug` output.
 
 This shrinks the exposure window; it does not close it:
 

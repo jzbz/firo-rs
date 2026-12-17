@@ -67,14 +67,44 @@ pub use keys::{
     FullViewKey, IncomingViewKey, OwnershipProof, SPARK_ADDRESS_RAW_LEN, SparkAddress, SpendKey,
 };
 pub use mint::{MintTransaction, MintedCoinData};
-pub use params::Params;
+pub use params::{MAX_SPARK_GENERATORS, Params};
 pub use scalar::{SCALAR_LEN, SparkScalar};
 pub use schnorr::{Schnorr, SchnorrProof};
 pub use spark_name::{
-    MAX_ADDITIONAL_INFO_LEN, MAX_SPARK_NAME_LEN, SparkNameOperation, SparkNameTxData,
+    MAX_ADDITIONAL_INFO_LEN, MAX_SPARK_NAME_LEN, MAX_SPARK_NAME_VALIDITY_BLOCKS,
+    SparkNameOperation, SparkNameTxData,
 };
 pub use spend::{
-    CoverSetData, InputCoinData, MAX_SPARK_V2_OUTPUTS, OutputCoinData, SpendTransaction,
-    SpendTransactionVersion,
+    CoverSetData, InputCoinData, MAX_SPARK_V2_OUTPUTS, MAX_V1_SPEND_INPUTS, OutputCoinData,
+    SpendTransaction, SpendTransactionVersion,
 };
 pub use transcript::Transcript;
+
+/// Decodes a `CompactSize`-prefixed vector of at most `max_items` consensus items
+/// without upfront over-allocation.
+pub(crate) fn decode_bounded_vec<T, R>(
+    reader: &mut R,
+    max_items: usize,
+) -> Result<alloc::vec::Vec<T>, firo_primitives::encoding::EncodeError>
+where
+    T: firo_primitives::encoding::Decodable,
+    R: firo_primitives::encoding::Read + ?Sized,
+{
+    use firo_primitives::encoding::{CompactSize, Decodable, EncodeError};
+
+    const STEP: usize = 64;
+    let count = CompactSize::consensus_decode(reader)?.0;
+    if count > max_items as u64 {
+        return Err(EncodeError::OversizedVector { len: count });
+    }
+    let total = count as usize;
+    let mut items = alloc::vec::Vec::with_capacity(total.min(STEP));
+    for _ in 0..total {
+        if items.len() == items.capacity() {
+            let remaining = total - items.len();
+            items.reserve_exact(remaining.min(items.capacity().max(STEP)));
+        }
+        items.push(T::consensus_decode(reader)?);
+    }
+    Ok(items)
+}

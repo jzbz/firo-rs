@@ -464,4 +464,57 @@ mod tests {
         assert_eq!(peer.recv().await.unwrap(), msg);
         writer.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn sendaddrv2_before_version_is_rejected_and_pipelined_burst_decodes() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Outbound handshake rejects SendAddrV2 sent before Version.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer =
+                PeerConnection::from_stream(stream, Network::Mainnet, Duration::from_secs(5));
+            let _ = peer.recv().await.unwrap(); // client version
+            peer.send(&NetworkMessage::SendAddrV2).await.unwrap();
+        });
+        let cfg = PeerConfig::new(Network::Mainnet);
+        assert!(matches!(
+            PeerConnection::connect(addr, &cfg).await,
+            Err(P2pError::HandshakeFailed(_))
+        ));
+        srv.await.unwrap();
+
+        // 2. Pipelined burst of many frames exceeding 64 KiB exercises cursor compaction.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let burst_writer = tokio::spawn(async move {
+            let (mut s, _) = listener2.accept().await.unwrap();
+            let mut wire = Vec::new();
+            for i in 0..8u64 {
+                let payload = vec![i as u8; 16 * 1024];
+                let msg = NetworkMessage::Unknown {
+                    command: "custom".to_string(),
+                    payload,
+                };
+                wire.extend_from_slice(&msg.to_raw(Network::Mainnet).unwrap().encode().unwrap());
+            }
+            s.write_all(&wire).await.unwrap();
+        });
+        let stream2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+        let mut peer2 =
+            PeerConnection::from_stream(stream2, Network::Mainnet, Duration::from_secs(5));
+        for i in 0..8u64 {
+            match peer2.recv().await.unwrap() {
+                NetworkMessage::Unknown { command, payload } => {
+                    assert_eq!(command, "custom");
+                    assert_eq!(payload.len(), 16 * 1024);
+                    assert!(payload.iter().all(|&b| b == i as u8));
+                }
+                other => panic!("unexpected message: {}", other.command()),
+            }
+        }
+        burst_writer.await.unwrap();
+    }
 }

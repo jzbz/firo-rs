@@ -111,6 +111,10 @@ impl PeerConfig {
     }
 }
 
+/// Threshold above which consumed bytes are compacted in `PeerConnection::read_buf`
+/// and idle buffer capacity is shrunk back to.
+const READ_BUF_COMPACT_THRESHOLD: usize = 64 * 1024;
+
 /// An active asynchronous TCP connection to a Firo P2P peer.
 #[derive(Debug)]
 pub struct PeerConnection {
@@ -121,6 +125,7 @@ pub struct PeerConnection {
     peer_supports_addrv2: bool,
     buffered: VecDeque<NetworkMessage>,
     read_buf: Vec<u8>,
+    read_pos: usize,
 }
 
 impl PeerConnection {
@@ -144,6 +149,7 @@ impl PeerConnection {
             peer_supports_addrv2: false,
             buffered: VecDeque::new(),
             read_buf: Vec::new(),
+            read_pos: 0,
         }
     }
 
@@ -196,12 +202,54 @@ impl PeerConnection {
             .map_err(|_| P2pError::Timeout)?
     }
 
-    /// Cancel-safe frame reader backed by `self.read_buf` so `timeout`/`select!` cancellation
-    /// never discards already-read bytes or desynchronizes the TCP stream.
+    #[inline]
+    fn unread_len(&self) -> usize {
+        self.read_buf.len() - self.read_pos
+    }
+
+    /// Advances the read cursor by `n` bytes, compacting amortized O(1) and
+    /// shrinking excess capacity once the buffer empties.
+    fn consume_read_buf(&mut self, n: usize) {
+        self.read_pos += n;
+        if self.read_pos == self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+            if self.read_buf.capacity() > READ_BUF_COMPACT_THRESHOLD {
+                self.read_buf.shrink_to(READ_BUF_COMPACT_THRESHOLD);
+            }
+        } else if self.read_pos >= READ_BUF_COMPACT_THRESHOLD
+            && self.read_pos * 2 >= self.read_buf.len()
+        {
+            self.read_buf.copy_within(self.read_pos.., 0);
+            self.read_buf.truncate(self.read_buf.len() - self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
+    /// Reads one bounded chunk from the socket into `self.read_buf`.
+    async fn read_more_bounded(&mut self, target_frame_bytes: usize) -> Result<usize, P2pError> {
+        if self.read_buf.len() == self.read_buf.capacity() {
+            if self.read_pos > 0 && self.read_pos * 2 >= self.read_buf.len() {
+                self.read_buf.copy_within(self.read_pos.., 0);
+                self.read_buf.truncate(self.read_buf.len() - self.read_pos);
+                self.read_pos = 0;
+            }
+            if self.read_buf.len() == self.read_buf.capacity() {
+                let remaining = target_frame_bytes.saturating_sub(self.unread_len());
+                let grow = remaining.clamp(4 * 1024, READ_BUF_COMPACT_THRESHOLD);
+                self.read_buf.reserve(grow);
+            }
+        }
+        Ok(self.stream.read_buf(&mut self.read_buf).await?)
+    }
+
+    /// Cancel-safe frame reader backed by `self.read_buf` + `self.read_pos` so
+    /// `timeout`/`select!` cancellation never discards already-read bytes or
+    /// desynchronizes the TCP stream.
     async fn read_raw_cancel_safe(&mut self) -> Result<RawMessage, P2pError> {
         let expected_magic = self.network.magic();
-        while self.read_buf.len() < MESSAGE_HEADER_SIZE {
-            let n = self.stream.read_buf(&mut self.read_buf).await?;
+        while self.unread_len() < MESSAGE_HEADER_SIZE {
+            let n = self.read_more_bounded(MESSAGE_HEADER_SIZE).await?;
             if n == 0 {
                 return Err(P2pError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -210,11 +258,13 @@ impl PeerConnection {
             }
         }
 
-        let header_bytes: [u8; MESSAGE_HEADER_SIZE] =
-            self.read_buf[..MESSAGE_HEADER_SIZE].try_into().unwrap();
+        let header_bytes: [u8; MESSAGE_HEADER_SIZE] = self.read_buf
+            [self.read_pos..self.read_pos + MESSAGE_HEADER_SIZE]
+            .try_into()
+            .unwrap();
         let header = MessageHeader::from_bytes(&header_bytes);
         if header.magic != expected_magic {
-            self.read_buf.drain(..MESSAGE_HEADER_SIZE);
+            self.consume_read_buf(MESSAGE_HEADER_SIZE);
             return Err(P2pError::InvalidMagic {
                 expected: expected_magic,
                 got: header.magic,
@@ -223,13 +273,13 @@ impl PeerConnection {
         let command = match header.command_str() {
             Ok(c) => c.to_string(),
             Err(e) => {
-                self.read_buf.drain(..MESSAGE_HEADER_SIZE);
+                self.consume_read_buf(MESSAGE_HEADER_SIZE);
                 return Err(e);
             }
         };
         let payload_len = header.length as usize;
         if payload_len > MAX_MESSAGE_PAYLOAD {
-            self.read_buf.drain(..MESSAGE_HEADER_SIZE);
+            self.consume_read_buf(MESSAGE_HEADER_SIZE);
             return Err(P2pError::PayloadTooLarge {
                 size: payload_len,
                 max: MAX_MESSAGE_PAYLOAD,
@@ -237,8 +287,8 @@ impl PeerConnection {
         }
 
         let total_len = MESSAGE_HEADER_SIZE + payload_len;
-        while self.read_buf.len() < total_len {
-            let n = self.stream.read_buf(&mut self.read_buf).await?;
+        while self.unread_len() < total_len {
+            let n = self.read_more_bounded(total_len).await?;
             if n == 0 {
                 return Err(P2pError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -247,16 +297,19 @@ impl PeerConnection {
             }
         }
 
-        let payload = self.read_buf[MESSAGE_HEADER_SIZE..total_len].to_vec();
-        self.read_buf.drain(..total_len);
-
-        let actual_checksum = payload_checksum(&payload);
+        let payload_start = self.read_pos + MESSAGE_HEADER_SIZE;
+        let payload_end = self.read_pos + total_len;
+        let actual_checksum = payload_checksum(&self.read_buf[payload_start..payload_end]);
         if actual_checksum != header.checksum {
+            self.consume_read_buf(total_len);
             return Err(P2pError::InvalidChecksum {
                 expected: actual_checksum,
                 got: header.checksum,
             });
         }
+
+        let payload = self.read_buf[payload_start..payload_end].to_vec();
+        self.consume_read_buf(total_len);
 
         Ok(RawMessage {
             magic: header.magic,
@@ -270,7 +323,7 @@ impl PeerConnection {
     async fn recv_wire_raw(&mut self) -> Result<(NetworkMessage, usize), P2pError> {
         let raw = self.read_raw_cancel_safe().await?;
         let payload_len = raw.payload.len();
-        let msg = NetworkMessage::from_raw(&raw, self.network)?;
+        let msg = NetworkMessage::from_raw_owned(raw, self.network)?;
         Ok((msg, payload_len))
     }
 
@@ -381,9 +434,9 @@ impl PeerConnection {
                         )));
                     }
                     NetworkMessage::SendAddrV2 => {
-                        if got_verack {
+                        if peer_version.is_none() {
                             return Err(P2pError::HandshakeFailed(
-                                "received sendaddrv2 after verack".to_string(),
+                                "received sendaddrv2 before version".to_string(),
                             ));
                         }
                         self.peer_supports_addrv2 = true;

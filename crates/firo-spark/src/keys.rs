@@ -345,9 +345,9 @@ impl SparkAddress {
             .try_into()
             .unwrap();
 
-        let q1 = SparkPoint::from_bytes_strict(&q1_bytes)
+        let q1 = SparkPoint::from_bytes(&q1_bytes)
             .map_err(|_| SparkError::InvalidAddress("invalid Q1 point"))?;
-        let q2 = SparkPoint::from_bytes_strict(&q2_bytes)
+        let q2 = SparkPoint::from_bytes(&q2_bytes)
             .map_err(|_| SparkError::InvalidAddress("invalid Q2 point"))?;
         if q1.is_identity() || q2.is_identity() {
             return Err(SparkError::InvalidAddress(
@@ -395,12 +395,12 @@ impl SparkAddress {
         ivk: &IncomingViewKey,
         rng: &mut impl CryptoRng,
     ) -> Result<OwnershipProof, SparkError> {
-        let mut a_rand = SparkScalar::random(rng);
-        let mut b_rand = SparkScalar::random(rng);
-        let mut c_rand = SparkScalar::random(rng);
+        let a_rand = Zeroizing::new(SparkScalar::random(rng));
+        let b_rand = Zeroizing::new(SparkScalar::random(rng));
+        let c_rand = Zeroizing::new(SparkScalar::random(rng));
 
         let h_div = hash_div(&self.d);
-        let a_pt = h_div * a_rand + params.g * b_rand + params.f * c_rand;
+        let a_pt = h_div * *a_rand + params.g * *b_rand + params.f * *c_rand;
         if a_pt.is_identity() {
             return Err(SparkError::InvalidProof("ownership commitment is identity"));
         }
@@ -414,13 +414,9 @@ impl SparkAddress {
         let x_sqr = x.square();
 
         let i = ivk.get_diversifier(&self.d)?;
-        let t1 = a_rand + x * spend_key.s1;
-        let t2 = b_rand + x_sqr * spend_key.r;
-        let t3 = c_rand + x_sqr * (hash_q2(spend_key.s1, SparkScalar::from_u64(i)) + spend_key.s2);
-
-        a_rand.zeroize();
-        b_rand.zeroize();
-        c_rand.zeroize();
+        let t1 = *a_rand + x * spend_key.s1;
+        let t2 = *b_rand + x_sqr * spend_key.r;
+        let t3 = *c_rand + x_sqr * (hash_q2(spend_key.s1, SparkScalar::from_u64(i)) + spend_key.s2);
 
         Ok(OwnershipProof {
             a: a_pt,

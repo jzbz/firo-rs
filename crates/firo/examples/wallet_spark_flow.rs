@@ -46,7 +46,10 @@ fn main() {
     let funding_tx = Transaction {
         version: 2,
         tx_type: TxType::Normal,
-        inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::from_bytes(vec![0x01]))],
+        inputs: vec![TxIn::new(
+            OutPoint::new(firo::hashes::Txid::from_bytes([0x99; 32]), 0),
+            ScriptBuf::from_bytes(vec![0x01]),
+        )],
         outputs: vec![TxOut::new(
             Amount::from_sat(10 * firo::primitives::COIN),
             t_addr.script_pubkey(),

@@ -14,7 +14,7 @@ use k256::elliptic_curve::PrimeField;
 use k256::elliptic_curve::ops::Reduce;
 use k256::{ProjectivePoint, Scalar, U256};
 use sha2::Sha512;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::CryptoError;
 use crate::keys::{PublicKey, SecretKey};
@@ -226,6 +226,18 @@ impl ExtendedPrivKey {
         self.depth
     }
 
+    /// Returns the 4-byte parent key fingerprint (`[0; 4]` for master).
+    #[inline]
+    pub const fn parent_fingerprint(&self) -> [u8; 4] {
+        self.parent_fingerprint
+    }
+
+    /// Returns the raw 32-bit BIP32 child index (`0` for master).
+    #[inline]
+    pub const fn child_number(&self) -> u32 {
+        self.child_number
+    }
+
     /// Returns the 32-byte chain code.
     #[inline]
     pub const fn chain_code(&self) -> &[u8; 32] {
@@ -271,10 +283,11 @@ impl ExtendedPrivKey {
 
         let mut mac =
             HmacSha512::new_from_slice(&self.chain_code).expect("HMAC accepts 32-byte key");
+        let sk_bytes = Zeroizing::new(self.secret_key.to_bytes());
         match child {
             ChildNumber::Hardened(_) => {
                 mac.update(&[0u8]);
-                mac.update(&self.secret_key.to_bytes());
+                mac.update(&*sk_bytes);
             }
             ChildNumber::Normal(_) => {
                 mac.update(&self.secret_key.public_key().to_compressed_bytes());
@@ -282,38 +295,45 @@ impl ExtendedPrivKey {
         }
         mac.update(&child.to_u32().to_be_bytes());
 
-        let mut out: [u8; 64] = mac.finalize().into_bytes().into();
-        let mut il = [0u8; 32];
+        let out = Zeroizing::new(<[u8; 64]>::from(mac.finalize().into_bytes()));
+        let mut il = Zeroizing::new([0u8; 32]);
         il.copy_from_slice(&out[..32]);
-        let mut ir = [0u8; 32];
+        let mut ir = Zeroizing::new([0u8; 32]);
         ir.copy_from_slice(&out[32..64]);
-        out.zeroize();
+        drop(out);
 
-        let tweak_opt: Option<Scalar> = Scalar::from_repr(il.into()).into();
-        il.zeroize();
-        let tweak = tweak_opt.ok_or(CryptoError::InvalidBip32("derived tweak >= curve order"))?;
+        let tweak_opt: Option<Scalar> = Scalar::from_repr((*il).into()).into();
+        drop(il);
+        let tweak = Zeroizing::new(
+            tweak_opt.ok_or(CryptoError::InvalidBip32("derived tweak >= curve order"))?,
+        );
         if bool::from(tweak.is_zero()) {
             return Err(CryptoError::InvalidBip32("derived tweak is zero"));
         }
 
-        let parent_scalar =
-            <Scalar as Reduce<U256>>::reduce(&U256::from_be_slice(&self.secret_key.to_bytes()));
-        let child_scalar = parent_scalar + tweak;
+        let parent_u256 = Zeroizing::new(U256::from_be_slice(&*sk_bytes));
+        drop(sk_bytes);
+        let parent_scalar = Zeroizing::new(<Scalar as Reduce<U256>>::reduce(&parent_u256));
+        drop(parent_u256);
+        let child_scalar = Zeroizing::new(*parent_scalar + *tweak);
+        drop(parent_scalar);
+        drop(tweak);
         if bool::from(child_scalar.is_zero()) {
             return Err(CryptoError::InvalidBip32(
                 "derived child secret key is zero",
             ));
         }
-        let mut child_bytes: [u8; 32] = child_scalar.to_bytes().into();
-        let child_sk = SecretKey::from_bytes(child_bytes)?;
-        child_bytes.zeroize();
+        let child_bytes = Zeroizing::new(<[u8; 32]>::from(child_scalar.to_bytes()));
+        drop(child_scalar);
+        let child_sk = SecretKey::from_bytes(*child_bytes)?;
+        drop(child_bytes);
 
         Ok(Self {
             network: self.network,
             depth,
             parent_fingerprint: self.fingerprint(),
             child_number: child.to_u32(),
-            chain_code: ir,
+            chain_code: *ir,
             secret_key: child_sk,
         })
     }
@@ -342,39 +362,58 @@ impl ExtendedPrivKey {
         s
     }
 
-    /// Decodes a Base58Check `xprv` / `tprv`.
+    /// Decodes a Base58Check `xprv` / `tprv`, inferring the network from its version bytes.
+    ///
+    /// Note that Testnet and Regtest share `tprv` version bytes and infer [`Network::Testnet`];
+    /// use [`Self::decode_for_network`] when targeting a specific network.
     pub fn decode(s: &str) -> Result<Self, CryptoError> {
-        let mut raw = base58check_decode(s)?;
-        let res = (|| {
-            if raw.len() != 78 || raw[45] != 0x00 {
-                return Err(CryptoError::InvalidBip32("malformed xprv payload"));
+        Self::decode_inner(s, None)
+    }
+
+    /// Decodes a Base58Check `xprv` / `tprv` and validates that its version bytes
+    /// match `expected`, returning [`CryptoError::NetworkMismatch`] if they belong
+    /// to a different Firo network.
+    pub fn decode_for_network(s: &str, expected: Network) -> Result<Self, CryptoError> {
+        Self::decode_inner(s, Some(expected))
+    }
+
+    fn decode_inner(s: &str, expected: Option<Network>) -> Result<Self, CryptoError> {
+        let raw = Zeroizing::new(base58check_decode(s)?);
+        if raw.len() != 78 || raw[45] != 0x00 {
+            return Err(CryptoError::InvalidBip32("malformed xprv payload"));
+        }
+        let version: [u8; 4] = raw[0..4].try_into().unwrap();
+        let network = match expected {
+            Some(exp) if exp.xprv_prefix() == version => exp,
+            Some(_) => {
+                if Network::ALL.into_iter().any(|n| n.xprv_prefix() == version) {
+                    return Err(CryptoError::NetworkMismatch);
+                }
+                return Err(CryptoError::InvalidBip32("unknown xprv version bytes"));
             }
-            let version: [u8; 4] = raw[0..4].try_into().unwrap();
-            let network = Network::ALL
+            None => Network::ALL
                 .into_iter()
                 .find(|n| n.xprv_prefix() == version)
-                .ok_or(CryptoError::InvalidBip32("unknown xprv version bytes"))?;
-            let depth = raw[4];
-            let parent_fingerprint: [u8; 4] = raw[5..9].try_into().unwrap();
-            let child_number = u32::from_be_bytes(raw[9..13].try_into().unwrap());
-            if depth == 0 && (parent_fingerprint != [0u8; 4] || child_number != 0) {
-                return Err(CryptoError::InvalidBip32(
-                    "depth-0 xprv must have zero parent fingerprint and child number",
-                ));
-            }
-            let chain_code: [u8; 32] = raw[13..45].try_into().unwrap();
-            let secret_key = SecretKey::from_slice(&raw[46..78])?;
-            Ok(Self {
-                network,
-                depth,
-                parent_fingerprint,
-                child_number,
-                chain_code,
-                secret_key,
-            })
-        })();
-        raw.zeroize();
-        res
+                .ok_or(CryptoError::InvalidBip32("unknown xprv version bytes"))?,
+        };
+        let depth = raw[4];
+        let parent_fingerprint: [u8; 4] = raw[5..9].try_into().unwrap();
+        let child_number = u32::from_be_bytes(raw[9..13].try_into().unwrap());
+        if depth == 0 && (parent_fingerprint != [0u8; 4] || child_number != 0) {
+            return Err(CryptoError::InvalidBip32(
+                "depth-0 xprv must have zero parent fingerprint and child number",
+            ));
+        }
+        let chain_code: [u8; 32] = raw[13..45].try_into().unwrap();
+        let secret_key = SecretKey::from_slice(&raw[46..78])?;
+        Ok(Self {
+            network,
+            depth,
+            parent_fingerprint,
+            child_number,
+            chain_code,
+            secret_key,
+        })
     }
 }
 
@@ -404,6 +443,24 @@ impl ExtendedPubKey {
     #[inline]
     pub const fn network(&self) -> Network {
         self.network
+    }
+
+    /// Returns the derivation depth (`0` for master).
+    #[inline]
+    pub const fn depth(&self) -> u8 {
+        self.depth
+    }
+
+    /// Returns the 4-byte parent key fingerprint (`[0; 4]` for master).
+    #[inline]
+    pub const fn parent_fingerprint(&self) -> [u8; 4] {
+        self.parent_fingerprint
+    }
+
+    /// Returns the raw 32-bit BIP32 child index (`0` for master).
+    #[inline]
+    pub const fn child_number(&self) -> u32 {
+        self.child_number
     }
 
     /// Returns the underlying secp256k1 [`PublicKey`].
@@ -483,17 +540,40 @@ impl ExtendedPubKey {
         base58check_encode(&buf)
     }
 
-    /// Decodes a Base58Check `xpub` / `tpub`.
+    /// Decodes a Base58Check `xpub` / `tpub`, inferring the network from its version bytes.
+    ///
+    /// Note that Testnet and Regtest share `tpub` version bytes and infer [`Network::Testnet`];
+    /// use [`Self::decode_for_network`] when targeting a specific network.
     pub fn decode(s: &str) -> Result<Self, CryptoError> {
+        Self::decode_inner(s, None)
+    }
+
+    /// Decodes a Base58Check `xpub` / `tpub` and validates that its version bytes
+    /// match `expected`, returning [`CryptoError::NetworkMismatch`] if they belong
+    /// to a different Firo network.
+    pub fn decode_for_network(s: &str, expected: Network) -> Result<Self, CryptoError> {
+        Self::decode_inner(s, Some(expected))
+    }
+
+    fn decode_inner(s: &str, expected: Option<Network>) -> Result<Self, CryptoError> {
         let raw = base58check_decode(s)?;
         if raw.len() != 78 {
             return Err(CryptoError::InvalidBip32("malformed xpub payload"));
         }
         let version: [u8; 4] = raw[0..4].try_into().unwrap();
-        let network = Network::ALL
-            .into_iter()
-            .find(|n| n.xpub_prefix() == version)
-            .ok_or(CryptoError::InvalidBip32("unknown xpub version bytes"))?;
+        let network = match expected {
+            Some(exp) if exp.xpub_prefix() == version => exp,
+            Some(_) => {
+                if Network::ALL.into_iter().any(|n| n.xpub_prefix() == version) {
+                    return Err(CryptoError::NetworkMismatch);
+                }
+                return Err(CryptoError::InvalidBip32("unknown xpub version bytes"));
+            }
+            None => Network::ALL
+                .into_iter()
+                .find(|n| n.xpub_prefix() == version)
+                .ok_or(CryptoError::InvalidBip32("unknown xpub version bytes"))?,
+        };
         let depth = raw[4];
         let parent_fingerprint: [u8; 4] = raw[5..9].try_into().unwrap();
         let child_number = u32::from_be_bytes(raw[9..13].try_into().unwrap());
@@ -603,5 +683,30 @@ mod tests {
             "xprv9s21ZrQH143K24Mfq5zL5MhWK9hUhhGbd45hLXo2Pq2oqzMMo63oStZzFAzHGBP2UuGCqWLTAPLcMtD9y5gkZ6Eq3Rjuahrv17fEQ3Qen6J"
         )
         .is_err());
+
+        // Network-checked decoding resolves shared Regtest/Testnet prefixes and rejects mismatches.
+        let reg_xprv = ExtendedPrivKey::from_seed(&seed, Network::Regtest).unwrap();
+        let reg_xprv_str = reg_xprv.encode();
+        let reg_xpub_str = reg_xprv.to_xpub().encode();
+        assert_eq!(
+            ExtendedPrivKey::decode_for_network(&reg_xprv_str, Network::Regtest)
+                .unwrap()
+                .network(),
+            Network::Regtest
+        );
+        assert_eq!(
+            ExtendedPubKey::decode_for_network(&reg_xpub_str, Network::Regtest)
+                .unwrap()
+                .network(),
+            Network::Regtest
+        );
+        assert_eq!(
+            ExtendedPrivKey::decode_for_network(&reg_xprv_str, Network::Mainnet).unwrap_err(),
+            CryptoError::NetworkMismatch
+        );
+        assert_eq!(
+            ExtendedPubKey::decode_for_network(&reg_xpub_str, Network::Mainnet).unwrap_err(),
+            CryptoError::NetworkMismatch
+        );
     }
 }

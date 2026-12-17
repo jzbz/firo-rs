@@ -110,8 +110,10 @@ Both schemes are implemented in pure Rust over `ark-bls12-381` in
 ### Spark Wire & Derivation Specifics
 
 - **34-byte points (`SparkPoint`)**: Matches `secp_primitives::GroupElement`
-  (`x[32] ‖ oddness[1] ‖ infinity[1]`), including `secp256k1_ge_set_xo_var`'s
-  exact oddness rule where any `oddness >= 2` unconditionally negates `sqrt`.
+  (`x[32] ‖ oddness[1] ‖ infinity[1]`), using Firo Core's permissive
+  `secp256k1_ge_set_xo_var` rule (where `oddness >= 2` unconditionally negates
+  `sqrt`) for general/V1 deserialization and enforcing strict canonical point
+  encoding (`from_bytes_strict`) on Spark V2 spend payloads.
 - **Pinned `SpendKey::from_r`**: Derives `s2` solely from `"s2_generation"`,
   matching Firo Core's historical derivation.
 - **HD wallet derivation (`CSparkWallet::generateSpendKey`)**: Derives

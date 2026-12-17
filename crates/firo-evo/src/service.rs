@@ -11,6 +11,10 @@ use firo_primitives::encoding::{CompactSize, Decodable, Encodable, EncodeError, 
 /// IPv4-mapped IPv6 prefix (`::ffff:0:0/96`).
 const IPV4_MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 
+/// Maximum number of bits permitted when decoding a [`DynBitSet`] (well above
+/// the largest Firo LLMQ quorum size of 400).
+pub const MAX_DYNBITSET_BITS: usize = 4_096;
+
 /// 18-byte Firo/Bitcoin network endpoint (`CService`: 16-byte IPv6/IPv4-mapped IP + big-endian `u16` port).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -158,7 +162,7 @@ impl Encodable for DynBitSet {
 impl Decodable for DynBitSet {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let raw_bit_count = CompactSize::consensus_decode(reader)?.0;
-        if raw_bit_count > 1_000_000 {
+        if raw_bit_count > MAX_DYNBITSET_BITS as u64 {
             return Err(EncodeError::OversizedVector { len: raw_bit_count });
         }
         let bit_count = raw_bit_count as usize;

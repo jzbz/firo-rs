@@ -119,12 +119,27 @@ impl<S: WalletStore> Wallet<S> {
         self.keyring.spark_address(d)
     }
 
-    /// Returns total unspent transparent balance.
+    /// Returns total spendable (mature) unspent transparent balance.
     pub fn transparent_balance(&self) -> Amount {
+        let synced = self.store.synced_height();
         let sat: u64 = self
             .store
             .unspent_utxos()
             .iter()
+            .filter(|u| u.is_mature(synced))
+            .map(|u| u.value.to_sat())
+            .fold(0u64, u64::saturating_add);
+        Amount::from_sat(sat)
+    }
+
+    /// Returns total immature unspent coinbase transparent balance.
+    pub fn immature_transparent_balance(&self) -> Amount {
+        let synced = self.store.synced_height();
+        let sat: u64 = self
+            .store
+            .unspent_utxos()
+            .iter()
+            .filter(|u| !u.is_mature(synced))
             .map(|u| u.value.to_sat())
             .fold(0u64, u64::saturating_add);
         Amount::from_sat(sat)
@@ -207,20 +222,32 @@ impl<S: WalletStore> Wallet<S> {
         self.store.revert_to_height(height)
     }
 
-    /// Builds and signs a transparent P2PKH transaction using the wallet's unspent UTXOs.
+    /// Removes all unconfirmed (mempool) outputs and restores any inputs spent only in mempool.
+    pub fn clear_unconfirmed(&mut self) -> Result<ReorgReport, WalletError> {
+        self.store.clear_unconfirmed()
+    }
+
+    /// Builds and signs a transparent P2PKH transaction using the wallet's mature unspent UTXOs.
     pub fn create_transparent_tx(
         &mut self,
         recipients: &[TransparentRecipient],
         fee_rate: FeeRate,
     ) -> Result<Transaction, WalletError> {
-        let utxos = self.store.unspent_utxos();
+        let synced = self.store.synced_height();
+        let utxos: Vec<TransparentUtxo> = self
+            .store
+            .unspent_utxos()
+            .into_iter()
+            .filter(|u| u.is_mature(synced))
+            .collect();
         let keyring = &self.keyring;
-        let store = &mut self.store;
-        build_transparent_tx_with_change(keyring, &utxos, recipients, fee_rate, || {
-            let idx = store.next_transparent_index(true)?;
-            let (_, _, addr) = keyring.derive_transparent_key(true, idx)?;
-            store.register_address(TrackedAddress::new(&addr, true, idx))?;
-            Ok(addr)
+        self.store.batch(|store| {
+            build_transparent_tx_with_change(keyring, &utxos, recipients, fee_rate, || {
+                let idx = store.next_transparent_index(true)?;
+                let (_, _, addr) = keyring.derive_transparent_key(true, idx)?;
+                store.register_address(TrackedAddress::new(&addr, true, idx))?;
+                Ok(addr)
+            })
         })
     }
 
@@ -241,23 +268,30 @@ impl<S: WalletStore> Wallet<S> {
         fee_rate: FeeRate,
         rng: &mut impl CryptoRng,
     ) -> Result<(Transaction, MintTransaction), WalletError> {
-        let utxos = self.store.unspent_utxos();
+        let synced = self.store.synced_height();
+        let utxos: Vec<TransparentUtxo> = self
+            .store
+            .unspent_utxos()
+            .into_iter()
+            .filter(|u| u.is_mature(synced))
+            .collect();
         let keyring = &self.keyring;
-        let store = &mut self.store;
-        build_spark_mint_tx_with_change(
-            keyring,
-            keyring.spark_params(),
-            &utxos,
-            recipients,
-            fee_rate,
-            rng,
-            || {
-                let idx = store.next_transparent_index(true)?;
-                let (_, _, addr) = keyring.derive_transparent_key(true, idx)?;
-                store.register_address(TrackedAddress::new(&addr, true, idx))?;
-                Ok(addr)
-            },
-        )
+        self.store.batch(|store| {
+            build_spark_mint_tx_with_change(
+                keyring,
+                keyring.spark_params(),
+                &utxos,
+                recipients,
+                fee_rate,
+                rng,
+                || {
+                    let idx = store.next_transparent_index(true)?;
+                    let (_, _, addr) = keyring.derive_transparent_key(true, idx)?;
+                    store.register_address(TrackedAddress::new(&addr, true, idx))?;
+                    Ok(addr)
+                },
+            )
+        })
     }
 
     /// Builds and proves a Spark Spend transaction (`V1` or `V2`) using the OS CSPRNG.
@@ -411,12 +445,27 @@ impl<S: WalletStore> ViewWallet<S> {
         self.keyring.spark_address(d)
     }
 
-    /// Returns total unspent transparent balance.
+    /// Returns total spendable (mature) unspent transparent balance.
     pub fn transparent_balance(&self) -> Amount {
+        let synced = self.store.synced_height();
         let sat: u64 = self
             .store
             .unspent_utxos()
             .iter()
+            .filter(|u| u.is_mature(synced))
+            .map(|u| u.value.to_sat())
+            .fold(0u64, u64::saturating_add);
+        Amount::from_sat(sat)
+    }
+
+    /// Returns total immature unspent coinbase transparent balance.
+    pub fn immature_transparent_balance(&self) -> Amount {
+        let synced = self.store.synced_height();
+        let sat: u64 = self
+            .store
+            .unspent_utxos()
+            .iter()
+            .filter(|u| !u.is_mature(synced))
             .map(|u| u.value.to_sat())
             .fold(0u64, u64::saturating_add);
         Amount::from_sat(sat)
@@ -491,5 +540,10 @@ impl<S: WalletStore> ViewWallet<S> {
     /// Rewinds watch-only wallet state back to `height` after a chain reorganization.
     pub fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
         self.store.revert_to_height(height)
+    }
+
+    /// Removes all unconfirmed (mempool) outputs and restores any inputs spent only in mempool.
+    pub fn clear_unconfirmed(&mut self) -> Result<ReorgReport, WalletError> {
+        self.store.clear_unconfirmed()
     }
 }

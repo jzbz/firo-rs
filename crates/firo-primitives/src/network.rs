@@ -126,6 +126,13 @@ impl Network {
         self.params().spark_hrp
     }
 
+    /// Maximum allowed proof-of-work target boundary (`consensus.powLimit`) in
+    /// big-endian byte order (matching `compact_bits_to_boundary`).
+    #[inline]
+    pub const fn pow_limit(self) -> [u8; 32] {
+        self.params().pow_limit
+    }
+
     /// Returns `true` if a block header with timestamp `time` uses the MTP
     /// header layout on this network (and has not yet switched to FiroPoW).
     #[inline]
@@ -248,7 +255,23 @@ pub struct ChainParams {
     pub genesis_hash: BlockHash,
     /// Expected genesis merkle root (`hashMerkleRoot`) in internal little-endian bytes.
     pub genesis_merkle_root: MerkleRoot,
+    /// Maximum allowed proof-of-work target (`consensus.powLimit`) in big-endian bytes.
+    pub pow_limit: [u8; 32],
 }
+
+/// Standard Firo `powLimit` (`00ff...ff` big-endian) for Mainnet, Testnet, and Devnet.
+const POW_LIMIT_STANDARD: [u8; 32] = {
+    let mut b = [0xffu8; 32];
+    b[0] = 0x00;
+    b
+};
+
+/// Regtest `powLimit` (`7fff...ff` big-endian).
+const POW_LIMIT_REGTEST: [u8; 32] = {
+    let mut b = [0xffu8; 32];
+    b[0] = 0x7f;
+    b
+};
 
 /// Converts a 64-character big-endian hex string into a 32-byte little-endian array at compile time.
 const fn hex_be_to_le_32(hex: &[u8; 64]) -> [u8; 32] {
@@ -317,6 +340,7 @@ pub const MAINNET_PARAMS: ChainParams = ChainParams {
     genesis_merkle_root: MerkleRoot::from_bytes(hex_be_to_le_32(
         b"365d2aa75d061370c9aefdabac3985716b1e3b4bb7c4af4ed54f25e5aaa42783",
     )),
+    pow_limit: POW_LIMIT_STANDARD,
 };
 
 /// Testnet consensus parameters.
@@ -355,6 +379,7 @@ pub const TESTNET_PARAMS: ChainParams = ChainParams {
     genesis_merkle_root: MerkleRoot::from_bytes(hex_be_to_le_32(
         b"f70dba2d976778b985de7b5503ede884988d78fbb998d6969e4f676b40b9a741",
     )),
+    pow_limit: POW_LIMIT_STANDARD,
 };
 
 /// Devnet consensus parameters.
@@ -393,6 +418,7 @@ pub const DEVNET_PARAMS: ChainParams = ChainParams {
     genesis_merkle_root: MerkleRoot::from_bytes(hex_be_to_le_32(
         b"b84e4b6a3743eb4f24ed7e4b88355d7d5fc0aba0cbe8f04e96556ad35c52c873",
     )),
+    pow_limit: POW_LIMIT_STANDARD,
 };
 
 /// Regtest consensus parameters.
@@ -432,6 +458,7 @@ pub const REGTEST_PARAMS: ChainParams = ChainParams {
     genesis_merkle_root: MerkleRoot::from_bytes(hex_be_to_le_32(
         b"25b361d60bc7a66b311e72389bf5d9add911c735102bcb6425f63aceeff5b7b8",
     )),
+    pow_limit: POW_LIMIT_REGTEST,
 };
 
 #[cfg(test)]

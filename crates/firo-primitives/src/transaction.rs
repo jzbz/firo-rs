@@ -13,10 +13,14 @@ use firo_hashes::{Sha256dEngine, Txid, Wtxid};
 
 use crate::amount::Amount;
 use crate::encoding::{
-    CompactSize, Decodable, Encodable, EncodeError, Read, Write, decode_bytes, decode_vec,
-    encode_bytes, encode_vec,
+    CompactSize, Decodable, Encodable, EncodeError, MAX_VEC_SIZE, Read, Write, decode_bytes,
+    decode_bytes_bounded, decode_vec, encode_bytes, encode_vec,
 };
 use crate::script::ScriptBuf;
+
+/// Maximum number of witness stack items permitted per transaction input during
+/// consensus decoding.
+pub const MAX_WITNESS_ITEMS_PER_INPUT: usize = 16_384;
 
 /// Special transaction types (`nType` packed into the upper 16 bits of the 32-bit version field).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -169,6 +173,38 @@ impl Witness {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// Decodes a witness stack while charging its backing `Vec<u8>` header and
+    /// payload bytes against `remaining_budget`.
+    fn decode_with_budget<R: Read + ?Sized>(
+        reader: &mut R,
+        remaining_budget: &mut usize,
+    ) -> Result<Self, EncodeError> {
+        const STEP: usize = 256;
+
+        let count = CompactSize::consensus_decode(reader)?.0;
+        if count > MAX_WITNESS_ITEMS_PER_INPUT as u64 {
+            return Err(EncodeError::OversizedVector { len: count });
+        }
+        let total = count as usize;
+        let overhead = total.saturating_mul(core::mem::size_of::<Vec<u8>>());
+        if overhead > *remaining_budget {
+            return Err(EncodeError::OversizedVector { len: count });
+        }
+        *remaining_budget -= overhead;
+
+        let mut stack = Vec::with_capacity(total.min(STEP));
+        for _ in 0..total {
+            if stack.len() == stack.capacity() {
+                let remaining = total - stack.len();
+                stack.reserve_exact(remaining.min(stack.capacity().max(STEP)));
+            }
+            let item = decode_bytes_bounded(reader, *remaining_budget)?;
+            *remaining_budget -= item.len();
+            stack.push(item);
+        }
+        Ok(Self(stack))
+    }
 }
 
 impl Encodable for Witness {
@@ -183,7 +219,8 @@ impl Encodable for Witness {
 
 impl Decodable for Witness {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
-        decode_vec(reader).map(Self)
+        let mut budget = MAX_VEC_SIZE;
+        Self::decode_with_budget(reader, &mut budget)
     }
 }
 
@@ -348,6 +385,7 @@ impl Transaction {
         self.inputs.len() == 1
             && self.inputs[0].previous_output.is_null()
             && !self.inputs[0].is_spark_spend()
+            && !self.inputs[0].script_sig.is_legacy_privacy_spend()
             && self.tx_type != TxType::Spark
             && self.tx_type != TxType::SparkV2
             && self.tx_type != TxType::Lelantus
@@ -412,8 +450,9 @@ impl Transaction {
 
         if (flags & 1) != 0 && allow_witness {
             flags ^= 1;
+            let mut witness_budget = MAX_VEC_SIZE;
             for input in &mut inputs {
-                input.witness = Witness::consensus_decode(reader)?;
+                input.witness = Witness::decode_with_budget(reader, &mut witness_budget)?;
             }
             if !inputs.iter().any(|i| !i.witness.is_empty()) {
                 return Err(EncodeError::InvalidData("superfluous witness record"));
@@ -561,6 +600,90 @@ mod tests {
         assert!(matches!(
             deserialize::<Transaction>(&raw),
             Err(EncodeError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn is_coinbase_excludes_legacy_privacy_spends() {
+        use crate::script::Opcode;
+
+        let coinbase = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::NULL,
+                ScriptBuf::from_bytes(vec![0x01, 0x01]),
+            )],
+            outputs: vec![TxOut::new(Amount::ONE_FIRO, ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(coinbase.is_coinbase());
+
+        for op in [
+            Opcode::OP_ZEROCOINSPEND,
+            Opcode::OP_SIGMASPEND,
+            Opcode::OP_ZEROCOINTOSIGMAREMINT,
+            Opcode::OP_LELANTUSJOINSPLIT,
+            Opcode::OP_LELANTUSJOINSPLITPAYLOAD,
+            Opcode::OP_SPARKSPEND,
+        ] {
+            let privacy_tx = Transaction {
+                version: 2,
+                tx_type: TxType::Normal,
+                inputs: vec![TxIn::new(
+                    OutPoint::NULL,
+                    ScriptBuf::from_bytes(vec![op.to_u8(), 0x01, 0x02]),
+                )],
+                outputs: vec![TxOut::new(Amount::ONE_FIRO, ScriptBuf::new())],
+                lock_time: 0,
+                extra_payload: Vec::new(),
+            };
+            assert!(
+                !privacy_tx.is_coinbase(),
+                "privacy spend with opcode {op:?} must not be classified as coinbase"
+            );
+        }
+    }
+
+    #[test]
+    fn witness_decode_enforces_item_count_and_cumulative_budget() {
+        // Single witness declaring MAX_WITNESS_ITEMS_PER_INPUT + 1 items is rejected upfront.
+        let oversized = serialize(&CompactSize((MAX_WITNESS_ITEMS_PER_INPUT + 1) as u64));
+        assert!(matches!(
+            deserialize::<Witness>(&oversized),
+            Err(EncodeError::OversizedVector { .. })
+        ));
+
+        // Cumulative witness budget across multiple inputs in one transaction cannot exceed MAX_VEC_SIZE.
+        // Construct a 2-input witness tx whose first input carries a 20 MiB witness item and whose
+        // second input declares another 20 MiB item (total 40 MiB > 32 MiB MAX_VEC_SIZE).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2i32.to_le_bytes());
+        raw.push(0x00); // witness marker
+        raw.push(0x01); // witness flag
+        raw.push(0x02); // 2 inputs
+        for idx in 0..2u32 {
+            raw.extend_from_slice(&[0x11; 32]);
+            raw.extend_from_slice(&idx.to_le_bytes());
+            raw.push(0x00);
+            raw.extend_from_slice(&TxIn::SEQUENCE_FINAL.to_le_bytes());
+        }
+        raw.push(0x01); // 1 output
+        raw.extend_from_slice(&1000u64.to_le_bytes());
+        raw.push(0x00);
+        // Input 0 witness: 1 item of 20 MiB
+        raw.push(0x01);
+        let chunk_len = 20 * 1024 * 1024;
+        raw.extend_from_slice(&serialize(&CompactSize(chunk_len as u64)));
+        raw.resize(raw.len() + chunk_len, 0xaa);
+        // Input 1 witness: 1 item declaring 20 MiB (truncated, rejected on budget before reading)
+        raw.push(0x01);
+        raw.extend_from_slice(&serialize(&CompactSize(chunk_len as u64)));
+
+        assert!(matches!(
+            deserialize::<Transaction>(&raw),
+            Err(EncodeError::OversizedVector { .. })
         ));
     }
 }

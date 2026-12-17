@@ -107,6 +107,17 @@ impl SecretKey {
         res
     }
 
+    /// Decodes a Base58Check WIF private key and validates that it belongs to `expected`,
+    /// returning `(secret_key, compressed)` or [`CryptoError::NetworkMismatch`] if valid
+    /// for another Firo network.
+    pub fn from_wif_for_network(wif: &str, expected: Network) -> Result<(Self, bool), CryptoError> {
+        let (sk, network, compressed) = Self::from_wif(wif)?;
+        if network != expected {
+            return Err(CryptoError::NetworkMismatch);
+        }
+        Ok((sk, compressed))
+    }
+
     /// Signs a 32-byte pre-hashed message digest using RFC 6979 deterministic
     /// ECDSA with low-S normalization (required by Bitcoin/Firo consensus).
     pub fn sign_digest(&self, digest: &[u8; 32]) -> EcdsaSignature {
@@ -307,6 +318,14 @@ mod tests {
             assert_eq!(net, Network::Regtest);
             assert!(compressed);
             assert_eq!(sk.to_wif(net, compressed), wif);
+            assert_eq!(
+                SecretKey::from_wif_for_network(wif, Network::Regtest).unwrap(),
+                (sk.clone(), compressed)
+            );
+            assert_eq!(
+                SecretKey::from_wif_for_network(wif, Network::Mainnet).unwrap_err(),
+                CryptoError::NetworkMismatch
+            );
 
             let pk = sk.public_key_with_compression(compressed);
             let addr = pk.to_p2pkh_address(net);

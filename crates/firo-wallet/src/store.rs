@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -20,6 +20,14 @@ use sha2::Sha512;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::WalletError;
+
+/// Number of confirmations required before a coinbase output becomes spendable
+/// (`COINBASE_MATURITY = 100` in Firo Core `src/consensus/consensus.h`).
+pub const COINBASE_MATURITY: u32 = 100;
+
+/// Maximum wallet file size read from disk by [`JsonFileStore`] and
+/// [`EncryptedFileStore`] (256 MiB).
+pub const MAX_WALLET_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A transparent address tracked by the wallet along with its BIP44 derivation indices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +74,9 @@ pub struct TransparentUtxo {
     /// Block height where this UTXO was spent (`None` if unspent or spent in mempool).
     #[serde(default)]
     pub spent_height: Option<u32>,
+    /// Whether this UTXO originated from a coinbase transaction (subject to [`COINBASE_MATURITY`]).
+    #[serde(default)]
+    pub is_coinbase: bool,
     /// BIP44 `(change, index)` derivation path if owned by this wallet's HD tree.
     pub derivation: Option<(bool, u32)>,
 }
@@ -74,6 +85,22 @@ impl TransparentUtxo {
     /// Returns the parsed [`ScriptBuf`] for this UTXO.
     pub fn script_pubkey(&self) -> ScriptBuf {
         ScriptBuf::from_bytes(self.script_pubkey_bytes.clone())
+    }
+
+    /// Returns `true` if this UTXO is spendable at `synced_height`.
+    ///
+    /// Non-coinbase UTXOs are always mature; coinbase UTXOs require at least
+    /// [`COINBASE_MATURITY`] (`100`) confirmations (`synced_height >= height + 99`,
+    /// matching Firo Core's `nSpendHeight - nHeight >= COINBASE_MATURITY`).
+    #[inline]
+    pub const fn is_mature(&self, synced_height: u32) -> bool {
+        if !self.is_coinbase {
+            return true;
+        }
+        match self.height {
+            Some(h) => synced_height >= h && synced_height - h >= COINBASE_MATURITY - 1,
+            None => false,
+        }
     }
 }
 
@@ -140,10 +167,16 @@ impl fmt::Debug for SparkCoinRecord {
 }
 
 impl SparkCoinRecord {
-    /// Deserializes the stored Spark [`Coin`] using `memo_bytes`.
+    /// Deserializes the stored Spark [`Coin`] using `memo_bytes`, rejecting trailing bytes.
     pub fn decode_coin(&self, memo_bytes: usize) -> Result<Coin, WalletError> {
         let mut slice = self.coin_bytes.as_slice();
-        Ok(Coin::decode_with_memo_bytes(&mut slice, memo_bytes)?)
+        let coin = Coin::decode_with_memo_bytes(&mut slice, memo_bytes)?;
+        if !slice.is_empty() {
+            return Err(WalletError::Encode(
+                firo_primitives::EncodeError::TrailingBytes(slice.len()),
+            ));
+        }
+        Ok(coin)
     }
 
     /// Reconstructs the coin's blinding scalar `k`.
@@ -198,12 +231,18 @@ impl CoverSetSnapshot {
         }
     }
 
-    /// Decodes all coins in this cover-set snapshot.
+    /// Decodes all coins in this cover-set snapshot, rejecting trailing bytes.
     pub fn decode_coins(&self, memo_bytes: usize) -> Result<Vec<Coin>, WalletError> {
         let mut out = Vec::with_capacity(self.coin_bytes.len());
         for raw in &self.coin_bytes {
             let mut slice = raw.as_slice();
-            out.push(Coin::decode_with_memo_bytes(&mut slice, memo_bytes)?);
+            let coin = Coin::decode_with_memo_bytes(&mut slice, memo_bytes)?;
+            if !slice.is_empty() {
+                return Err(WalletError::Encode(
+                    firo_primitives::EncodeError::TrailingBytes(slice.len()),
+                ));
+            }
+            out.push(coin);
         }
         Ok(out)
     }
@@ -228,6 +267,66 @@ pub struct WalletSnapshot {
     pub spark_coins: BTreeMap<String, SparkCoinRecord>,
     /// Known Spark cover-set snapshots keyed by `cover_set_id`.
     pub cover_sets: BTreeMap<u64, CoverSetSnapshot>,
+}
+
+impl WalletSnapshot {
+    /// Validates internal key/field consistency and monetary bounds of a deserialized snapshot.
+    pub fn validate(&self) -> Result<(), WalletError> {
+        for (key, addr) in &self.addresses {
+            if *key != addr.pubkey_hash.to_string() {
+                return Err(WalletError::Storage(
+                    "wallet snapshot address key does not match pubkey_hash".to_string(),
+                ));
+            }
+        }
+        for (key, utxo) in &self.utxos {
+            if *key != outpoint_key(&utxo.outpoint) {
+                return Err(WalletError::Storage(
+                    "wallet snapshot UTXO key does not match outpoint".to_string(),
+                ));
+            }
+            if !utxo.value.in_money_range() {
+                return Err(WalletError::Storage(
+                    "wallet snapshot UTXO value exceeds MAX_MONEY".to_string(),
+                ));
+            }
+            if !utxo.spent && utxo.spent_height.is_some() {
+                return Err(WalletError::Storage(
+                    "wallet snapshot unspent UTXO has spent_height".to_string(),
+                ));
+            }
+        }
+        for (key, coin) in &self.spark_coins {
+            if *key != coin.coin_hash.to_string() {
+                return Err(WalletError::Storage(
+                    "wallet snapshot Spark coin key does not match coin_hash".to_string(),
+                ));
+            }
+            if !Amount::from_sat(coin.value).in_money_range() {
+                return Err(WalletError::Storage(
+                    "wallet snapshot Spark coin value exceeds MAX_MONEY".to_string(),
+                ));
+            }
+            if !coin.tag_bytes.is_empty() && coin.tag_bytes.len() != firo_spark::GROUP_ELEMENT_LEN {
+                return Err(WalletError::Storage(
+                    "wallet snapshot Spark coin has invalid tag_bytes length".to_string(),
+                ));
+            }
+            if !coin.spent && coin.spent_height.is_some() {
+                return Err(WalletError::Storage(
+                    "wallet snapshot unspent Spark coin has spent_height".to_string(),
+                ));
+            }
+        }
+        for (&id, snapshot) in &self.cover_sets {
+            if id != snapshot.cover_set_id {
+                return Err(WalletError::Storage(
+                    "wallet snapshot cover_set key does not match cover_set_id".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn outpoint_key(op: &OutPoint) -> String {
@@ -305,6 +404,12 @@ pub trait WalletStore {
     fn unspent_utxos(&self) -> Vec<TransparentUtxo>;
     /// Returns all transparent UTXOs (spent and unspent).
     fn all_utxos(&self) -> Vec<TransparentUtxo>;
+    /// Looks up a single tracked transparent UTXO by outpoint.
+    fn get_utxo(&self, outpoint: &OutPoint) -> Option<TransparentUtxo> {
+        self.all_utxos()
+            .into_iter()
+            .find(|u| u.outpoint == *outpoint)
+    }
 
     /// Inserts or updates a recovered Spark coin.
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError>;
@@ -319,11 +424,32 @@ pub trait WalletStore {
     fn unspent_spark_coins(&self) -> Vec<SparkCoinRecord>;
     /// Returns all tracked Spark coins (spent and unspent).
     fn all_spark_coins(&self) -> Vec<SparkCoinRecord>;
+    /// Returns `true` if a Spark coin with `coin_hash` is already tracked by the store.
+    fn has_spark_coin(&self, coin_hash: &Uint256) -> bool {
+        self.all_spark_coins()
+            .iter()
+            .any(|c| c.coin_hash == *coin_hash)
+    }
+    /// Returns the number of currently unspent Spark coins matching `tag_bytes`.
+    fn unspent_spark_tag_count(&self, tag_bytes: &[u8]) -> usize {
+        if tag_bytes.is_empty() {
+            return 0;
+        }
+        self.unspent_spark_coins()
+            .iter()
+            .filter(|c| c.tag_bytes == tag_bytes)
+            .count()
+    }
 
     /// Rewinds wallet state back to `height` on a chain reorganization:
-    /// removes confirmed outputs created above `height`, restores inputs spent above `height`
-    /// back to unspent, and rewinds `synced_height` to `min(synced_height, height)`.
+    /// removes confirmed outputs created above `height` and unconfirmed outputs,
+    /// restores inputs spent above `height` or in mempool back to unspent, and
+    /// rewinds `synced_height` to `min(synced_height, height)`.
     fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError>;
+
+    /// Removes all unconfirmed (`height: None`) outputs and restores all unconfirmed
+    /// (`spent_height: None`) spends back to unspent.
+    fn clear_unconfirmed(&mut self) -> Result<ReorgReport, WalletError>;
 
     /// Stores or replaces a cover-set snapshot for `snapshot.cover_set_id`.
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError>;
@@ -363,11 +489,26 @@ pub trait WalletStore {
 }
 
 /// In-memory [`WalletStore`] backed by [`WalletSnapshot`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct MemoryStore {
     snapshot: WalletSnapshot,
     /// Secondary index from non-empty Spark linking tag bytes to `spark_coins` map keys.
     tag_index: HashMap<Vec<u8>, Vec<String>>,
+    /// Rollback stack for active `begin_batch` / `abort_batch` / `commit_batch` scopes.
+    batch_stack: Vec<WalletSnapshot>,
+}
+
+impl fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryStore")
+            .field("synced_height", &self.snapshot.synced_height)
+            .field("addresses", &self.snapshot.addresses.len())
+            .field("utxos", &self.snapshot.utxos.len())
+            .field("spark_coins", &self.snapshot.spark_coins.len())
+            .field("cover_sets", &self.snapshot.cover_sets.len())
+            .field("tag_index", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl MemoryStore {
@@ -379,6 +520,7 @@ impl MemoryStore {
                 ..WalletSnapshot::default()
             },
             tag_index: HashMap::new(),
+            batch_stack: Vec::new(),
         }
     }
 
@@ -396,6 +538,7 @@ impl MemoryStore {
         Self {
             snapshot,
             tag_index,
+            batch_stack: Vec::new(),
         }
     }
 
@@ -476,6 +619,7 @@ impl WalletStore for MemoryStore {
         let mut record = utxo;
         if let Some(existing) = self.snapshot.utxos.get(&key) {
             record.height = earliest_confirmed_height(existing.height, record.height);
+            record.is_coinbase |= existing.is_coinbase;
             if existing.spent {
                 record.spent = true;
                 record.spent_height =
@@ -511,6 +655,10 @@ impl WalletStore for MemoryStore {
 
     fn all_utxos(&self) -> Vec<TransparentUtxo> {
         self.snapshot.utxos.values().cloned().collect()
+    }
+
+    fn get_utxo(&self, outpoint: &OutPoint) -> Option<TransparentUtxo> {
+        self.snapshot.utxos.get(&outpoint_key(outpoint)).cloned()
     }
 
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
@@ -589,17 +737,35 @@ impl WalletStore for MemoryStore {
         self.snapshot.spark_coins.values().cloned().collect()
     }
 
+    fn has_spark_coin(&self, coin_hash: &Uint256) -> bool {
+        self.snapshot
+            .spark_coins
+            .contains_key(&coin_hash.to_string())
+    }
+
+    fn unspent_spark_tag_count(&self, tag_bytes: &[u8]) -> usize {
+        if tag_bytes.is_empty() {
+            return 0;
+        }
+        let Some(keys) = self.tag_index.get(tag_bytes) else {
+            return 0;
+        };
+        keys.iter()
+            .filter(|k| self.snapshot.spark_coins.get(*k).is_some_and(|c| !c.spent))
+            .count()
+    }
+
     fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
         let mut report = ReorgReport::default();
 
         let before_utxos = self.snapshot.utxos.len();
         self.snapshot
             .utxos
-            .retain(|_, u| u.height.is_none_or(|h| h <= height));
+            .retain(|_, u| u.height.is_some_and(|h| h <= height));
         report.transparent_removed = before_utxos - self.snapshot.utxos.len();
 
         for u in self.snapshot.utxos.values_mut() {
-            if u.spent && u.spent_height.is_some_and(|h| h > height) {
+            if u.spent && u.spent_height.is_none_or(|h| h > height) {
                 u.spent = false;
                 u.spent_height = None;
                 report.transparent_restored += 1;
@@ -609,14 +775,14 @@ impl WalletStore for MemoryStore {
         let before_spark = self.snapshot.spark_coins.len();
         self.snapshot
             .spark_coins
-            .retain(|_, c| c.height.is_none_or(|h| h <= height));
+            .retain(|_, c| c.height.is_some_and(|h| h <= height));
         report.spark_removed = before_spark - self.snapshot.spark_coins.len();
         if report.spark_removed > 0 {
             self.rebuild_tag_index();
         }
 
         for c in self.snapshot.spark_coins.values_mut() {
-            if c.spent && c.spent_height.is_some_and(|h| h > height) {
+            if c.spent && c.spent_height.is_none_or(|h| h > height) {
                 c.spent = false;
                 c.spent_height = None;
                 report.spark_restored += 1;
@@ -634,6 +800,37 @@ impl WalletStore for MemoryStore {
         Ok(report)
     }
 
+    fn clear_unconfirmed(&mut self) -> Result<ReorgReport, WalletError> {
+        let mut report = ReorgReport::default();
+
+        let before_utxos = self.snapshot.utxos.len();
+        self.snapshot.utxos.retain(|_, u| u.height.is_some());
+        report.transparent_removed = before_utxos - self.snapshot.utxos.len();
+
+        for u in self.snapshot.utxos.values_mut() {
+            if u.spent && u.spent_height.is_none() {
+                u.spent = false;
+                report.transparent_restored += 1;
+            }
+        }
+
+        let before_spark = self.snapshot.spark_coins.len();
+        self.snapshot.spark_coins.retain(|_, c| c.height.is_some());
+        report.spark_removed = before_spark - self.snapshot.spark_coins.len();
+        if report.spark_removed > 0 {
+            self.rebuild_tag_index();
+        }
+
+        for c in self.snapshot.spark_coins.values_mut() {
+            if c.spent && c.spent_height.is_none() {
+                c.spent = false;
+                report.spark_restored += 1;
+            }
+        }
+
+        Ok(report)
+    }
+
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
         self.snapshot
             .cover_sets
@@ -644,6 +841,49 @@ impl WalletStore for MemoryStore {
     fn get_cover_set(&self, cover_set_id: u64) -> Option<CoverSetSnapshot> {
         self.snapshot.cover_sets.get(&cover_set_id).cloned()
     }
+
+    fn begin_batch(&mut self) {
+        self.batch_stack.push(self.snapshot.clone());
+    }
+
+    fn commit_batch(&mut self) -> Result<(), WalletError> {
+        let _ = self.batch_stack.pop();
+        Ok(())
+    }
+
+    fn abort_batch(&mut self) {
+        if let Some(prev) = self.batch_stack.pop() {
+            self.snapshot = prev;
+            self.rebuild_tag_index();
+        }
+    }
+}
+
+/// Reads at most [`MAX_WALLET_FILE_BYTES`] from `path`, rejecting oversized files before
+/// unbounded allocation.
+fn read_bounded_file(path: &Path) -> Result<Vec<u8>, WalletError> {
+    let file = File::open(path)
+        .map_err(|e| WalletError::Storage(format!("failed to read {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| WalletError::Storage(format!("failed to stat {}: {e}", path.display())))?;
+    if meta.len() > MAX_WALLET_FILE_BYTES {
+        return Err(WalletError::Storage(format!(
+            "wallet file {} exceeds maximum size ({MAX_WALLET_FILE_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    file.take(MAX_WALLET_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| WalletError::Storage(format!("failed to read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_WALLET_FILE_BYTES {
+        return Err(WalletError::Storage(format!(
+            "wallet file {} exceeds maximum size ({MAX_WALLET_FILE_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Atomically writes `bytes` to `path` using a random-suffixed sibling temp file created
@@ -709,9 +949,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
 pub struct JsonFileStore {
     path: PathBuf,
     inner: MemoryStore,
-    batch_depth: usize,
-    batch_dirty: bool,
-    batch_rollback: Option<MemoryStore>,
+    batch_dirty_stack: Vec<bool>,
 }
 
 impl JsonFileStore {
@@ -720,11 +958,10 @@ impl JsonFileStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, WalletError> {
         let path = path.into();
         let inner = if path.exists() {
-            let bytes = std::fs::read(&path).map_err(|e| {
-                WalletError::Storage(format!("failed to read {}: {e}", path.display()))
-            })?;
+            let bytes = read_bounded_file(&path)?;
             let snapshot: WalletSnapshot = serde_json::from_slice(&bytes)
                 .map_err(|e| WalletError::Storage(format!("invalid wallet JSON: {e}")))?;
+            snapshot.validate()?;
             MemoryStore::from_snapshot(snapshot)
         } else {
             MemoryStore::new()
@@ -732,9 +969,7 @@ impl JsonFileStore {
         Ok(Self {
             path,
             inner,
-            batch_depth: 0,
-            batch_dirty: false,
-            batch_rollback: None,
+            batch_dirty_stack: Vec::new(),
         })
     }
 
@@ -755,23 +990,24 @@ impl JsonFileStore {
         &mut self,
         f: impl FnOnce(&mut MemoryStore) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        if self.batch_depth > 0 {
+        if let Some(dirty) = self.batch_dirty_stack.last_mut() {
             let res = f(&mut self.inner)?;
-            self.batch_dirty = true;
+            *dirty = true;
             return Ok(res);
         }
-        let prev = self.inner.clone();
+        self.inner.begin_batch();
         let res = match f(&mut self.inner) {
             Ok(v) => v,
             Err(e) => {
-                self.inner = prev;
+                self.inner.abort_batch();
                 return Err(e);
             }
         };
         if let Err(e) = self.flush() {
-            self.inner = prev;
+            self.inner.abort_batch();
             return Err(e);
         }
+        self.inner.commit_batch()?;
         Ok(res)
     }
 
@@ -779,25 +1015,26 @@ impl JsonFileStore {
         &mut self,
         f: impl FnOnce(&mut MemoryStore) -> Result<bool, WalletError>,
     ) -> Result<bool, WalletError> {
-        if self.batch_depth > 0 {
+        if let Some(dirty) = self.batch_dirty_stack.last_mut() {
             let changed = f(&mut self.inner)?;
             if changed {
-                self.batch_dirty = true;
+                *dirty = true;
             }
             return Ok(changed);
         }
-        let prev = self.inner.clone();
+        self.inner.begin_batch();
         let changed = match f(&mut self.inner) {
             Ok(v) => v,
             Err(e) => {
-                self.inner = prev;
+                self.inner.abort_batch();
                 return Err(e);
             }
         };
         if changed && let Err(e) = self.flush() {
-            self.inner = prev;
+            self.inner.abort_batch();
             return Err(e);
         }
+        self.inner.commit_batch()?;
         Ok(changed)
     }
 }
@@ -851,6 +1088,10 @@ impl WalletStore for JsonFileStore {
         self.inner.all_utxos()
     }
 
+    fn get_utxo(&self, outpoint: &OutPoint) -> Option<TransparentUtxo> {
+        self.inner.get_utxo(outpoint)
+    }
+
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
         self.mutate_and_flush(|inner| inner.upsert_spark_coin(coin))
     }
@@ -873,8 +1114,20 @@ impl WalletStore for JsonFileStore {
         self.inner.all_spark_coins()
     }
 
+    fn has_spark_coin(&self, coin_hash: &Uint256) -> bool {
+        self.inner.has_spark_coin(coin_hash)
+    }
+
+    fn unspent_spark_tag_count(&self, tag_bytes: &[u8]) -> usize {
+        self.inner.unspent_spark_tag_count(tag_bytes)
+    }
+
     fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
         self.mutate_and_flush(|inner| inner.revert_to_height(height))
+    }
+
+    fn clear_unconfirmed(&mut self) -> Result<ReorgReport, WalletError> {
+        self.mutate_and_flush(WalletStore::clear_unconfirmed)
     }
 
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
@@ -886,36 +1139,29 @@ impl WalletStore for JsonFileStore {
     }
 
     fn begin_batch(&mut self) {
-        if self.batch_depth == 0 {
-            self.batch_rollback = Some(self.inner.clone());
-            self.batch_dirty = false;
-        }
-        self.batch_depth += 1;
+        self.inner.begin_batch();
+        self.batch_dirty_stack.push(false);
     }
 
     fn commit_batch(&mut self) -> Result<(), WalletError> {
-        self.batch_depth = self.batch_depth.saturating_sub(1);
-        if self.batch_depth == 0 {
-            let rollback = self.batch_rollback.take();
-            let dirty = self.batch_dirty;
-            self.batch_dirty = false;
+        let Some(dirty) = self.batch_dirty_stack.pop() else {
+            return Ok(());
+        };
+        if let Some(parent_dirty) = self.batch_dirty_stack.last_mut() {
+            *parent_dirty |= dirty;
+            self.inner.commit_batch()
+        } else {
             if dirty && let Err(e) = self.flush() {
-                if let Some(prev) = rollback {
-                    self.inner = prev;
-                }
+                self.inner.abort_batch();
                 return Err(e);
             }
+            self.inner.commit_batch()
         }
-        Ok(())
     }
 
     fn abort_batch(&mut self) {
-        self.batch_depth = self.batch_depth.saturating_sub(1);
-        if self.batch_depth == 0 {
-            if let Some(prev) = self.batch_rollback.take() {
-                self.inner = prev;
-            }
-            self.batch_dirty = false;
+        if self.batch_dirty_stack.pop().is_some() {
+            self.inner.abort_batch();
         }
     }
 }
@@ -975,9 +1221,7 @@ pub struct EncryptedFileStore {
     salt: [u8; 16],
     key: DerivedStoreKey,
     inner: MemoryStore,
-    batch_depth: usize,
-    batch_dirty: bool,
-    batch_rollback: Option<MemoryStore>,
+    batch_dirty_stack: Vec<bool>,
 }
 
 impl fmt::Debug for EncryptedFileStore {
@@ -1011,9 +1255,7 @@ impl EncryptedFileStore {
         }
         let path = path.into();
         if path.exists() {
-            let blob = std::fs::read(&path).map_err(|e| {
-                WalletError::Storage(format!("failed to read {}: {e}", path.display()))
-            })?;
+            let blob = read_bounded_file(&path)?;
             if blob.len() < ENCRYPTED_STORE_HEADER_LEN + 16 {
                 return Err(WalletError::Storage(
                     "encrypted wallet file is truncated".to_string(),
@@ -1057,6 +1299,7 @@ impl EncryptedFileStore {
                 .map_err(|e| WalletError::Storage(format!("invalid decrypted wallet JSON: {e}")));
             plaintext.zeroize();
             let snapshot = snapshot_res?;
+            snapshot.validate()?;
 
             Ok(Self {
                 path,
@@ -1064,9 +1307,7 @@ impl EncryptedFileStore {
                 salt,
                 key,
                 inner: MemoryStore::from_snapshot(snapshot),
-                batch_depth: 0,
-                batch_dirty: false,
-                batch_rollback: None,
+                batch_dirty_stack: Vec::new(),
             })
         } else {
             let mut salt = [0u8; 16];
@@ -1078,9 +1319,7 @@ impl EncryptedFileStore {
                 salt,
                 key,
                 inner: MemoryStore::new(),
-                batch_depth: 0,
-                batch_dirty: false,
-                batch_rollback: None,
+                batch_dirty_stack: Vec::new(),
             })
         }
     }
@@ -1130,23 +1369,24 @@ impl EncryptedFileStore {
         &mut self,
         f: impl FnOnce(&mut MemoryStore) -> Result<T, WalletError>,
     ) -> Result<T, WalletError> {
-        if self.batch_depth > 0 {
+        if let Some(dirty) = self.batch_dirty_stack.last_mut() {
             let res = f(&mut self.inner)?;
-            self.batch_dirty = true;
+            *dirty = true;
             return Ok(res);
         }
-        let prev = self.inner.clone();
+        self.inner.begin_batch();
         let res = match f(&mut self.inner) {
             Ok(v) => v,
             Err(e) => {
-                self.inner = prev;
+                self.inner.abort_batch();
                 return Err(e);
             }
         };
         if let Err(e) = self.flush() {
-            self.inner = prev;
+            self.inner.abort_batch();
             return Err(e);
         }
+        self.inner.commit_batch()?;
         Ok(res)
     }
 
@@ -1154,25 +1394,26 @@ impl EncryptedFileStore {
         &mut self,
         f: impl FnOnce(&mut MemoryStore) -> Result<bool, WalletError>,
     ) -> Result<bool, WalletError> {
-        if self.batch_depth > 0 {
+        if let Some(dirty) = self.batch_dirty_stack.last_mut() {
             let changed = f(&mut self.inner)?;
             if changed {
-                self.batch_dirty = true;
+                *dirty = true;
             }
             return Ok(changed);
         }
-        let prev = self.inner.clone();
+        self.inner.begin_batch();
         let changed = match f(&mut self.inner) {
             Ok(v) => v,
             Err(e) => {
-                self.inner = prev;
+                self.inner.abort_batch();
                 return Err(e);
             }
         };
         if changed && let Err(e) = self.flush() {
-            self.inner = prev;
+            self.inner.abort_batch();
             return Err(e);
         }
+        self.inner.commit_batch()?;
         Ok(changed)
     }
 }
@@ -1226,6 +1467,10 @@ impl WalletStore for EncryptedFileStore {
         self.inner.all_utxos()
     }
 
+    fn get_utxo(&self, outpoint: &OutPoint) -> Option<TransparentUtxo> {
+        self.inner.get_utxo(outpoint)
+    }
+
     fn upsert_spark_coin(&mut self, coin: SparkCoinRecord) -> Result<(), WalletError> {
         self.mutate_and_flush(|inner| inner.upsert_spark_coin(coin))
     }
@@ -1248,8 +1493,20 @@ impl WalletStore for EncryptedFileStore {
         self.inner.all_spark_coins()
     }
 
+    fn has_spark_coin(&self, coin_hash: &Uint256) -> bool {
+        self.inner.has_spark_coin(coin_hash)
+    }
+
+    fn unspent_spark_tag_count(&self, tag_bytes: &[u8]) -> usize {
+        self.inner.unspent_spark_tag_count(tag_bytes)
+    }
+
     fn revert_to_height(&mut self, height: u32) -> Result<ReorgReport, WalletError> {
         self.mutate_and_flush(|inner| inner.revert_to_height(height))
+    }
+
+    fn clear_unconfirmed(&mut self) -> Result<ReorgReport, WalletError> {
+        self.mutate_and_flush(WalletStore::clear_unconfirmed)
     }
 
     fn put_cover_set(&mut self, snapshot: CoverSetSnapshot) -> Result<(), WalletError> {
@@ -1261,36 +1518,29 @@ impl WalletStore for EncryptedFileStore {
     }
 
     fn begin_batch(&mut self) {
-        if self.batch_depth == 0 {
-            self.batch_rollback = Some(self.inner.clone());
-            self.batch_dirty = false;
-        }
-        self.batch_depth += 1;
+        self.inner.begin_batch();
+        self.batch_dirty_stack.push(false);
     }
 
     fn commit_batch(&mut self) -> Result<(), WalletError> {
-        self.batch_depth = self.batch_depth.saturating_sub(1);
-        if self.batch_depth == 0 {
-            let rollback = self.batch_rollback.take();
-            let dirty = self.batch_dirty;
-            self.batch_dirty = false;
+        let Some(dirty) = self.batch_dirty_stack.pop() else {
+            return Ok(());
+        };
+        if let Some(parent_dirty) = self.batch_dirty_stack.last_mut() {
+            *parent_dirty |= dirty;
+            self.inner.commit_batch()
+        } else {
             if dirty && let Err(e) = self.flush() {
-                if let Some(prev) = rollback {
-                    self.inner = prev;
-                }
+                self.inner.abort_batch();
                 return Err(e);
             }
+            self.inner.commit_batch()
         }
-        Ok(())
     }
 
     fn abort_batch(&mut self) {
-        self.batch_depth = self.batch_depth.saturating_sub(1);
-        if self.batch_depth == 0 {
-            if let Some(prev) = self.batch_rollback.take() {
-                self.inner = prev;
-            }
-            self.batch_dirty = false;
+        if self.batch_dirty_stack.pop().is_some() {
+            self.inner.abort_batch();
         }
     }
 }
@@ -1307,6 +1557,7 @@ mod tests {
             height,
             spent: false,
             spent_height: None,
+            is_coinbase: false,
             derivation: Some((false, 0)),
         }
     }
@@ -1483,5 +1734,53 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn memory_store_batch_rollback_nested_clear_unconfirmed_and_redacted_debug() {
+        let mut store = MemoryStore::new();
+        store.set_synced_height(10).unwrap();
+        let coin = sample_spark_coin(Some(10));
+        let tag = coin.tag_bytes.clone();
+        store.upsert_spark_coin(coin).unwrap();
+
+        // Debug redacts tag_index bytes.
+        let dbg = format!("{store:?}");
+        assert!(dbg.contains("[REDACTED]"));
+
+        // Failed MemoryStore batch rolls back mutations and tag_index cleanly.
+        let res: Result<(), WalletError> = store.batch(|s| {
+            s.set_synced_height(99)?;
+            s.mark_spark_tag_spent(&tag, Some(99))?;
+            Err(WalletError::Storage("boom".to_string()))
+        });
+        assert!(res.is_err());
+        assert_eq!(store.synced_height(), 10);
+        assert!(!store.all_spark_coins()[0].spent);
+
+        // Nested batch abort rolls back only inner scope while preserving outer scope.
+        store
+            .batch(|s| {
+                s.set_synced_height(20)?;
+                let inner: Result<(), WalletError> = s.batch(|s2| {
+                    s2.set_synced_height(30)?;
+                    Err(WalletError::Storage("inner boom".to_string()))
+                });
+                assert!(inner.is_err());
+                assert_eq!(s.synced_height(), 20);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.synced_height(), 20);
+
+        // Unconfirmed UTXO & mempool spend are cleared by clear_unconfirmed() and revert_to_height().
+        let mut unconf = sample_utxo(None);
+        unconf.outpoint = OutPoint::new(Txid::from_bytes([0xaa; 32]), 0);
+        store.upsert_utxo(unconf).unwrap();
+        assert!(store.mark_spark_tag_spent(&tag, None).unwrap());
+        let cleared = store.clear_unconfirmed().unwrap();
+        assert_eq!(cleared.transparent_removed, 1);
+        assert_eq!(cleared.spark_restored, 1);
+        assert!(!store.all_spark_coins()[0].spent);
     }
 }

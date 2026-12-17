@@ -4,16 +4,21 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use firo_primitives::encoding::{
-    Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
-};
+use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, encode_vec};
 use rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
+use crate::decode_bounded_vec;
 use crate::error::SparkError;
 use crate::group::SparkPoint;
 use crate::scalar::SparkScalar;
 use crate::transcript::{LABEL_TRANSCRIPT_GROOTLE, Transcript};
+
+/// Maximum Grootle exponent `m` permitted during V1 consensus decoding (`x`/`x1` length).
+pub const MAX_GROOTLE_M: usize = 64;
+
+/// Maximum Grootle matrix response vector length `f` (`m * (n - 1)`) during V1 consensus decoding.
+pub const MAX_GROOTLE_F_LEN: usize = 512;
 
 /// Grootle one-out-of-many membership proof (`spark::GrootleProof`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -54,9 +59,9 @@ impl Decodable for GrootleProof {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let a = SparkPoint::consensus_decode(reader)?;
         let b = SparkPoint::consensus_decode(reader)?;
-        let x = decode_vec(reader)?;
-        let x1 = decode_vec(reader)?;
-        let f = decode_vec(reader)?;
+        let x = decode_bounded_vec(reader, MAX_GROOTLE_M)?;
+        let x1 = decode_bounded_vec(reader, MAX_GROOTLE_M)?;
+        let f = decode_bounded_vec(reader, MAX_GROOTLE_F_LEN)?;
         let z = SparkScalar::consensus_decode(reader)?;
         let z_s = SparkScalar::consensus_decode(reader)?;
         let z_v = SparkScalar::consensus_decode(reader)?;
@@ -132,14 +137,8 @@ impl Grootle {
         Ok(Self { h, gi, hi, n, m })
     }
 
-    fn as_ref(&self) -> GrootleRef<'_> {
-        GrootleRef {
-            h: self.h,
-            gi: &self.gi,
-            hi: &self.hi,
-            n: self.n,
-            m: self.m,
-        }
+    fn as_ref(&self) -> Result<GrootleRef<'_>, SparkError> {
+        GrootleRef::new(self.h, &self.gi, &self.hi, self.n, self.m)
     }
 
     /// Generates a [`GrootleProof`] proving `S[l] - S1 == s*H` and `V[l] - V1 == v*H`
@@ -157,7 +156,7 @@ impl Grootle {
         root: &[u8],
         rng: &mut impl CryptoRng,
     ) -> Result<GrootleProof, SparkError> {
-        self.as_ref()
+        self.as_ref()?
             .prove(l, s_blind, s_set, s1, v_blind, v_set, v1, root, rng)
     }
 
@@ -190,8 +189,10 @@ impl Grootle {
         proofs: &[&GrootleProof],
         rng: &mut impl CryptoRng,
     ) -> bool {
-        self.as_ref()
-            .verify_batch(s_set, s1_batch, v_set, v1_batch, roots, sizes, proofs, rng)
+        let Ok(inner) = self.as_ref() else {
+            return false;
+        };
+        inner.verify_batch(s_set, s1_batch, v_set, v1_batch, roots, sizes, proofs, rng)
     }
 }
 

@@ -172,6 +172,12 @@ fn mainnet_quorum_commitment_tx_1426169_roundtrip() {
     let qc: QuorumCommitmentTx = deserialize(&tx.extra_payload).unwrap();
     assert_eq!(qc.height, 1_426_169);
     assert_eq!(serialize(&qc), tx.extra_payload);
+    assert!(
+        qc.commitment
+            .verify_quorum_signature(firo::crypto::BlsScheme::Legacy)
+            .expect("mainnet quorum commitment BLS signature must decode cleanly"),
+        "real mainnet quorum commitment BLS quorum_sig must verify"
+    );
 }
 
 #[test]

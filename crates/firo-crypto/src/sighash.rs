@@ -129,7 +129,16 @@ pub fn legacy_sighash(
         return one_hash;
     }
 
-    let cleaned_script = strip_code_separators(script_code.as_bytes());
+    let cleaned_buf;
+    let cleaned_script: &[u8] = if script_code
+        .as_bytes()
+        .contains(&Opcode::OP_CODESEPARATOR.to_u8())
+    {
+        cleaned_buf = strip_code_separators(script_code.as_bytes());
+        &cleaned_buf
+    } else {
+        script_code.as_bytes()
+    };
     let mut engine = Sha256dEngine::new();
 
     // 1. Packed version | (type << 16)
@@ -143,7 +152,7 @@ pub fn legacy_sighash(
         let txin = &tx.inputs[actual_idx];
         let _ = txin.previous_output.consensus_encode(&mut engine);
         if actual_idx == input_index {
-            let _ = encode_bytes(&cleaned_script, &mut engine);
+            let _ = encode_bytes(cleaned_script, &mut engine);
         } else {
             let _ = CompactSize(0).consensus_encode(&mut engine);
         }

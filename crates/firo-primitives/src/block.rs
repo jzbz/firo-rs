@@ -523,14 +523,36 @@ mod tests {
             *mtp_hash_data = Some(MtpHashData::stripped());
         }
 
-        // Hash must be identical with or without mtp_hash_data attached.
+        let mut with_full = base.clone();
+        if let HeaderPow::Mtp {
+            ref mut mtp_hash_data,
+            ..
+        } = with_full.pow
+        {
+            *mtp_hash_data = Some(MtpHashData {
+                hash_root_mtp: [0x5a; 16],
+                block_mtp: vec![[0x1234_5678_9abc_def0; ARGON2_QWORDS_IN_BLOCK]; MTP_L * 2],
+                proof_mtp: vec![vec![[0x3c; 16], [0x7e; 16]]; MTP_L * 3],
+            });
+        }
+
+        // Hash must be identical with no MTP data, stripped MTP data, or full unstripped MTP data.
         assert_eq!(base.block_hash(), with_stripped.block_hash());
+        assert_eq!(base.block_hash(), with_full.block_hash());
 
         let raw = serialize(&with_stripped);
         let mut cursor = raw.as_slice();
         let decoded = BlockHeader::decode_for_network(&mut cursor, Network::Mainnet, true).unwrap();
         assert_eq!(cursor, []);
         assert_eq!(decoded, with_stripped);
+
+        let full_raw = serialize(&with_full);
+        let mut full_cursor = full_raw.as_slice();
+        let full_decoded =
+            BlockHeader::decode_for_network(&mut full_cursor, Network::Mainnet, true).unwrap();
+        assert_eq!(full_cursor, []);
+        assert_eq!(full_decoded, with_full);
+        assert_eq!(full_decoded.block_hash(), base.block_hash());
     }
 
     #[test]

@@ -77,6 +77,20 @@ impl LlmqType {
             Self::None | Self::Unknown(_) => None,
         }
     }
+
+    /// Returns the minimum required number of signers and valid members (`minSize`
+    /// in Firo Core `Consensus::LLMQParams`) for known Firo LLMQ types.
+    #[inline]
+    pub const fn min_size(self) -> Option<usize> {
+        match self {
+            Self::Llmq50_60 => Some(40),
+            Self::Llmq400_60 => Some(300),
+            Self::Llmq400_85 => Some(350),
+            Self::Llmq10_70 => Some(8),
+            Self::Llmq5_60 => Some(3),
+            Self::None | Self::Unknown(_) => None,
+        }
+    }
 }
 
 /// Computes `CLLMQUtils::BuildCommitmentHash` (`SHA256d` of quorum commitment fields).
@@ -167,8 +181,9 @@ impl FinalCommitment {
         Ok(sig.verify(&pk, hash.as_bytes(), scheme)?)
     }
 
-    /// Verifies `members_sig` against the aggregated BLS public keys of all members
-    /// whose bit is set in `self.signers`.
+    /// Verifies `members_sig` against the BLS public keys of all members whose bit
+    /// is set in `self.signers` using Dash/Firo secure aggregation
+    /// (`CBLSSignature::VerifySecureAggregated`).
     pub fn verify_members_signature(
         &self,
         member_pubkeys: &[BlsPublicKey],
@@ -187,30 +202,35 @@ impl FinalCommitment {
         if signing_pks.is_empty() || signing_pks.iter().any(BlsPublicKey::is_identity) {
             return Ok(false);
         }
-        let agg_pk = BlsPublicKey::aggregate(&signing_pks);
         let sig = BlsSignature::from_bytes(&self.members_sig, scheme)?;
         let hash = self.commitment_hash();
-        Ok(sig.verify(&agg_pk, hash.as_bytes(), scheme)?)
+        Ok(sig.verify_secure(&signing_pks, hash.as_bytes(), scheme)?)
     }
 
     /// Performs full quorum commitment verification: checks version, known `llmq_type`,
-    /// quorum size, signer/valid-member thresholds, non-null invariant, and both BLS signatures.
+    /// quorum size, signer/valid-member `min_size` thresholds, non-null `quorum_vvec_hash`,
+    /// and both BLS signatures (`quorum_sig` and secure-aggregated `members_sig`).
     pub fn verify(
         &self,
         member_pubkeys: &[BlsPublicKey],
         scheme: BlsScheme,
     ) -> Result<bool, EvoError> {
-        if self.version != Self::CURRENT_VERSION || self.is_null() {
+        if self.version != Self::CURRENT_VERSION
+            || self.is_null()
+            || self.quorum_vvec_hash.is_zero()
+        {
             return Ok(false);
         }
-        let Some((size, threshold)) = self.llmq_type.params() else {
+        let (Some((size, _threshold)), Some(min_size)) =
+            (self.llmq_type.params(), self.llmq_type.min_size())
+        else {
             return Ok(false);
         };
         if member_pubkeys.len() != size
             || self.signers.len() != size
             || self.valid_members.len() != size
-            || self.signers.count_ones() < threshold
-            || self.valid_members.count_ones() < threshold
+            || self.signers.count_ones() < min_size
+            || self.valid_members.count_ones() < min_size
         {
             return Ok(false);
         }
@@ -442,7 +462,13 @@ mod tests {
             .to_bytes(BlsScheme::Legacy);
         let s1 = m1_sk.sign(chash.as_bytes(), BlsScheme::Legacy).unwrap();
         let s3 = m3_sk.sign(chash.as_bytes(), BlsScheme::Legacy).unwrap();
-        fc.members_sig = BlsSignature::aggregate(&[s1, s3]).to_bytes(BlsScheme::Legacy);
+        fc.members_sig = BlsSignature::aggregate_secure(
+            &[m1_sk.public_key(), m3_sk.public_key()],
+            &[s1, s3],
+            BlsScheme::Legacy,
+        )
+        .unwrap()
+        .to_bytes(BlsScheme::Legacy);
 
         assert!(fc.verify_quorum_signature(BlsScheme::Legacy).unwrap());
         assert!(
@@ -451,6 +477,17 @@ mod tests {
                 BlsScheme::Legacy,
             )
             .unwrap()
+        );
+        // Plain insecure aggregate signature must be rejected by verify_members_signature.
+        let mut fc_insecure = fc.clone();
+        fc_insecure.members_sig = BlsSignature::aggregate(&[s1, s3]).to_bytes(BlsScheme::Legacy);
+        assert!(
+            !fc_insecure
+                .verify_members_signature(
+                    &[m1_sk.public_key(), m2_sk.public_key(), m3_sk.public_key()],
+                    BlsScheme::Legacy,
+                )
+                .unwrap()
         );
         assert_eq!(deserialize::<FinalCommitment>(&serialize(&fc)).unwrap(), fc);
 
@@ -537,5 +574,80 @@ mod tests {
             deserialize::<InstantSendLock>(&serialize(&islock)).unwrap(),
             islock
         );
+    }
+
+    #[test]
+    fn final_commitment_verify_enforces_min_size_and_nonzero_vvec() {
+        let quorum_sk = BlsSecretKey::from_bytes([0x66; 32]).unwrap();
+        let quorum_pk = quorum_sk.public_key();
+        let member_sks: Vec<BlsSecretKey> = (1u8..=10)
+            .map(|i| BlsSecretKey::from_bytes([i; 32]).unwrap())
+            .collect();
+        let member_pks: Vec<BlsPublicKey> =
+            member_sks.iter().map(BlsSecretKey::public_key).collect();
+
+        // Llmq10_70 has size=10, threshold=7, min_size=8.
+        let build_fc = |signer_count: usize, valid_count: usize, vvec: Uint256| {
+            let mut signers = vec![false; 10];
+            for s in signers.iter_mut().take(signer_count) {
+                *s = true;
+            }
+            let mut valid = vec![false; 10];
+            for v in valid.iter_mut().take(valid_count) {
+                *v = true;
+            }
+            let mut fc = FinalCommitment {
+                version: FinalCommitment::CURRENT_VERSION,
+                llmq_type: LlmqType::Llmq10_70,
+                quorum_hash: BlockHash::from_bytes([0x42; 32]),
+                signers: DynBitSet::new(signers),
+                valid_members: DynBitSet::new(valid),
+                quorum_public_key: quorum_pk.to_bytes(BlsScheme::Legacy),
+                quorum_vvec_hash: vvec,
+                quorum_sig: [0u8; 96],
+                members_sig: [0u8; 96],
+            };
+            let chash = fc.commitment_hash();
+            fc.quorum_sig = quorum_sk
+                .sign(chash.as_bytes(), BlsScheme::Legacy)
+                .unwrap()
+                .to_bytes(BlsScheme::Legacy);
+            let sigs: Vec<BlsSignature> = member_sks[..signer_count]
+                .iter()
+                .map(|sk| sk.sign(chash.as_bytes(), BlsScheme::Legacy).unwrap())
+                .collect();
+            fc.members_sig = BlsSignature::aggregate_secure(
+                &member_pks[..signer_count],
+                &sigs,
+                BlsScheme::Legacy,
+            )
+            .unwrap()
+            .to_bytes(BlsScheme::Legacy);
+            fc
+        };
+
+        // 8 signers & 8 valid members with non-zero vvec passes.
+        let good = build_fc(8, 8, Uint256::from_bytes([0x11; 32]));
+        assert!(good.verify(&member_pks, BlsScheme::Legacy).unwrap());
+
+        // 7 signers meets threshold=7 but fails min_size=8.
+        let too_few_signers = build_fc(7, 8, Uint256::from_bytes([0x11; 32]));
+        assert!(
+            !too_few_signers
+                .verify(&member_pks, BlsScheme::Legacy)
+                .unwrap()
+        );
+
+        // 7 valid members fails min_size=8.
+        let too_few_valid = build_fc(8, 7, Uint256::from_bytes([0x11; 32]));
+        assert!(
+            !too_few_valid
+                .verify(&member_pks, BlsScheme::Legacy)
+                .unwrap()
+        );
+
+        // All-zero quorum_vvec_hash must be rejected.
+        let zero_vvec = build_fc(8, 8, Uint256::ZERO);
+        assert!(!zero_vvec.verify(&member_pks, BlsScheme::Legacy).unwrap());
     }
 }

@@ -451,4 +451,47 @@ mod tests {
             Err(RpcError::HttpStatus { status: 302, .. })
         ));
     }
+
+    #[tokio::test]
+    async fn batch_preserves_structured_json_rpc_errors_on_http_500() {
+        let auth = RpcAuth::user_pass("firouser", "firopass");
+        let expected_hdr = auth.authorization_header().unwrap().unwrap();
+        let expected_hdr_static: &'static str = Box::leak(expected_hdr.into_boxed_str());
+
+        let url = spawn_mock_server(expected_hdr_static, move |req| {
+            let arr = req.as_array().unwrap();
+            let first_method = arr[0]["method"].as_str().unwrap_or("");
+            if first_method == "top_error" {
+                (
+                    500,
+                    json!({"id": null, "result": null, "error": {"code": -28, "message": "Loading block index..."}}),
+                )
+            } else {
+                let replies: Vec<Value> = arr
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "id": item["id"],
+                            "result": null,
+                            "error": {"code": -5, "message": "Not found"}
+                        })
+                    })
+                    .collect();
+                (500, Value::Array(replies))
+            }
+        })
+        .await;
+
+        let client = FiroRpcClient::new(url, auth).unwrap();
+        let err = client.batch(&[("top_error", vec![])]).await.unwrap_err();
+        assert!(matches!(err, RpcError::Rpc { code: -28, .. }));
+
+        let res = client
+            .batch(&[("gettxout", vec![]), ("getblock", vec![])])
+            .await
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert!(matches!(res[0], Err(RpcError::Rpc { code: -5, .. })));
+        assert!(matches!(res[1], Err(RpcError::Rpc { code: -5, .. })));
+    }
 }

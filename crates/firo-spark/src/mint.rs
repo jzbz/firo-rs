@@ -48,11 +48,23 @@ impl MintTransaction {
             ));
         }
 
+        let mut total_value: u64 = 0;
         let mut coins = Vec::with_capacity(outputs.len());
         let mut value_statement = Vec::with_capacity(outputs.len());
         let mut value_witness = Zeroizing::new(Vec::with_capacity(outputs.len()));
 
         for out in outputs {
+            if out.v == 0 || out.v > firo_primitives::MAX_MONEY {
+                return Err(SparkError::InvalidTransaction(
+                    "mint output value out of monetary range",
+                ));
+            }
+            total_value = total_value
+                .checked_add(out.v)
+                .filter(|&sum| sum <= firo_primitives::MAX_MONEY)
+                .ok_or(SparkError::InvalidTransaction(
+                    "total mint value exceeds MAX_MONEY",
+                ))?;
             let k = SparkScalar::random(rng);
             let (coin, hv, h_hv) = Coin::new_with_value_blind(
                 params,
@@ -213,6 +225,34 @@ mod tests {
         let mut id_s_tx = decoded;
         id_s_tx.coins[0].s = crate::SparkPoint::IDENTITY;
         assert!(!id_s_tx.verify(&params).unwrap());
+
+        // MintTransaction::new rejects zero and out-of-range values before proving.
+        assert!(
+            MintTransaction::new(
+                &params,
+                &[MintedCoinData {
+                    address: ivk.address(4, &params),
+                    v: 0,
+                    memo: String::new(),
+                }],
+                b"ctx",
+                &mut UnwrapErr(SysRng),
+            )
+            .is_err()
+        );
+        assert!(
+            MintTransaction::new(
+                &params,
+                &[MintedCoinData {
+                    address: ivk.address(4, &params),
+                    v: firo_primitives::MAX_MONEY + 1,
+                    memo: String::new(),
+                }],
+                b"ctx",
+                &mut UnwrapErr(SysRng),
+            )
+            .is_err()
+        );
 
         // deserialize_coin_streams rejects CoinType::Spend streams.
         let spend_coin = Coin::new(

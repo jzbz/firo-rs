@@ -149,8 +149,17 @@ impl SparkKdf {
 
     /// Finalizes directly into a fixed-size stack array without heap allocation,
     /// zeroizing the full 64-byte SHA-512 digest before returning.
+    ///
+    /// Fails to compile if `N > 64` and panics if `N` does not match the
+    /// `derived_len` passed to [`Self::new`].
     pub fn finalize_array<const N: usize>(self) -> [u8; N] {
-        debug_assert_eq!(N, self.derived_len);
+        const {
+            assert!(N <= 64, "SparkKdf output length cannot exceed 64 bytes");
+        }
+        assert_eq!(
+            N, self.derived_len,
+            "SparkKdf::finalize_array length N must equal derived_len"
+        );
         let mut digest: [u8; 64] = self.state.finalize().into();
         let mut out = [0u8; N];
         out.copy_from_slice(&digest[..N]);
