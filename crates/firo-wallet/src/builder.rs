@@ -263,6 +263,9 @@ fn sign_p2pkh_inputs(
 }
 
 /// Builds and signs a standard transparent P2PKH transaction (`TxType::Normal`).
+///
+/// Coinbase UTXOs are skipped because maturity cannot be checked without `synced_height`;
+/// use [`build_transparent_tx_at_height`] when spending mature coinbase outputs.
 pub fn build_transparent_tx(
     keyring: &WalletKeyring,
     utxos: &[TransparentUtxo],
@@ -276,7 +279,40 @@ pub fn build_transparent_tx(
             got: change_address.network(),
         });
     }
-    build_transparent_tx_with_change(keyring, utxos, recipients, fee_rate, || Ok(*change_address))
+    let non_coinbase: Vec<TransparentUtxo> = utxos
+        .iter()
+        .filter(|u| !u.spent && !u.is_coinbase)
+        .cloned()
+        .collect();
+    build_transparent_tx_with_change(keyring, &non_coinbase, recipients, fee_rate, || {
+        Ok(*change_address)
+    })
+}
+
+/// Builds and signs a standard transparent P2PKH transaction (`TxType::Normal`), including
+/// coinbase UTXOs that are mature at `synced_height`.
+pub fn build_transparent_tx_at_height(
+    keyring: &WalletKeyring,
+    utxos: &[TransparentUtxo],
+    recipients: &[TransparentRecipient],
+    change_address: &TransparentAddress,
+    fee_rate: FeeRate,
+    synced_height: u32,
+) -> Result<Transaction, WalletError> {
+    if change_address.network() != keyring.network() {
+        return Err(WalletError::NetworkMismatch {
+            expected: keyring.network(),
+            got: change_address.network(),
+        });
+    }
+    let mature: Vec<TransparentUtxo> = utxos
+        .iter()
+        .filter(|u| !u.spent && u.is_mature(synced_height))
+        .cloned()
+        .collect();
+    build_transparent_tx_with_change(keyring, &mature, recipients, fee_rate, || {
+        Ok(*change_address)
+    })
 }
 
 pub(crate) fn build_transparent_tx_with_change(
@@ -369,6 +405,9 @@ pub(crate) fn build_transparent_tx_with_change(
 
 /// Builds and signs a consensus Spark Mint transaction (`TxType::Normal` with `OP_SPARKMINT`
 /// outputs bound via `serial_context` to the selected transparent inputs).
+///
+/// Coinbase UTXOs are skipped because maturity cannot be checked without `synced_height`;
+/// use [`build_spark_mint_tx_at_height_with_rng`] when spending mature coinbase outputs.
 pub fn build_spark_mint_tx_with_rng(
     keyring: &WalletKeyring,
     params: &Params,
@@ -384,7 +423,47 @@ pub fn build_spark_mint_tx_with_rng(
             got: change_address.network(),
         });
     }
-    build_spark_mint_tx_with_change(keyring, params, utxos, recipients, fee_rate, rng, || {
+    let non_coinbase: Vec<TransparentUtxo> = utxos
+        .iter()
+        .filter(|u| !u.spent && !u.is_coinbase)
+        .cloned()
+        .collect();
+    build_spark_mint_tx_with_change(
+        keyring,
+        params,
+        &non_coinbase,
+        recipients,
+        fee_rate,
+        rng,
+        || Ok(*change_address),
+    )
+}
+
+/// Builds and signs a consensus Spark Mint transaction (`TxType::Normal` with `OP_SPARKMINT`
+/// outputs), including coinbase UTXOs that are mature at `synced_height`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_spark_mint_tx_at_height_with_rng(
+    keyring: &WalletKeyring,
+    params: &Params,
+    utxos: &[TransparentUtxo],
+    recipients: &[SparkRecipient],
+    change_address: &TransparentAddress,
+    fee_rate: FeeRate,
+    synced_height: u32,
+    rng: &mut impl CryptoRng,
+) -> Result<(Transaction, MintTransaction), WalletError> {
+    if change_address.network() != keyring.network() {
+        return Err(WalletError::NetworkMismatch {
+            expected: keyring.network(),
+            got: change_address.network(),
+        });
+    }
+    let mature: Vec<TransparentUtxo> = utxos
+        .iter()
+        .filter(|u| !u.spent && u.is_mature(synced_height))
+        .cloned()
+        .collect();
+    build_spark_mint_tx_with_change(keyring, params, &mature, recipients, fee_rate, rng, || {
         Ok(*change_address)
     })
 }
@@ -578,13 +657,17 @@ pub fn build_spark_spend_tx_with_rng(
     let (selected, total_in) = match version {
         SpendTransactionVersion::V1 => {
             // Post-activation Firo consensus restricts V1 Spark spends to a single input (w == 1).
-            let mut candidates: Vec<SparkCoinRecord> =
-                spark_coins.iter().filter(|c| !c.spent).cloned().collect();
-            candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
-            match candidates.into_iter().next() {
+            // Track the first maximum-value unspent coin without cloning/sorting the slice.
+            let largest = spark_coins.iter().filter(|c| !c.spent).fold(
+                None::<&SparkCoinRecord>,
+                |best, c| match best {
+                    Some(b) if b.value >= c.value => Some(b),
+                    _ => Some(c),
+                },
+            );
+            match largest {
                 Some(coin) if coin.value >= total_needed_sat => {
-                    let v = coin.value;
-                    (vec![coin], Amount::from_sat(v))
+                    (vec![coin.clone()], Amount::from_sat(coin.value))
                 }
                 Some(largest) => {
                     return Err(WalletError::InsufficientFunds {
@@ -677,17 +760,42 @@ pub fn build_spark_spend_tx_with_rng(
         block_hashes.insert(set_id, Uint256::from_bytes(*snapshot.block_hash.as_bytes()));
     }
 
-    let mut input_data = Vec::with_capacity(selected.len());
-    for rec in &selected {
+    // Decode selected coins and locate each coin's first index in a single pass per cover set.
+    let mut pending_by_set: BTreeMap<u64, Vec<(usize, Coin)>> = BTreeMap::new();
+    for (slot, rec) in selected.iter().enumerate() {
         let coin = rec.decode_coin(params.memo_bytes)?;
-        let set_coins = &cover_sets[&rec.cover_set_id];
-        let index =
-            set_coins
-                .iter()
-                .position(|c| c == &coin)
-                .ok_or(WalletError::CoinNotInCoverSet {
-                    cover_set_id: rec.cover_set_id,
-                })?;
+        pending_by_set
+            .entry(rec.cover_set_id)
+            .or_default()
+            .push((slot, coin));
+    }
+    let mut found_indices: Vec<Option<usize>> = vec![None; selected.len()];
+    for (set_id, targets) in pending_by_set {
+        let set_coins = &cover_sets[&set_id];
+        let mut remaining = targets.len();
+        for (idx, set_coin) in set_coins.iter().enumerate() {
+            for (slot, target_coin) in &targets {
+                if found_indices[*slot].is_none() && set_coin == target_coin {
+                    found_indices[*slot] = Some(idx);
+                    remaining -= 1;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        if remaining > 0 {
+            return Err(WalletError::CoinNotInCoverSet {
+                cover_set_id: set_id,
+            });
+        }
+    }
+
+    let mut input_data = Vec::with_capacity(selected.len());
+    for (rec, idx_opt) in selected.iter().zip(found_indices) {
+        let index = idx_opt.ok_or(WalletError::CoinNotInCoverSet {
+            cover_set_id: rec.cover_set_id,
+        })?;
         input_data.push(InputCoinData {
             cover_set_id: rec.cover_set_id,
             index,
@@ -698,21 +806,39 @@ pub fn build_spark_spend_tx_with_rng(
         });
     }
 
-    let spend_tx = SpendTransaction::prove(
-        params,
-        keyring.spark_full_view_key(),
-        keyring.spark_spend_key(),
-        &input_data,
-        &cover_set_data,
-        &cover_sets,
-        fee.to_sat(),
-        transparent_out_sat,
-        &priv_output_data,
-        version,
-        Uint256::ZERO,
-        block_hashes,
-        rng,
-    )?;
+    let spend_tx = if core::ptr::eq(params, keyring.spark_params()) {
+        SpendTransaction::prove_prepared(
+            keyring.spark_prepared_params(),
+            keyring.spark_full_view_key(),
+            keyring.spark_spend_key(),
+            &input_data,
+            &cover_set_data,
+            &cover_sets,
+            fee.to_sat(),
+            transparent_out_sat,
+            &priv_output_data,
+            version,
+            Uint256::ZERO,
+            block_hashes,
+            rng,
+        )?
+    } else {
+        SpendTransaction::prove(
+            params,
+            keyring.spark_full_view_key(),
+            keyring.spark_spend_key(),
+            &input_data,
+            &cover_set_data,
+            &cover_sets,
+            fee.to_sat(),
+            transparent_out_sat,
+            &priv_output_data,
+            version,
+            Uint256::ZERO,
+            block_hashes,
+            rng,
+        )?
+    };
 
     // Serialize spend proof payload into `tx.extra_payload` and append `OP_SPARKSMINT` outputs.
     let mut payload_buf = Vec::new();

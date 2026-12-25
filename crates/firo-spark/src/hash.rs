@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 
 use aes::Aes256;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use firo_primitives::encoding::{Encodable, encode_bytes};
+use firo_primitives::encoding::{ByteCounter, Encodable, EncodeError, Write, encode_bytes};
 use sha2::{Digest, Sha512};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::error::SparkError;
 use crate::group::{GROUP_ELEMENT_LEN, SparkPoint};
@@ -66,6 +66,19 @@ impl SparkHash {
         self.state.update(data);
     }
 
+    /// Streams consensus-encoded data directly into the hash without allocating an intermediate
+    /// buffer, first measuring its exact encoded byte length with [`ByteCounter`].
+    pub(crate) fn include_stream(
+        &mut self,
+        encode: impl Fn(&mut dyn Write) -> Result<(), EncodeError>,
+    ) {
+        let mut counter = ByteCounter(0);
+        let _ = encode(&mut counter);
+        self.state.update((counter.0 as u64).to_le_bytes());
+        let mut writer = SparkHashWriter(&mut self.state);
+        let _ = encode(&mut writer);
+    }
+
     /// Finalizes to the full 64-byte SHA-512 output.
     pub fn finalize(self) -> [u8; 64] {
         self.state.finalize().into()
@@ -106,6 +119,15 @@ impl SparkHash {
             }
             counter = counter.wrapping_add(1);
         }
+    }
+}
+
+struct SparkHashWriter<'a>(&'a mut Sha512);
+
+impl Write for SparkHashWriter<'_> {
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), EncodeError> {
+        self.0.update(buf);
+        Ok(())
     }
 }
 
@@ -230,11 +252,12 @@ pub fn hash_k(k: SparkScalar) -> SparkScalar {
 
 /// `H_ser(k, serial_context)` — hashes nonce `k` and `serial_context` into a scalar.
 pub fn hash_ser(k: SparkScalar, serial_context: &[u8]) -> SparkScalar {
-    let mut stream = Zeroizing::new(Vec::with_capacity(32 + 5 + serial_context.len()));
-    let _ = k.consensus_encode(&mut *stream);
-    let _ = encode_bytes(serial_context, &mut *stream);
     let mut h = SparkHash::new("SER");
-    h.include(&stream);
+    h.include_stream(|w| {
+        let _ = k.consensus_encode(w)?;
+        let _ = encode_bytes(serial_context, w)?;
+        Ok(())
+    });
     h.finalize_scalar()
 }
 

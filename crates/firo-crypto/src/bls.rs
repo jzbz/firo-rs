@@ -11,7 +11,7 @@
 
 use alloc::vec::Vec;
 use core::fmt;
-use core::ops::{Add, Mul, Neg};
+use core::ops::{Add, Neg};
 
 use ark_bls12_381::{Bls12_381, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::hashing::HashToCurve;
@@ -20,7 +20,7 @@ use ark_ec::hashing::map_to_curve_hasher::MapToCurveBasedHasher;
 use ark_ec::pairing::Pairing;
 use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
 use ark_ff::field_hashers::HashToField;
-use ark_ff::{BigInteger, Field, One, PrimeField, Zero};
+use ark_ff::{BigInt, BigInteger, Field, One, PrimeField, Zero};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -535,11 +535,20 @@ fn fq_from_be48_strict(bytes: &[u8; 48]) -> Result<Fq, CryptoError> {
     ))
 }
 
+/// `(Fq::MODULUS - 1) / 2` for BLS12-381 base field `Fq`.
+const FQ_HALF_P: BigInt<6> = BigInt::new([
+    0xdcff_7fff_ffff_d555,
+    0x0f55_ffff_58a9_ffff,
+    0xb398_6950_7b58_7b12,
+    0xb23b_a5c2_79c2_895f,
+    0x258d_d3db_21a5_d66b,
+    0x0d00_88f5_1cbf_f34d,
+]);
+
 /// Returns `true` if `f` is lexicographically larger than `-f` (i.e., `f > (p-1)/2`).
 #[inline]
 fn fq_is_lex_largest(f: &Fq) -> bool {
-    let neg = -*f;
-    fq_to_be48(f) > fq_to_be48(&neg)
+    f.into_bigint() > FQ_HALF_P
 }
 
 /// Returns `true` if `f: Fq2` is lexicographically larger than `-f` (IETF rule).
@@ -906,43 +915,48 @@ fn ep2_sw_encode(t: Fq2) -> G2Projective {
     G2Projective::from(G2Affine::new_unchecked(x, y))
 }
 
+/// Precomputed untwist-Frobenius-twist endomorphism constants on BLS12-381 G2:
+/// `PSI_X = (1 + u)^(-(p - 1) / 3)` and `PSI_Y = (1 + u)^(-(p - 1) / 2)`
+/// (in `Fq` Montgomery form, verified by unit tests against runtime exponentiation).
+const EP2_PSI_X: Fq2 = Fq2::new(
+    Fq::new_unchecked(BigInt::new([0, 0, 0, 0, 0, 0])),
+    Fq::new_unchecked(BigInt::new([
+        0x890d_c9e4_8675_45c3,
+        0x2af3_2253_3285_a5d5,
+        0x5088_0866_309b_7e2c,
+        0xa20d_1b8c_7e88_1024,
+        0x14e4_f04f_e2db_9068,
+        0x14e5_6d3f_1564_853a,
+    ])),
+);
+
+const EP2_PSI_Y: Fq2 = Fq2::new(
+    Fq::new_unchecked(BigInt::new([
+        0x3e2f_585d_a55c_9ad1,
+        0x4294_213d_86c1_8183,
+        0x3828_44c8_8b62_3732,
+        0x92ad_2afd_1910_3e18,
+        0x1d79_4e4f_ac7c_f0b9,
+        0x0bd5_92fc_7d82_5ec8,
+    ])),
+    Fq::new_unchecked(BigInt::new([
+        0x7bcf_a7a2_5aa3_0fda,
+        0xdc17_dec1_2a92_7e7c,
+        0x2f08_8dd8_6b4e_bef1,
+        0xd1ca_2087_da74_d4a7,
+        0x2da2_5966_96ce_bc1d,
+        0x0e2b_7eed_bbfd_87d2,
+    ])),
+);
+
 /// Applies the untwist-Frobenius-twist endomorphism `psi` (`ep2_frb(P, 1)`) on BLS12-381 G2.
 fn ep2_psi(p: G2Affine) -> G2Affine {
     if p.is_zero() {
         return p;
     }
-    // For BLS12-381 M-type sextic twist E': y^2 = x^3 + 4(1+u),
-    // psi(x, y) = (conj(x) * psi_x, conj(y) * psi_y) where:
-    //   psi_x = (1 + u)^((p - 1) / 3)
-    //   psi_y = (1 + u)^((p - 1) / 2)
-    let non_residue = Fq2::new(Fq::one(), Fq::one());
-    // Compute exponents via Fq::MODULUS - 1 divided by 3 and 2.
-    let mut p_minus_1 = Fq::MODULUS;
-    p_minus_1.0[0] -= 1;
-    let exp_y = {
-        let mut e = p_minus_1;
-        e.div2();
-        e
-    };
-    let exp_x = div_u384_by_3(p_minus_1.0);
-
-    let psi_x = non_residue.pow(exp_x).inverse().expect("non-zero psi_x");
-    let psi_y = non_residue.pow(exp_y.0).inverse().expect("non-zero psi_y");
-
     let x_conj = Fq2::new(p.x.c0, -p.x.c1);
     let y_conj = Fq2::new(p.y.c0, -p.y.c1);
-    G2Affine::new_unchecked(x_conj * psi_x, y_conj * psi_y)
-}
-
-fn div_u384_by_3(mut limbs: [u64; 6]) -> [u64; 6] {
-    let mut rem = 0u128;
-    for limb in limbs.iter_mut().rev() {
-        let cur = (rem << 64) | u128::from(*limb);
-        *limb = (cur / 3) as u64;
-        rem = cur % 3;
-    }
-    debug_assert_eq!(rem, 0);
-    limbs
+    G2Affine::new_unchecked(x_conj * EP2_PSI_X, y_conj * EP2_PSI_Y)
 }
 
 /// Exact Rust port of `ep2_mul_cof_b12` from `dashpay/bls-signatures/src/legacy.cpp`:
@@ -971,10 +985,6 @@ fn ep2_mul_cof_b12(p: G2Affine) -> G2Projective {
     t2 = t2.add(G2Projective::from(psi2_two_p));
     t2
 }
-
-// Keep `Mul` import in use if needed by trait resolution.
-#[allow(dead_code)]
-fn _assert_mul_trait<T: Mul<Fr>>() {}
 
 #[cfg(test)]
 mod tests {
@@ -1185,6 +1195,47 @@ mod tests {
                     .verify_secure(&[pk1, pk_rogue], &msg, scheme)
                     .unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn ep2_psi_constants_and_fq_half_p_match_runtime_formulas() {
+        fn div_u384_by_3(mut limbs: [u64; 6]) -> [u64; 6] {
+            let mut rem = 0u128;
+            for limb in limbs.iter_mut().rev() {
+                let cur = (rem << 64) | u128::from(*limb);
+                *limb = (cur / 3) as u64;
+                rem = cur % 3;
+            }
+            assert_eq!(rem, 0);
+            limbs
+        }
+
+        let mut p_minus_1 = Fq::MODULUS;
+        p_minus_1.0[0] -= 1;
+        let mut exp_y = p_minus_1;
+        exp_y.div2();
+        let exp_x = div_u384_by_3(p_minus_1.0);
+
+        let non_residue = Fq2::new(Fq::one(), Fq::one());
+        let expected_psi_x = non_residue.pow(exp_x).inverse().unwrap();
+        let expected_psi_y = non_residue.pow(exp_y.0).inverse().unwrap();
+        assert_eq!(EP2_PSI_X, expected_psi_x);
+        assert_eq!(EP2_PSI_Y, expected_psi_y);
+        assert_eq!(FQ_HALF_P, exp_y);
+
+        // Boundary check for fq_is_lex_largest against big-endian byte comparison.
+        let half_p = Fq::from_bigint(FQ_HALF_P).unwrap();
+        let boundaries = [
+            Fq::zero(),
+            Fq::one(),
+            half_p,
+            half_p + Fq::one(),
+            -Fq::one(),
+        ];
+        for f in boundaries {
+            let expected = fq_to_be48(&f) > fq_to_be48(&(-f));
+            assert_eq!(fq_is_lex_largest(&f), expected);
         }
     }
 }

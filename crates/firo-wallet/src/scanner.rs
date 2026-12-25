@@ -277,9 +277,10 @@ pub fn scan_transaction_view<S: WalletStore>(
         // 4. Identify and recover any Spark coins (`OP_SPARKMINT` and `OP_SPARKSMINT`) belonging to us.
         let extracted = extract_spark_coins_with_tags(tx, params, spend_tags.as_deref())?;
         if !extracted.is_empty() {
-            let coins: Vec<Coin> = extracted.iter().map(|(_, c)| c.clone()).collect();
+            let (vouts, coins): (Vec<u32>, Vec<Coin>) = extracted.into_iter().unzip();
             for (idx, identified) in Coin::identify_batch(&coins, params, ivk) {
-                let (vout, ref coin) = extracted[idx];
+                let vout = vouts[idx];
+                let coin = &coins[idx];
                 let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
                     let recovered = coin.recover(params, fvk, &identified)?;
                     (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())

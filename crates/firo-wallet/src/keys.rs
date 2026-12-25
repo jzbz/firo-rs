@@ -14,7 +14,9 @@ use firo_crypto::keys::{PublicKey, SecretKey};
 use firo_crypto::mnemonic::Mnemonic;
 use firo_hashes::Sha256dEngine;
 use firo_primitives::{BIP44_COIN_TYPE, Network, TransparentAddress};
-use firo_spark::{FullViewKey, IncomingViewKey, Params, SparkAddress, SparkScalar, SpendKey};
+use firo_spark::{
+    FullViewKey, IncomingViewKey, Params, PreparedParams, SparkAddress, SparkScalar, SpendKey,
+};
 use zeroize::Zeroize;
 
 use crate::error::WalletError;
@@ -58,7 +60,7 @@ pub struct WalletKeyring {
     spark_spend_key: SpendKey,
     spark_fvk: FullViewKey,
     spark_ivk: IncomingViewKey,
-    spark_params: Params,
+    spark_prepared: PreparedParams,
 }
 
 impl WalletKeyring {
@@ -128,7 +130,8 @@ impl WalletKeyring {
         r_hash.zeroize();
 
         let spark_spend_key = SpendKey::from_r(r)?;
-        let spark_fvk = FullViewKey::from_spend_key(&spark_spend_key, &spark_params);
+        let spark_prepared = PreparedParams::new(spark_params)?;
+        let spark_fvk = FullViewKey::from_spend_key(&spark_spend_key, spark_prepared.params());
         let spark_ivk = IncomingViewKey::from_full_view_key(&spark_fvk);
 
         Ok(Self {
@@ -137,7 +140,7 @@ impl WalletKeyring {
             spark_spend_key,
             spark_fvk,
             spark_ivk,
-            spark_params,
+            spark_prepared,
         })
     }
 
@@ -181,7 +184,13 @@ impl WalletKeyring {
     /// Returns the Spark parameter set bound to this keyring.
     #[inline]
     pub fn spark_params(&self) -> &Params {
-        &self.spark_params
+        self.spark_prepared.params()
+    }
+
+    /// Returns the precomputed [`PreparedParams`] bound to this keyring.
+    #[inline]
+    pub fn spark_prepared_params(&self) -> &PreparedParams {
+        &self.spark_prepared
     }
 
     /// Derives the transparent keypair and P2PKH address at `m/44'/<coin_type>'/0'/<change>/<index>`.
@@ -238,7 +247,7 @@ impl WalletKeyring {
         Ok(SparkAddress::from_incoming_view_key(
             &self.spark_ivk,
             diversifier,
-            &self.spark_params,
+            self.spark_prepared.params(),
         ))
     }
 
@@ -273,7 +282,7 @@ impl WalletKeyring {
                 .expect("valid BIP44 internal chain xpub"),
             spark_fvk: Some(self.spark_fvk.clone()),
             spark_ivk: self.spark_ivk.clone(),
-            spark_params: self.spark_params.clone(),
+            spark_params: self.spark_prepared.params().clone(),
         }
     }
 
@@ -290,7 +299,7 @@ impl WalletKeyring {
                 .expect("valid BIP44 internal chain xpub"),
             spark_fvk: None,
             spark_ivk: self.spark_ivk.clone(),
-            spark_params: self.spark_params.clone(),
+            spark_params: self.spark_prepared.params().clone(),
         }
     }
 }

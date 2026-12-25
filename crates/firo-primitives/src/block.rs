@@ -322,8 +322,15 @@ impl Block {
     /// returning `(root, mutated)` where `mutated` is `true` if duplicate leaf/node
     /// pairs were encountered (CVE-2012-2459 check).
     pub fn compute_merkle_root(&self) -> (MerkleRoot, bool) {
-        let txids: Vec<Txid> = self.transactions.iter().map(Transaction::txid).collect();
-        compute_merkle_root(&txids)
+        if self.transactions.is_empty() {
+            return (MerkleRoot::ZERO, false);
+        }
+        let layer: Vec<[u8; 32]> = self
+            .transactions
+            .iter()
+            .map(|tx| *tx.txid().as_bytes())
+            .collect();
+        compute_merkle_root_from_layer(layer)
     }
 
     /// Decodes a full block from `reader` using `network`'s header switch rules.
@@ -395,27 +402,32 @@ pub fn compute_merkle_root(txids: &[Txid]) -> (MerkleRoot, bool) {
     if txids.is_empty() {
         return (MerkleRoot::ZERO, false);
     }
-    let mut layer: Vec<[u8; 32]> = txids.iter().map(|t| *t.as_bytes()).collect();
+    let layer: Vec<[u8; 32]> = txids.iter().map(|t| *t.as_bytes()).collect();
+    compute_merkle_root_from_layer(layer)
+}
+
+fn compute_merkle_root_from_layer(mut layer: Vec<[u8; 32]>) -> (MerkleRoot, bool) {
     let mut mutated = false;
 
     while layer.len() > 1 {
-        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
-        for chunk in layer.chunks(2) {
-            let left = &chunk[0];
-            let right = if chunk.len() == 2 {
-                if chunk[0] == chunk[1] {
+        let next_len = layer.len().div_ceil(2);
+        for i in 0..next_len {
+            let left = layer[2 * i];
+            let right = if 2 * i + 1 < layer.len() {
+                let r = layer[2 * i + 1];
+                if left == r {
                     mutated = true;
                 }
-                &chunk[1]
+                r
             } else {
                 left
             };
             let mut engine = Sha256dEngine::new();
-            engine.input(left);
-            engine.input(right);
-            next.push(engine.finalize().to_bytes());
+            engine.input(&left);
+            engine.input(&right);
+            layer[i] = engine.finalize().to_bytes();
         }
-        layer = next;
+        layer.truncate(next_len);
     }
 
     (MerkleRoot::from_bytes(layer[0]), mutated)

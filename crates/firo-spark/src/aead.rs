@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use firo_primitives::encoding::{
-    Decodable, Encodable, EncodeError, Read, Write, decode_bytes, encode_bytes,
+    CompactSize, Decodable, Encodable, EncodeError, MAX_VEC_SIZE, Read, Write, decode_bytes,
+    encode_bytes,
 };
 use zeroize::Zeroize;
 
@@ -33,21 +34,32 @@ impl Encodable for AeadEncryptedData {
     }
 }
 
+fn decode_fixed_bytes<const N: usize, R: Read + ?Sized>(
+    reader: &mut R,
+    err_msg: &'static str,
+) -> Result<[u8; N], EncodeError> {
+    let len = CompactSize::consensus_decode(reader)?.0;
+    if len > MAX_VEC_SIZE as u64 {
+        return Err(EncodeError::OversizedVector { len });
+    }
+    if len != N as u64 {
+        return Err(EncodeError::InvalidData(err_msg));
+    }
+    let mut out = [0u8; N];
+    reader.read_exact(&mut out)?;
+    Ok(out)
+}
+
 impl Decodable for AeadEncryptedData {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let ciphertext = decode_bytes(reader)?;
-        let tag_vec = decode_bytes(reader)?;
-        if tag_vec.len() != AEAD_TAG_SIZE {
-            return Err(EncodeError::InvalidData("bad AEAD tag size"));
-        }
-        let commit_vec = decode_bytes(reader)?;
-        if commit_vec.len() != AEAD_COMMIT_SIZE {
-            return Err(EncodeError::InvalidData("bad AEAD key commitment size"));
-        }
+        let tag = decode_fixed_bytes::<AEAD_TAG_SIZE, _>(reader, "bad AEAD tag size")?;
+        let key_commitment =
+            decode_fixed_bytes::<AEAD_COMMIT_SIZE, _>(reader, "bad AEAD key commitment size")?;
         Ok(Self {
             ciphertext,
-            tag: tag_vec.try_into().unwrap(),
-            key_commitment: commit_vec.try_into().unwrap(),
+            tag,
+            key_commitment,
         })
     }
 }
@@ -139,5 +151,41 @@ mod tests {
 
         // Wrong AAD fails authentication tag check.
         assert!(aead_decrypt_and_verify(prekey, b"Wrong AAD", &enc).is_err());
+    }
+
+    #[test]
+    fn aead_decode_rejects_bad_fixed_field_lengths_immediately() {
+        use firo_primitives::encoding::serialize;
+
+        // Valid empty ciphertext, then declared 17-byte tag with no tag bytes following.
+        let mut bad_tag = serialize(&CompactSize(0));
+        bad_tag.extend_from_slice(&serialize(&CompactSize(17)));
+        let mut cur = bad_tag.as_slice();
+        assert_eq!(
+            AeadEncryptedData::consensus_decode(&mut cur),
+            Err(EncodeError::InvalidData("bad AEAD tag size"))
+        );
+
+        // Declared tag > MAX_VEC_SIZE preserves OversizedVector error variant.
+        let mut huge_tag = serialize(&CompactSize(0));
+        huge_tag.extend_from_slice(&serialize(&CompactSize((MAX_VEC_SIZE + 1) as u64)));
+        let mut cur = huge_tag.as_slice();
+        assert_eq!(
+            AeadEncryptedData::consensus_decode(&mut cur),
+            Err(EncodeError::OversizedVector {
+                len: (MAX_VEC_SIZE + 1) as u64
+            })
+        );
+
+        // Valid empty ciphertext + 16-byte tag, then declared 33-byte key commitment with no bytes.
+        let mut bad_commit = serialize(&CompactSize(0));
+        bad_commit.extend_from_slice(&serialize(&CompactSize(AEAD_TAG_SIZE as u64)));
+        bad_commit.extend_from_slice(&[0u8; AEAD_TAG_SIZE]);
+        bad_commit.extend_from_slice(&serialize(&CompactSize(33)));
+        let mut cur = bad_commit.as_slice();
+        assert_eq!(
+            AeadEncryptedData::consensus_decode(&mut cur),
+            Err(EncodeError::InvalidData("bad AEAD key commitment size"))
+        );
     }
 }

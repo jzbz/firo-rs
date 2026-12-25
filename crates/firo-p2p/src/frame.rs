@@ -173,14 +173,15 @@ impl RawMessage {
                 "truncated P2P payload",
             )));
         }
-        let payload = bytes[MESSAGE_HEADER_SIZE..total].to_vec();
-        let expected_checksum = payload_checksum(&payload);
+        let payload_slice = &bytes[MESSAGE_HEADER_SIZE..total];
+        let expected_checksum = payload_checksum(payload_slice);
         if header.checksum != expected_checksum {
             return Err(P2pError::InvalidChecksum {
                 expected: expected_checksum,
                 got: header.checksum,
             });
         }
+        let payload = payload_slice.to_vec();
         Ok((
             Self {
                 magic: header.magic,

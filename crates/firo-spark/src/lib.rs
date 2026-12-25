@@ -67,12 +67,12 @@ pub use keys::{
     FullViewKey, IncomingViewKey, OwnershipProof, SPARK_ADDRESS_RAW_LEN, SparkAddress, SpendKey,
 };
 pub use mint::{MintTransaction, MintedCoinData};
-pub use params::{MAX_SPARK_GENERATORS, Params};
+pub use params::{MAX_SPARK_GENERATORS, Params, PreparedParams};
 pub use scalar::{SCALAR_LEN, SparkScalar};
 pub use schnorr::{Schnorr, SchnorrProof};
 pub use spark_name::{
-    MAX_ADDITIONAL_INFO_LEN, MAX_SPARK_NAME_LEN, MAX_SPARK_NAME_VALIDITY_BLOCKS,
-    SparkNameOperation, SparkNameTxData,
+    MAX_ADDITIONAL_INFO_LEN, MAX_SPARK_NAME_ADDRESS_LEN, MAX_SPARK_NAME_LEN,
+    MAX_SPARK_NAME_PROOF_LEN, MAX_SPARK_NAME_VALIDITY_BLOCKS, SparkNameOperation, SparkNameTxData,
 };
 pub use spend::{
     CoverSetData, InputCoinData, MAX_SPARK_V2_OUTPUTS, MAX_V1_SPEND_INPUTS, OutputCoinData,

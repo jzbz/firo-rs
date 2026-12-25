@@ -24,7 +24,7 @@ pub enum EncodeError {
     UnexpectedEof,
     /// `CompactSize` integer was not minimally encoded.
     NonMinimalCompactSize,
-    /// Decoded collection length exceeds [`MAX_VEC_SIZE`].
+    /// Decoded collection length exceeds the enforced maximum limit.
     OversizedVector {
         /// Declared element or byte count.
         len: u64,
@@ -50,7 +50,7 @@ impl fmt::Display for EncodeError {
             Self::OversizedVector { len } => {
                 write!(
                     f,
-                    "decoded vector length {len} exceeds maximum {MAX_VEC_SIZE}"
+                    "decoded vector length {len} exceeds maximum allowed limit"
                 )
             }
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 string"),
@@ -590,11 +590,15 @@ mod tests {
         // CompactSize(1_048_577) must be rejected before reading items.
         let oversized = serialize(&CompactSize((MAX_VEC_SIZE / 32 + 1) as u64));
         let mut cursor = oversized.as_slice();
+        let err = decode_vec::<[u8; 32], _>(&mut cursor).unwrap_err();
         assert_eq!(
-            decode_vec::<[u8; 32], _>(&mut cursor),
-            Err(EncodeError::OversizedVector {
+            err,
+            EncodeError::OversizedVector {
                 len: (MAX_VEC_SIZE / 32 + 1) as u64
-            })
+            }
         );
+        let msg = alloc::format!("{err}");
+        assert!(msg.contains("1048577"));
+        assert!(!msg.contains(&alloc::format!("{MAX_VEC_SIZE}")));
     }
 }

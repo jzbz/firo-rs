@@ -197,9 +197,39 @@ impl Grootle {
 }
 
 impl GrootleRef<'_> {
+    pub(crate) fn base_transcript(&self) -> Transcript {
+        let mut base_tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
+        base_tr.add_point("H", &self.h);
+        base_tr.add_points("Gi", self.gi);
+        base_tr.add_points("Hi", self.hi);
+        base_tr.add_scalar("n", &SparkScalar::from_usize(self.n));
+        base_tr.add_scalar("m", &SparkScalar::from_usize(self.m));
+        base_tr
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prove(
         &self,
+        l: usize,
+        s_blind: SparkScalar,
+        s_set: &[SparkPoint],
+        s1: SparkPoint,
+        v_blind: SparkScalar,
+        v_set: &[SparkPoint],
+        v1: SparkPoint,
+        root: &[u8],
+        rng: &mut impl CryptoRng,
+    ) -> Result<GrootleProof, SparkError> {
+        let base_tr = self.base_transcript();
+        self.prove_with_base_tr(
+            &base_tr, l, s_blind, s_set, s1, v_blind, v_set, v1, root, rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove_with_base_tr(
+        &self,
+        base_tr: &Transcript,
         l: usize,
         s_blind: SparkScalar,
         s_set: &[SparkPoint],
@@ -219,12 +249,7 @@ impl GrootleRef<'_> {
             return Err(SparkError::InvalidProof("invalid Grootle witness"));
         }
 
-        let mut tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
-        tr.add_point("H", &self.h);
-        tr.add_points("Gi", self.gi);
-        tr.add_points("Hi", self.hi);
-        tr.add_scalar("n", &SparkScalar::from_usize(self.n));
-        tr.add_scalar("m", &SparkScalar::from_usize(self.m));
+        let mut tr = base_tr.clone();
         tr.add_bytes("root", root);
         tr.add_point("S1", &s1);
         tr.add_point("V1", &v1);
@@ -255,14 +280,25 @@ impl GrootleRef<'_> {
         let r_b = Zeroizing::new(SparkScalar::random(rng));
         let commit_b = vector_commit(self.gi, self.hi, &sigma, &c, self.h, *r_b);
 
-        // Compute polynomial convolutions P_i_j
-        let mut p_i_j: Vec<Vec<SparkScalar>> = vec![Vec::new(); size];
-        for (i, coeffs) in p_i_j.iter_mut().enumerate().take(size - 1) {
-            let digits = decompose(i, self.n, self.m);
+        // Compute polynomial convolutions P_i_j stored column-major (`p_cols[j * size + i]`)
+        // to avoid `O(size)` per-row Vec allocations and the final column transpose copy.
+        let mut p_cols = vec![SparkScalar::ZERO; self.m * size];
+        let mut digits = vec![0usize; self.m];
+        let mut coeffs = Vec::with_capacity(self.m + 1);
+        for i in 0..(size - 1) {
+            decompose_into(i, self.n, &mut digits);
+            coeffs.clear();
             coeffs.push(a[digits[0]]);
             coeffs.push(sigma[digits[0]]);
             for (j, &digit) in digits.iter().enumerate().skip(1) {
-                convolve(sigma[j * self.n + digit], a[j * self.n + digit], coeffs);
+                convolve(
+                    sigma[j * self.n + digit],
+                    a[j * self.n + digit],
+                    &mut coeffs,
+                );
+            }
+            for j in 0..self.m {
+                p_cols[j * size + i] = coeffs[j];
             }
         }
 
@@ -294,7 +330,9 @@ impl GrootleRef<'_> {
                 p_i_sum[j + k] += poly[k];
             }
         }
-        p_i_j[size - 1] = p_i_sum;
+        for j in 0..self.m {
+            p_cols[j * size + (size - 1)] = p_i_sum[j];
+        }
 
         // Offset commitments
         let mut s_offset = Vec::with_capacity(size);
@@ -325,9 +363,9 @@ impl GrootleRef<'_> {
         let mut x_pts = Vec::with_capacity(self.m);
         let mut x1_pts = Vec::with_capacity(self.m);
         for j in 0..self.m {
-            let p_col: Vec<SparkScalar> = (0..size).map(|i| p_i_j[i][j]).collect();
-            x_pts.push(SparkPoint::multi_exp(&s_offset, &p_col) + self.h * rho_s[j]);
-            x1_pts.push(SparkPoint::multi_exp(&v_offset, &p_col) + self.h * rho_v[j]);
+            let p_col = &p_cols[j * size..(j + 1) * size];
+            x_pts.push(SparkPoint::multi_exp(&s_offset, p_col) + self.h * rho_s[j]);
+            x1_pts.push(SparkPoint::multi_exp(&v_offset, p_col) + self.h * rho_v[j]);
         }
 
         tr.add_point("A", &commit_a);
@@ -386,6 +424,24 @@ impl GrootleRef<'_> {
         proofs: &[&GrootleProof],
         rng: &mut impl CryptoRng,
     ) -> bool {
+        self.verify_batch_with_base_tr(
+            None, s_set, s1_batch, v_set, v1_batch, roots, sizes, proofs, rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_batch_with_base_tr(
+        &self,
+        cached_base_tr: Option<&Transcript>,
+        s_set: &[SparkPoint],
+        s1_batch: &[SparkPoint],
+        v_set: &[SparkPoint],
+        v1_batch: &[SparkPoint],
+        roots: &[&[u8]],
+        sizes: &[usize],
+        proofs: &[&GrootleProof],
+        rng: &mut impl CryptoRng,
+    ) -> bool {
         let cap = self.n.pow(self.m as u32);
         let num_proofs = proofs.len();
         if s_set.is_empty()
@@ -432,12 +488,13 @@ impl GrootleRef<'_> {
         let mut points = Vec::new();
         let mut scalars = Vec::new();
 
-        let mut base_tr = Transcript::new(LABEL_TRANSCRIPT_GROOTLE);
-        base_tr.add_point("H", &self.h);
-        base_tr.add_points("Gi", self.gi);
-        base_tr.add_points("Hi", self.hi);
-        base_tr.add_scalar("n", &SparkScalar::from_usize(self.n));
-        base_tr.add_scalar("m", &SparkScalar::from_usize(self.m));
+        let owned_base_tr;
+        let base_tr = if let Some(tr) = cached_base_tr {
+            tr
+        } else {
+            owned_base_tr = self.base_transcript();
+            &owned_base_tr
+        };
 
         for (t, &proof) in proofs.iter().enumerate() {
             let mut tr = base_tr.clone();
@@ -567,13 +624,16 @@ fn convert_to_sigma(mut num: usize, n: usize, m: usize) -> Vec<SparkScalar> {
     out
 }
 
-fn decompose(mut num: usize, n: usize, m: usize) -> Vec<usize> {
-    let mut out = Vec::with_capacity(m);
-    while num != 0 {
-        out.push(num % n);
+fn decompose_into(mut num: usize, n: usize, out: &mut [usize]) {
+    for slot in out.iter_mut() {
+        *slot = num % n;
         num /= n;
     }
-    out.resize(m, 0);
+}
+
+fn decompose(num: usize, n: usize, m: usize) -> Vec<usize> {
+    let mut out = vec![0usize; m];
+    decompose_into(num, n, &mut out);
     out
 }
 

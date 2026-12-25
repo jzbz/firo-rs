@@ -54,7 +54,6 @@ impl SparkPoint {
 
     /// Constant-time batch serialization of up to `N` secret points into 34-byte
     /// `GroupElement` buffers using a single field inversion (`BatchNormalize::batch_normalize`).
-    #[cfg(not(feature = "parallel"))]
     pub(crate) fn batch_to_bytes_ct<const N: usize>(
         points: &[Self],
         out: &mut [[u8; GROUP_ELEMENT_LEN]; N],

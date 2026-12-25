@@ -121,39 +121,18 @@ impl<S: WalletStore> Wallet<S> {
 
     /// Returns total spendable (mature) unspent transparent balance.
     pub fn transparent_balance(&self) -> Amount {
-        let synced = self.store.synced_height();
-        let sat: u64 = self
-            .store
-            .unspent_utxos()
-            .iter()
-            .filter(|u| u.is_mature(synced))
-            .map(|u| u.value.to_sat())
-            .fold(0u64, u64::saturating_add);
-        Amount::from_sat(sat)
+        self.store.transparent_balance(self.store.synced_height())
     }
 
     /// Returns total immature unspent coinbase transparent balance.
     pub fn immature_transparent_balance(&self) -> Amount {
-        let synced = self.store.synced_height();
-        let sat: u64 = self
-            .store
-            .unspent_utxos()
-            .iter()
-            .filter(|u| !u.is_mature(synced))
-            .map(|u| u.value.to_sat())
-            .fold(0u64, u64::saturating_add);
-        Amount::from_sat(sat)
+        self.store
+            .immature_transparent_balance(self.store.synced_height())
     }
 
     /// Returns total unspent Spark balance.
     pub fn spark_balance(&self) -> Amount {
-        let sat: u64 = self
-            .store
-            .unspent_spark_coins()
-            .iter()
-            .map(|c| c.value)
-            .fold(0u64, u64::saturating_add);
-        Amount::from_sat(sat)
+        self.store.spark_balance()
     }
 
     /// Returns combined transparent + Spark spendable balance.
@@ -447,39 +426,18 @@ impl<S: WalletStore> ViewWallet<S> {
 
     /// Returns total spendable (mature) unspent transparent balance.
     pub fn transparent_balance(&self) -> Amount {
-        let synced = self.store.synced_height();
-        let sat: u64 = self
-            .store
-            .unspent_utxos()
-            .iter()
-            .filter(|u| u.is_mature(synced))
-            .map(|u| u.value.to_sat())
-            .fold(0u64, u64::saturating_add);
-        Amount::from_sat(sat)
+        self.store.transparent_balance(self.store.synced_height())
     }
 
     /// Returns total immature unspent coinbase transparent balance.
     pub fn immature_transparent_balance(&self) -> Amount {
-        let synced = self.store.synced_height();
-        let sat: u64 = self
-            .store
-            .unspent_utxos()
-            .iter()
-            .filter(|u| !u.is_mature(synced))
-            .map(|u| u.value.to_sat())
-            .fold(0u64, u64::saturating_add);
-        Amount::from_sat(sat)
+        self.store
+            .immature_transparent_balance(self.store.synced_height())
     }
 
     /// Returns total unspent Spark balance (incoming-only wallets do not link Spark spends).
     pub fn spark_balance(&self) -> Amount {
-        let sat: u64 = self
-            .store
-            .unspent_spark_coins()
-            .iter()
-            .map(|c| c.value)
-            .fold(0u64, u64::saturating_add);
-        Amount::from_sat(sat)
+        self.store.spark_balance()
     }
 
     /// Returns combined transparent + Spark balance.

@@ -16,9 +16,9 @@ use firo_primitives::encoding::{
 use crate::aead::{AeadEncryptedData, aead_decrypt_and_verify_bytes, aead_encrypt};
 use crate::error::SparkError;
 use crate::group::{GROUP_ELEMENT_LEN, SparkPoint};
-#[cfg(not(feature = "parallel"))]
-use crate::hash::commit_aead_bytes;
-use crate::hash::{AES_BLOCK_SIZE, hash_div, hash_k, hash_q2, hash_ser, hash_val};
+use crate::hash::{
+    AES_BLOCK_SIZE, commit_aead_bytes, hash_div, hash_k, hash_q2, hash_ser, hash_val,
+};
 use crate::keys::{FullViewKey, IncomingViewKey, SparkAddress};
 use crate::params::Params;
 use crate::scalar::{SCALAR_LEN, SparkScalar};
@@ -356,12 +356,12 @@ impl Coin {
                     b"Mint coin data",
                     &self.r_encrypted,
                 )?);
-                let rec: MintCoinRecipientData = deserialize(&pt)?;
+                let mut rec: MintCoinRecipientData = deserialize(&pt)?;
                 (
                     rec.d,
                     self.v,
                     rec.k,
-                    Zeroizing::new(rec.padded_memo.clone()),
+                    Zeroizing::new(core::mem::take(&mut rec.padded_memo)),
                 )
             }
             CoinType::Spend => {
@@ -370,8 +370,13 @@ impl Coin {
                     b"Spend coin data",
                     &self.r_encrypted,
                 )?);
-                let rec: SpendCoinRecipientData = deserialize(&pt)?;
-                (rec.d, rec.v, rec.k, Zeroizing::new(rec.padded_memo.clone()))
+                let mut rec: SpendCoinRecipientData = deserialize(&pt)?;
+                (
+                    rec.d,
+                    rec.v,
+                    rec.k,
+                    Zeroizing::new(core::mem::take(&mut rec.padded_memo)),
+                )
             }
         };
 
@@ -405,49 +410,56 @@ impl Coin {
     /// Scans a slice of [`Coin`]s with `ivk`, returning `(index, IdentifiedCoinData)` for every
     /// coin addressed to `ivk` in ascending index order.
     ///
-    /// Uses `rayon` work-stealing parallelism when the `parallel` crate feature is enabled, and
-    /// 32-coin chunked constant-time Montgomery batch normalization sequentially otherwise.
+    /// Processes coins in 32-coin chunks using constant-time Montgomery batch normalization and
+    /// key-commitment pre-filtering, distributing chunks across `rayon` workers when the
+    /// `parallel` crate feature is enabled.
     pub fn identify_batch(
         coins: &[Self],
         params: &Params,
         ivk: &IncomingViewKey,
     ) -> Vec<(usize, IdentifiedCoinData)> {
+        const CHUNK: usize = 32;
+        let s1 = ivk.s1();
+
+        let identify_chunk = |(chunk_idx, chunk): (usize, &[Self])| {
+            let mut prekeys = [SparkPoint::IDENTITY; CHUNK];
+            for (dst, coin) in prekeys.iter_mut().zip(chunk.iter()) {
+                *dst = coin.k * s1;
+            }
+            let mut prekey_bytes = [[0u8; GROUP_ELEMENT_LEN]; CHUNK];
+            SparkPoint::batch_to_bytes_ct(&prekeys[..chunk.len()], &mut prekey_bytes);
+
+            let base_idx = chunk_idx * CHUNK;
+            let mut local = Vec::new();
+            for (i, coin) in chunk.iter().enumerate() {
+                if commit_aead_bytes(&prekey_bytes[i]) == coin.r_encrypted.key_commitment
+                    && let Ok(id) = coin.identify_with_prekey_bytes(params, ivk, &prekey_bytes[i])
+                {
+                    local.push((base_idx + i, id));
+                }
+                prekey_bytes[i].zeroize();
+            }
+            local
+        };
+
         #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
             let mut found: Vec<(usize, IdentifiedCoinData)> = coins
-                .par_iter()
+                .par_chunks(CHUNK)
                 .enumerate()
-                .filter_map(|(idx, coin)| coin.identify(params, ivk).ok().map(|id| (idx, id)))
+                .flat_map(identify_chunk)
                 .collect();
             found.sort_unstable_by_key(|(idx, _)| *idx);
             found
         }
         #[cfg(not(feature = "parallel"))]
         {
-            const CHUNK: usize = 32;
-            let s1 = ivk.s1();
-            let mut found = Vec::new();
-            for (chunk_idx, chunk) in coins.chunks(CHUNK).enumerate() {
-                let mut prekeys = [SparkPoint::IDENTITY; CHUNK];
-                for (dst, coin) in prekeys.iter_mut().zip(chunk.iter()) {
-                    *dst = coin.k * s1;
-                }
-                let mut prekey_bytes = [[0u8; GROUP_ELEMENT_LEN]; CHUNK];
-                SparkPoint::batch_to_bytes_ct(&prekeys[..chunk.len()], &mut prekey_bytes);
-
-                let base_idx = chunk_idx * CHUNK;
-                for (i, coin) in chunk.iter().enumerate() {
-                    if commit_aead_bytes(&prekey_bytes[i]) == coin.r_encrypted.key_commitment
-                        && let Ok(id) =
-                            coin.identify_with_prekey_bytes(params, ivk, &prekey_bytes[i])
-                    {
-                        found.push((base_idx + i, id));
-                    }
-                    prekey_bytes[i].zeroize();
-                }
-            }
-            found
+            coins
+                .chunks(CHUNK)
+                .enumerate()
+                .flat_map(identify_chunk)
+                .collect()
         }
     }
 
@@ -597,8 +609,8 @@ mod tests {
         let bob_addr = SparkAddress::from_incoming_view_key(&bob_ivk, 1, &params);
 
         let mut coins = Vec::new();
-        for idx in 0..16u64 {
-            let target = if idx.is_multiple_of(5) {
+        for idx in 0..70u64 {
+            let target = if idx.is_multiple_of(10) {
                 &alice_addr
             } else {
                 &bob_addr
@@ -618,8 +630,8 @@ mod tests {
 
         let found = Coin::identify_batch(&coins, &params, &alice_ivk);
         let indices: Vec<usize> = found.iter().map(|(i, _)| *i).collect();
-        assert_eq!(indices, [0, 5, 10, 15]);
-        assert_eq!(found[2].1.memo, "c-10");
-        assert_eq!(found[2].1.v, 11_000);
+        assert_eq!(indices, [0, 10, 20, 30, 40, 50, 60]);
+        assert_eq!(found[4].1.memo, "c-40");
+        assert_eq!(found[4].1.v, 41_000);
     }
 }

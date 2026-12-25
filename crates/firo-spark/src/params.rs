@@ -2,10 +2,14 @@
 
 use alloc::format;
 use alloc::vec::Vec;
+use core::fmt;
 
+use crate::bpplus::BpPlusRef;
 use crate::error::SparkError;
+use crate::grootle::GrootleRef;
 use crate::group::SparkPoint;
 use crate::hash::hash_generator;
+use crate::transcript::Transcript;
 
 /// Upper bound on generator vector lengths (`64 * max_m_range` and
 /// `n_grootle * m_grootle`) accepted by [`Params::new`] (deployed mainnet uses
@@ -130,6 +134,82 @@ impl Params {
     pub fn max_cover_set_size(&self) -> usize {
         let exp = u32::try_from(self.m_grootle).unwrap_or(u32::MAX);
         self.n_grootle.saturating_pow(exp)
+    }
+
+    /// Precomputes immutable Bulletproofs+ and Grootle generator base transcripts from this
+    /// parameter set so repeated spend proving/verification avoids re-normalizing and
+    /// re-hashing all fixed generators on every call.
+    pub fn prepare(&self) -> Result<PreparedParams, SparkError> {
+        PreparedParams::new(self.clone())
+    }
+}
+
+/// Immutable wrapper around [`Params`] carrying pre-hashed Bulletproofs+ and Grootle
+/// generator base transcripts.
+///
+/// Use [`PreparedParams`] with [`crate::SpendTransaction::prove_prepared`],
+/// [`crate::SpendTransaction::verify_prepared`], and
+/// [`crate::SpendTransaction::verify_batch_prepared`] to avoid re-normalizing and
+/// SHA-512-hashing all 2,128 deployed generators on every call.
+#[derive(Clone)]
+pub struct PreparedParams {
+    params: Params,
+    bpplus_base_tr: Transcript,
+    grootle_base_tr: Transcript,
+}
+
+impl fmt::Debug for PreparedParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedParams")
+            .field("params", &self.params)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PreparedParams {
+    /// Validates `params` and precomputes its Bulletproofs+ and Grootle generator transcripts.
+    pub fn new(params: Params) -> Result<Self, SparkError> {
+        let bp = BpPlusRef::new(params.g, params.h, &params.g_range, &params.h_range, 64)?;
+        let grootle = GrootleRef::new(
+            params.h,
+            &params.g_grootle,
+            &params.h_grootle,
+            params.n_grootle,
+            params.m_grootle,
+        )?;
+        let bpplus_base_tr = bp.base_transcript();
+        let grootle_base_tr = grootle.base_transcript();
+        Ok(Self {
+            params,
+            bpplus_base_tr,
+            grootle_base_tr,
+        })
+    }
+
+    /// Deployed mainnet/testnet Spark parameters with precomputed generator transcripts.
+    pub fn default_params() -> Self {
+        Self::new(Params::default_params()).expect("valid default Spark params")
+    }
+
+    /// Compact test Spark parameters with precomputed generator transcripts.
+    pub fn test_params() -> Self {
+        Self::new(Params::test_params()).expect("valid test Spark params")
+    }
+
+    /// Returns a shared reference to the underlying [`Params`].
+    #[inline]
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    #[inline]
+    pub(crate) fn bpplus_base_transcript(&self) -> &Transcript {
+        &self.bpplus_base_tr
+    }
+
+    #[inline]
+    pub(crate) fn grootle_base_transcript(&self) -> &Transcript {
+        &self.grootle_base_tr
     }
 }
 

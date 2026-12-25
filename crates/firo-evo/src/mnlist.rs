@@ -391,6 +391,12 @@ impl SimplifiedMnList {
     }
 
     /// Applies an [`MnListDiff`] to produce the updated [`SimplifiedMnList`] at `diff.block_hash`.
+    ///
+    /// When `self.block_hash` is [`BlockHash::ZERO`] (an uninitialized list created via
+    /// [`Self::new(BlockHash::ZERO)`](Self::new)), the `diff.base_block_hash` check is skipped
+    /// so callers can bootstrap from a genesis-anchored `mnlistdiff` (whose `base_block_hash` is
+    /// the non-zero genesis hash) and verify the resulting root against `CbTx::merkle_root_mn_list`.
+    /// Once `self.block_hash` is non-zero, `diff.base_block_hash` must match `self.block_hash`.
     pub fn apply_diff(&self, diff: &MnListDiff) -> Result<Self, EvoError> {
         if !self.block_hash.is_zero() && diff.base_block_hash != self.block_hash {
             return Err(EvoError::InvalidMnList(

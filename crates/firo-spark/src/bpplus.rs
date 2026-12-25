@@ -200,8 +200,30 @@ impl BpPlus {
 }
 
 impl BpPlusRef<'_> {
+    pub(crate) fn base_transcript(&self) -> Transcript {
+        let mut base_tr = Transcript::new(LABEL_TRANSCRIPT_BPPLUS);
+        base_tr.add_point("G", &self.g);
+        base_tr.add_point("H", &self.h);
+        base_tr.add_points("Gi", self.gi);
+        base_tr.add_points("Hi", self.hi);
+        base_tr.add_scalar("N", &SparkScalar::from_usize(self.bit_len));
+        base_tr
+    }
+
     pub(crate) fn prove(
         &self,
+        unpadded_v: &[SparkScalar],
+        unpadded_r: &[SparkScalar],
+        unpadded_c: &[SparkPoint],
+        rng: &mut impl CryptoRng,
+    ) -> Result<BpPlusProof, SparkError> {
+        let base_tr = self.base_transcript();
+        self.prove_with_base_tr(&base_tr, unpadded_v, unpadded_r, unpadded_c, rng)
+    }
+
+    pub(crate) fn prove_with_base_tr(
+        &self,
+        base_tr: &Transcript,
         unpadded_v: &[SparkScalar],
         unpadded_r: &[SparkScalar],
         unpadded_c: &[SparkPoint],
@@ -225,12 +247,7 @@ impl BpPlusRef<'_> {
             ));
         }
 
-        let mut tr = Transcript::new(LABEL_TRANSCRIPT_BPPLUS);
-        tr.add_point("G", &self.g);
-        tr.add_point("H", &self.h);
-        tr.add_points("Gi", self.gi);
-        tr.add_points("Hi", self.hi);
-        tr.add_scalar("N", &SparkScalar::from_usize(n));
+        let mut tr = base_tr.clone();
         tr.add_points("C", unpadded_c);
 
         let mut v = Zeroizing::new(unpadded_v.to_vec());
@@ -443,6 +460,16 @@ impl BpPlusRef<'_> {
         proofs: &[&BpPlusProof],
         rng: &mut impl CryptoRng,
     ) -> bool {
+        self.verify_batch_with_base_tr(None, unpadded_c_batch, proofs, rng)
+    }
+
+    pub(crate) fn verify_batch_with_base_tr(
+        &self,
+        cached_base_tr: Option<&Transcript>,
+        unpadded_c_batch: &[&[SparkPoint]],
+        proofs: &[&BpPlusProof],
+        rng: &mut impl CryptoRng,
+    ) -> bool {
         if unpadded_c_batch.len() != proofs.len() {
             return false;
         }
@@ -490,13 +517,14 @@ impl BpPlusRef<'_> {
             scalars.push(SparkScalar::ZERO);
         }
 
-        // Hash the generator prefix into a base transcript once for all proofs in the batch.
-        let mut base_tr = Transcript::new(LABEL_TRANSCRIPT_BPPLUS);
-        base_tr.add_point("G", &self.g);
-        base_tr.add_point("H", &self.h);
-        base_tr.add_points("Gi", self.gi);
-        base_tr.add_points("Hi", self.hi);
-        base_tr.add_scalar("N", &SparkScalar::from_usize(n));
+        // Reuse cached generator prefix transcript if provided, or hash once for this batch.
+        let owned_base_tr;
+        let base_tr = if let Some(tr) = cached_base_tr {
+            tr
+        } else {
+            owned_base_tr = self.base_transcript();
+            &owned_base_tr
+        };
 
         for (c_slice, &proof) in unpadded_c_batch.iter().zip(proofs.iter()) {
             let unpadded_m = c_slice.len();

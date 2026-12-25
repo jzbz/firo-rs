@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use firo_hashes::Uint256;
 use firo_primitives::Network;
 use firo_primitives::encoding::{
-    Decodable, Encodable, EncodeError, Read, Write, decode_bytes, encode_bytes,
+    Decodable, Encodable, EncodeError, Read, Write, decode_bytes_bounded, encode_bytes,
 };
 
 use crate::error::SparkError;
@@ -21,6 +21,14 @@ pub const MAX_ADDITIONAL_INFO_LEN: usize = 1024;
 
 /// Maximum Spark Name validity duration in blocks (`3_153_600`).
 pub const MAX_SPARK_NAME_VALIDITY_BLOCKS: u32 = 3_153_600;
+
+/// Upper bound on encoded Spark Bech32m address string length accepted during wire decoding
+/// (standard addresses are ~145 characters).
+pub const MAX_SPARK_NAME_ADDRESS_LEN: usize = 256;
+
+/// Upper bound on serialized [`OwnershipProof`] byte length accepted during wire decoding
+/// (canonical proofs are 130 bytes).
+pub const MAX_SPARK_NAME_PROOF_LEN: usize = 512;
 
 /// Spark Name operation type (`CSparkNameTxData::OperationType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -239,6 +247,14 @@ impl Encodable for SparkNameTxData {
     }
 }
 
+fn decode_string_bounded<R: Read + ?Sized>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<String, EncodeError> {
+    let bytes = decode_bytes_bounded(reader, max_len)?;
+    String::from_utf8(bytes).map_err(|_| EncodeError::InvalidUtf8)
+}
+
 impl Decodable for SparkNameTxData {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let version = u16::consensus_decode(reader)?;
@@ -246,11 +262,11 @@ impl Decodable for SparkNameTxData {
             return Err(EncodeError::InvalidData("unsupported Spark Name version"));
         }
         let inputs_hash = Uint256::consensus_decode(reader)?;
-        let name = String::consensus_decode(reader)?;
-        let spark_address = String::consensus_decode(reader)?;
-        let address_ownership_proof = decode_bytes(reader)?;
+        let name = decode_string_bounded(reader, MAX_SPARK_NAME_LEN)?;
+        let spark_address = decode_string_bounded(reader, MAX_SPARK_NAME_ADDRESS_LEN)?;
+        let address_ownership_proof = decode_bytes_bounded(reader, MAX_SPARK_NAME_PROOF_LEN)?;
         let validity_blocks = u32::consensus_decode(reader)?;
-        let additional_info = String::consensus_decode(reader)?;
+        let additional_info = decode_string_bounded(reader, MAX_ADDITIONAL_INFO_LEN)?;
         let hash_failsafe = u32::consensus_decode(reader)?;
 
         let mut operation = SparkNameOperation::Register;
@@ -263,8 +279,8 @@ impl Decodable for SparkNameTxData {
                 "invalid Spark Name operation type",
             ))?;
             if operation == SparkNameOperation::Transfer {
-                old_spark_address = String::consensus_decode(reader)?;
-                transfer_ownership_proof = decode_bytes(reader)?;
+                old_spark_address = decode_string_bounded(reader, MAX_SPARK_NAME_ADDRESS_LEN)?;
+                transfer_ownership_proof = decode_bytes_bounded(reader, MAX_SPARK_NAME_PROOF_LEN)?;
             }
         }
 
@@ -381,5 +397,50 @@ mod tests {
         let mut bad_proof = tx_data;
         bad_proof.address_ownership_proof = vec![0xaa; 3];
         assert!(bad_proof.validate(Some(Network::Mainnet)).is_err());
+    }
+
+    #[test]
+    fn spark_name_decode_rejects_oversized_fields() {
+        let base = SparkNameTxData {
+            version: SparkNameTxData::CURRENT_VERSION,
+            inputs_hash: Uint256::from_bytes([0x55; 32]),
+            name: "alice".to_string(),
+            spark_address: "sm1example".to_string(),
+            address_ownership_proof: vec![1, 2, 3],
+            validity_blocks: 1000,
+            additional_info: String::new(),
+            hash_failsafe: 0,
+            operation: SparkNameOperation::Register,
+            old_spark_address: String::new(),
+            transfer_ownership_proof: Vec::new(),
+        };
+
+        let mut bad_name = base.clone();
+        bad_name.name = "a".repeat(MAX_SPARK_NAME_LEN + 1);
+        assert!(matches!(
+            deserialize::<SparkNameTxData>(&serialize(&bad_name)),
+            Err(EncodeError::OversizedVector { len }) if len == (MAX_SPARK_NAME_LEN + 1) as u64
+        ));
+
+        let mut bad_info = base.clone();
+        bad_info.additional_info = "x".repeat(MAX_ADDITIONAL_INFO_LEN + 1);
+        assert!(matches!(
+            deserialize::<SparkNameTxData>(&serialize(&bad_info)),
+            Err(EncodeError::OversizedVector { len }) if len == (MAX_ADDITIONAL_INFO_LEN + 1) as u64
+        ));
+
+        let mut bad_addr = base.clone();
+        bad_addr.spark_address = "s".repeat(MAX_SPARK_NAME_ADDRESS_LEN + 1);
+        assert!(matches!(
+            deserialize::<SparkNameTxData>(&serialize(&bad_addr)),
+            Err(EncodeError::OversizedVector { len }) if len == (MAX_SPARK_NAME_ADDRESS_LEN + 1) as u64
+        ));
+
+        let mut bad_proof = base;
+        bad_proof.address_ownership_proof = vec![0xaa; MAX_SPARK_NAME_PROOF_LEN + 1];
+        assert!(matches!(
+            deserialize::<SparkNameTxData>(&serialize(&bad_proof)),
+            Err(EncodeError::OversizedVector { len }) if len == (MAX_SPARK_NAME_PROOF_LEN + 1) as u64
+        ));
     }
 }

@@ -38,7 +38,8 @@ pub mod wallet;
 
 pub use builder::{
     CoinSelection, DUST_THRESHOLD, SparkRecipient, TransparentRecipient,
-    build_spark_mint_tx_with_rng, build_spark_spend_tx_with_rng, build_transparent_tx,
+    build_spark_mint_tx_at_height_with_rng, build_spark_mint_tx_with_rng,
+    build_spark_spend_tx_with_rng, build_transparent_tx, build_transparent_tx_at_height,
     mint_serial_context, select_spark_coins, select_utxos, select_utxos_at_height,
 };
 pub use error::WalletError;
@@ -1062,5 +1063,98 @@ mod tests {
             ),
             Err(WalletError::InsufficientFunds { .. })
         ));
+    }
+
+    #[test]
+    fn standalone_builders_skip_coinbase_and_at_height_enforces_maturity() {
+        let mnemonic = Mnemonic::parse(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap();
+        let seed = mnemonic.to_seed("");
+        let keyring =
+            WalletKeyring::from_seed_with_params(&seed, Network::Regtest, Params::test_params(), 1)
+                .unwrap();
+        let (_, _, addr) = keyring.derive_transparent_key(false, 0).unwrap();
+        let (_, _, change) = keyring.derive_transparent_key(true, 0).unwrap();
+        let spark_dest = keyring.spark_default_address().unwrap();
+
+        let cb_utxo = TransparentUtxo {
+            outpoint: OutPoint::new(Txid::from_bytes([0x77; 32]), 0),
+            value: Amount::from_sat(5 * COIN),
+            script_pubkey_bytes: addr.script_pubkey().as_bytes().to_vec(),
+            height: Some(10),
+            spent: false,
+            spent_height: None,
+            is_coinbase: true,
+            derivation: Some((false, 0)),
+        };
+        let t_recip = [TransparentRecipient {
+            address: addr,
+            amount: Amount::from_sat(COIN),
+        }];
+        let s_recip = [SparkRecipient {
+            address: spark_dest,
+            amount: Amount::from_sat(COIN),
+            memo: "cb-mint".to_string(),
+        }];
+        let fee_rate = FeeRate::from_sat_per_kb(1_000);
+
+        // Height-less public builders skip coinbase UTXOs (matching select_utxos).
+        let cb_slice = std::slice::from_ref(&cb_utxo);
+        assert!(matches!(
+            build_transparent_tx(&keyring, cb_slice, &t_recip, &change, fee_rate),
+            Err(WalletError::InsufficientFunds { .. })
+        ));
+        assert!(matches!(
+            build_spark_mint_tx_with_rng(
+                &keyring,
+                keyring.spark_params(),
+                cb_slice,
+                &s_recip,
+                &change,
+                fee_rate,
+                &mut UnwrapErr(SysRng),
+            ),
+            Err(WalletError::InsufficientFunds { .. })
+        ));
+
+        // Height-aware builders reject immature coinbase (height 108 -> 99 confirmations)...
+        assert!(matches!(
+            build_transparent_tx_at_height(&keyring, cb_slice, &t_recip, &change, fee_rate, 108),
+            Err(WalletError::InsufficientFunds { .. })
+        ));
+        assert!(matches!(
+            build_spark_mint_tx_at_height_with_rng(
+                &keyring,
+                keyring.spark_params(),
+                cb_slice,
+                &s_recip,
+                &change,
+                fee_rate,
+                108,
+                &mut UnwrapErr(SysRng),
+            ),
+            Err(WalletError::InsufficientFunds { .. })
+        ));
+
+        // ...and accept mature coinbase at height 109 (100 confirmations: h + COINBASE_MATURITY - 1).
+        let tx =
+            build_transparent_tx_at_height(&keyring, cb_slice, &t_recip, &change, fee_rate, 109)
+                .unwrap();
+        assert_eq!(tx.inputs.len(), 1);
+        let (mint_tx, mint_proof) = build_spark_mint_tx_at_height_with_rng(
+            &keyring,
+            keyring.spark_params(),
+            cb_slice,
+            &s_recip,
+            &change,
+            fee_rate,
+            109,
+            &mut UnwrapErr(SysRng),
+        )
+        .unwrap();
+        assert_eq!(mint_tx.inputs.len(), 1);
+        assert!(mint_proof.verify(keyring.spark_params()).unwrap());
     }
 }
