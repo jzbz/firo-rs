@@ -9,6 +9,7 @@
 //! - Threshold secret/public/signature share evaluation & Lagrange interpolation
 //!   matching `bls::Threshold` (`src/threshold.cpp`).
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{Add, Neg};
@@ -18,9 +19,9 @@ use ark_ec::hashing::HashToCurve;
 use ark_ec::hashing::curve_maps::wb::WBMap;
 use ark_ec::hashing::map_to_curve_hasher::MapToCurveBasedHasher;
 use ark_ec::pairing::Pairing;
-use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
+use ark_ec::{AffineRepr, CurveGroup, PrimeGroup, VariableBaseMSM};
 use ark_ff::field_hashers::HashToField;
-use ark_ff::{BigInt, BigInteger, Field, One, PrimeField, Zero};
+use ark_ff::{BigInt, BigInteger, Field, One, PrimeField, Zero, batch_inversion};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -231,6 +232,41 @@ impl BlsPublicKey {
         Self(acc.into_affine())
     }
 
+    /// Computes the rogue-key-safe `HashPubKeys`-weighted aggregate public key
+    /// `sum_i (t_i * sorted_pk[i])` used by `CoreMPL::VerifySecure` / `QcTx.membersSig`,
+    /// accelerating batches of `>= 8` keys via Pippenger G1 MSM.
+    pub fn aggregate_secure_weighted(
+        pubkeys: &[Self],
+        scheme: BlsScheme,
+    ) -> Result<Self, CryptoError> {
+        if pubkeys.is_empty() {
+            return Err(CryptoError::InvalidBls("pubkeys must be non-empty"));
+        }
+        if pubkeys.iter().any(Self::is_identity) {
+            return Err(CryptoError::InvalidBls(
+                "identity pubkey in secure aggregate",
+            ));
+        }
+        let mut sorted: Vec<([u8; BLS_PUBLIC_KEY_SIZE], Self)> = pubkeys
+            .iter()
+            .map(|pk| (pk.to_bytes(scheme), *pk))
+            .collect();
+        sorted.sort_by_key(|a| a.0);
+
+        let ts = hash_pubkeys_secure(sorted.iter().map(|(bytes, _)| bytes));
+        let agg_pk = if sorted.len() >= 8 {
+            let bases: Vec<G1Affine> = sorted.iter().map(|(_, pk)| pk.0).collect();
+            G1Projective::msm_unchecked(&bases, &ts)
+        } else {
+            let mut acc = G1Projective::zero();
+            for ((_, pk), t) in sorted.iter().zip(ts.iter()) {
+                acc += G1Projective::from(pk.0) * t;
+            }
+            acc
+        };
+        Ok(Self(agg_pk.into_affine()))
+    }
+
     /// Evaluates a public-key verification vector `mpk[0] + id*mpk[1] + ...` at `id`.
     pub fn public_key_share(mpk: &[Self], id: &[u8; BLS_ID_SIZE]) -> Result<Self, CryptoError> {
         if mpk.is_empty() {
@@ -307,8 +343,54 @@ impl BlsSignature {
         }
         let hm = hash_to_g2(message, scheme)?;
         let g1_neg = G1Affine::generator().neg();
-        let res = Bls12_381::multi_pairing([g1_neg, pubkey.0], [self.0, hm.into_affine()]);
-        Ok(res.is_zero())
+        Ok(safe_multi_pairing(
+            [g1_neg, pubkey.0],
+            [self.0, hm.into_affine()],
+        ))
+    }
+
+    /// Jointly verifies two signatures `(pk1, sig1)` and `(pk2, sig2)` over the
+    /// **same** `message` under `scheme` (such as `quorum_sig` and `members_sig`
+    /// in an LLMQ `FinalCommitment`).
+    ///
+    /// Evaluates `hash_to_g2(message)` once and checks both equations in a single
+    /// 3-term multi-pairing (`[pk1 + r*pk2, -G1, -r*G1]` paired with
+    /// `[H(m), sig1, sig2]`) with a transcript-bound randomizer `r`, saving one
+    /// `hash_to_g2` and one final exponentiation.
+    pub fn verify_pair_same_msg(
+        pk1: &BlsPublicKey,
+        sig1: &Self,
+        pk2: &BlsPublicKey,
+        sig2: &Self,
+        message: &[u8],
+        scheme: BlsScheme,
+    ) -> Result<bool, CryptoError> {
+        if pk1.is_identity() || sig1.is_identity() || pk2.is_identity() || sig2.is_identity() {
+            return Ok(false);
+        }
+
+        let mut h = Sha256::new();
+        h.update(b"FIRO_BLS_PAIR_SAME_MSG_V1");
+        h.update([u8::from(matches!(scheme, BlsScheme::Basic))]);
+        h.update(pk1.to_bytes(scheme));
+        h.update(sig1.to_bytes(scheme));
+        h.update(pk2.to_bytes(scheme));
+        h.update(sig2.to_bytes(scheme));
+        h.update(message);
+        let d: [u8; 32] = h.finalize().into();
+        let mut r = Fr::from_be_bytes_mod_order(&d);
+        if r.is_zero() {
+            r = Fr::one();
+        }
+
+        let hm = hash_to_g2(message, scheme)?.into_affine();
+        let combined_pk = (G1Projective::from(pk1.0) + G1Projective::from(pk2.0) * r).into_affine();
+        let g1_neg = G1Affine::generator().neg();
+        let g1_neg_r = (G1Projective::from(g1_neg) * r).into_affine();
+        Ok(safe_multi_pairing(
+            [combined_pk, g1_neg, g1_neg_r],
+            [hm, sig1.0, sig2.0],
+        ))
     }
 
     /// Aggregates multiple G2 signatures by point addition (`AggregateInsecure`).
@@ -355,8 +437,7 @@ impl BlsSignature {
             g1s.push(pk.0);
             g2s.push(hash_to_g2(msg, scheme)?.into_affine());
         }
-        let res = Bls12_381::multi_pairing(g1s, g2s);
-        Ok(res.is_zero())
+        Ok(safe_multi_pairing(g1s, g2s))
     }
 
     /// Aggregates multiple G2 signatures using Dash/Chia's rogue-key-resistant
@@ -404,18 +485,7 @@ impl BlsSignature {
         if self.is_identity() || pubkeys.iter().any(BlsPublicKey::is_identity) {
             return Ok(false);
         }
-        let mut sorted: Vec<([u8; BLS_PUBLIC_KEY_SIZE], BlsPublicKey)> = pubkeys
-            .iter()
-            .map(|pk| (pk.to_bytes(scheme), *pk))
-            .collect();
-        sorted.sort_by_key(|a| a.0);
-
-        let ts = hash_pubkeys_secure(sorted.iter().map(|(bytes, _)| bytes));
-        let mut agg_pk = G1Projective::zero();
-        for ((_, pk), t) in sorted.iter().zip(ts.iter()) {
-            agg_pk += G1Projective::from(pk.0) * t;
-        }
-        let agg_pk = BlsPublicKey(agg_pk.into_affine());
+        let agg_pk = BlsPublicKey::aggregate_secure_weighted(pubkeys, scheme)?;
         self.verify(&agg_pk, message, scheme)
     }
 
@@ -432,6 +502,227 @@ impl BlsSignature {
         }
         Ok(Self(acc.into_affine()))
     }
+}
+
+/// Non-panicking multi-pairing identity check (`multi_miller_loop` + `final_exponentiation`).
+#[inline]
+fn safe_multi_pairing<I1, I2>(g1s: I1, g2s: I2) -> bool
+where
+    I1: IntoIterator<Item = G1Affine>,
+    I2: IntoIterator<Item = G2Affine>,
+{
+    let ml = Bls12_381::multi_miller_loop(g1s, g2s);
+    Bls12_381::final_exponentiation(ml).is_some_and(|r| r.is_zero())
+}
+
+struct BatchEntry {
+    index: usize,
+    pk: G1Affine,
+    msg: Vec<u8>,
+    scheme: BlsScheme,
+    sig: G2Affine,
+    weight: Fr,
+    structurally_valid: bool,
+}
+
+/// Randomized multi-pairing batch verifier for BLS12-381 `Legacy` and `Basic`
+/// signatures with deterministic `O(log M)` binary-split blame attribution.
+///
+/// Identical `(scheme, message)` entries share a single `hash_to_g2` and pairing
+/// term `(sum rho_k * PK_k, H(m))`, and all signatures collapse into one
+/// `(-G1, sum rho_k * S_k)` term evaluated in a single multi-pairing.
+#[derive(Default)]
+pub struct BlsBatchVerifier {
+    entries: Vec<BatchEntry>,
+}
+
+impl BlsBatchVerifier {
+    /// Creates an empty batch verifier.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Creates a batch verifier pre-allocated for `capacity` signatures.
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// Returns the number of queued verification entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no entries have been queued.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Queues a single signature check `(pubkey, message, signature)` with an
+    /// independent non-zero 128-bit random weight (`0` is normalized to `1`).
+    pub fn push(
+        &mut self,
+        pubkey: &BlsPublicKey,
+        message: &[u8],
+        signature: &BlsSignature,
+        scheme: BlsScheme,
+        random_weight_u128: u128,
+    ) {
+        let index = self.entries.len();
+        let weight = Fr::from(if random_weight_u128 == 0 {
+            1u128
+        } else {
+            random_weight_u128
+        });
+        if pubkey.is_identity() || signature.is_identity() {
+            self.entries.push(BatchEntry {
+                index,
+                pk: G1Affine::identity(),
+                msg: Vec::new(),
+                scheme,
+                sig: G2Affine::identity(),
+                weight,
+                structurally_valid: false,
+            });
+            return;
+        }
+        self.entries.push(BatchEntry {
+            index,
+            pk: pubkey.0,
+            msg: message.to_vec(),
+            scheme,
+            sig: signature.0,
+            weight,
+            structurally_valid: true,
+        });
+    }
+
+    /// Queues a rogue-key-safe `VerifySecure` check (`QcTx.membersSig`), collapsing
+    /// `pubkeys` via `HashPubKeys` into a single effective `G1` key before batch pairing.
+    pub fn push_secure(
+        &mut self,
+        pubkeys: &[BlsPublicKey],
+        message: &[u8],
+        signature: &BlsSignature,
+        scheme: BlsScheme,
+        random_weight_u128: u128,
+    ) {
+        if let Ok(agg_pk) = BlsPublicKey::aggregate_secure_weighted(pubkeys, scheme) {
+            self.push(&agg_pk, message, signature, scheme, random_weight_u128);
+        } else {
+            self.push(
+                &BlsPublicKey::identity(),
+                message,
+                signature,
+                scheme,
+                random_weight_u128,
+            );
+        }
+    }
+
+    /// Verifies the entire batch in one multi-pairing. Returns `true` iff every entry is valid.
+    pub fn verify_all(&self) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        if self.entries.iter().any(|e| !e.structurally_valid) {
+            return false;
+        }
+        verify_batch_slice(&self.entries)
+    }
+
+    /// Verifies the batch; on failure, deterministically bisects (`O(log M)`) to return
+    /// `Err(lowest_invalid_index)`.
+    pub fn verify_or_find_first_invalid(&self) -> Result<(), usize> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        let first_structural = self
+            .entries
+            .iter()
+            .find(|e| !e.structurally_valid)
+            .map(|e| e.index);
+
+        if first_structural.is_none() && verify_batch_slice(&self.entries) {
+            return Ok(());
+        }
+
+        let limit = first_structural.unwrap_or(self.entries.len());
+        if limit == 0 {
+            return Err(0);
+        }
+        match bisect_first_invalid(&self.entries[..limit]) {
+            Some(idx) => Err(idx),
+            None => Err(first_structural.expect("batch failed without invalid entry")),
+        }
+    }
+}
+
+fn verify_batch_slice(entries: &[BatchEntry]) -> bool {
+    if entries.is_empty() {
+        return true;
+    }
+    if entries.iter().any(|e| !e.structurally_valid) {
+        return false;
+    }
+
+    let mut by_msg: BTreeMap<(u8, &[u8]), (BlsScheme, G1Projective)> = BTreeMap::new();
+    let mut agg_sig = G2Projective::zero();
+
+    for e in entries {
+        let weighted_pk = G1Projective::from(e.pk) * e.weight;
+        let scheme_tag = match e.scheme {
+            BlsScheme::Legacy => 0u8,
+            BlsScheme::Basic => 1u8,
+        };
+        by_msg
+            .entry((scheme_tag, &e.msg))
+            .and_modify(|(_, pk_acc)| *pk_acc += weighted_pk)
+            .or_insert((e.scheme, weighted_pk));
+        agg_sig += G2Projective::from(e.sig) * e.weight;
+    }
+
+    let mut g1s = Vec::with_capacity(by_msg.len() + 1);
+    let mut g2s = Vec::with_capacity(by_msg.len() + 1);
+    g1s.push(G1Affine::generator().neg());
+    g2s.push(agg_sig.into_affine());
+
+    for ((_, msg), (scheme, pk_sum)) in by_msg {
+        let Ok(hm_proj) = hash_to_g2(msg, scheme) else {
+            return false;
+        };
+        let pk_aff = pk_sum.into_affine();
+        if !pk_aff.is_zero() {
+            g1s.push(pk_aff);
+            g2s.push(hm_proj.into_affine());
+        }
+    }
+
+    safe_multi_pairing(g1s, g2s)
+}
+
+fn bisect_first_invalid(slice: &[BatchEntry]) -> Option<usize> {
+    if slice.is_empty() || verify_batch_slice(slice) {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = slice.len();
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if verify_batch_slice(&slice[lo..mid]) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(slice[lo].index)
 }
 
 /// Computes Dash/Chia `HashPubKeys` rogue-key-defense weighting scalars
@@ -459,7 +750,8 @@ where
     ts
 }
 
-/// Computes Lagrange basis coefficients `L_i(0)` for distinct evaluation points `ids`.
+/// Computes Lagrange basis coefficients `L_i(0)` for distinct evaluation points `ids`
+/// using one Montgomery batch inversion (`O(1)` field inversions).
 fn lagrange_coefficients(ids: &[[u8; BLS_ID_SIZE]]) -> Result<Vec<Fr>, CryptoError> {
     if ids.is_empty() {
         return Err(CryptoError::InvalidBls("empty threshold ID list"));
@@ -473,64 +765,90 @@ fn lagrange_coefficients(ids: &[[u8; BLS_ID_SIZE]]) -> Result<Vec<Fr>, CryptoErr
             "threshold member ID must be non-zero mod r",
         ));
     }
-    let mut coeffs = Vec::with_capacity(xs.len());
-    for (i, xi) in xs.iter().enumerate() {
+    let n = xs.len();
+    let mut nums = Vec::with_capacity(n);
+    let mut dens = Vec::with_capacity(n);
+    for (i, &xi) in xs.iter().enumerate() {
         let mut num = Fr::one();
         let mut den = Fr::one();
-        for (j, xj) in xs.iter().enumerate() {
+        for (j, &xj) in xs.iter().enumerate() {
             if i == j {
                 continue;
             }
             if xi == xj {
                 return Err(CryptoError::InvalidBls("duplicate threshold member ID"));
             }
-            num *= *xj;
-            den *= *xj - *xi;
+            num *= xj;
+            den *= xj - xi;
         }
-        let den_inv = den
-            .inverse()
-            .ok_or(CryptoError::InvalidBls("singular Lagrange denominator"))?;
-        coeffs.push(num * den_inv);
+        nums.push(num);
+        dens.push(den);
     }
-    Ok(coeffs)
+    batch_inversion(&mut dens);
+    Ok(nums
+        .into_iter()
+        .zip(dens)
+        .map(|(num, den_inv)| num * den_inv)
+        .collect())
 }
 
 fn fr_from_be_strict(bytes: &[u8; 32]) -> Result<Fr, CryptoError> {
-    let mut le = *bytes;
-    le.reverse();
-    let mut bits = [false; 256];
-    for (byte_idx, &b) in le.iter().enumerate() {
-        for bit in 0..8 {
-            bits[byte_idx * 8 + bit] = (b >> bit) & 1 == 1;
-        }
-    }
-    let bigint = <Fr as PrimeField>::BigInt::from_bits_le(&bits);
-    bits.zeroize();
-    le.zeroize();
-    Fr::from_bigint(bigint).ok_or(CryptoError::InvalidBls(
+    let mut limbs = [
+        u64::from_be_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]),
+        u64::from_be_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]),
+        u64::from_be_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]),
+        u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+    ];
+    let res = Fr::from_bigint(BigInt::<4>::new(limbs)).ok_or(CryptoError::InvalidBls(
         "scalar >= BLS12-381 subgroup order",
-    ))
+    ));
+    limbs.zeroize();
+    res
 }
 
 #[inline]
 fn fq_to_be48(f: &Fq) -> [u8; 48] {
-    let be = f.into_bigint().to_bytes_be();
+    let limbs = f.into_bigint().0;
     let mut out = [0u8; 48];
-    let start = 48 - be.len();
-    out[start..].copy_from_slice(&be);
+    out[0..8].copy_from_slice(&limbs[5].to_be_bytes());
+    out[8..16].copy_from_slice(&limbs[4].to_be_bytes());
+    out[16..24].copy_from_slice(&limbs[3].to_be_bytes());
+    out[24..32].copy_from_slice(&limbs[2].to_be_bytes());
+    out[32..40].copy_from_slice(&limbs[1].to_be_bytes());
+    out[40..48].copy_from_slice(&limbs[0].to_be_bytes());
     out
 }
 
 fn fq_from_be48_strict(bytes: &[u8; 48]) -> Result<Fq, CryptoError> {
-    let mut bits = [false; 384];
-    for (byte_idx, &b) in bytes.iter().enumerate() {
-        for bit in 0..8 {
-            // Big-endian byte 0 MSB is bit 383.
-            bits[383 - (byte_idx * 8 + bit)] = (b >> (7 - bit)) & 1 == 1;
-        }
-    }
-    let bigint = <Fq as PrimeField>::BigInt::from_bits_le(&bits);
-    Fq::from_bigint(bigint).ok_or(CryptoError::InvalidBls(
+    let limbs = [
+        u64::from_be_bytes([
+            bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
+        ]),
+        u64::from_be_bytes([
+            bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+        ]),
+        u64::from_be_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]),
+        u64::from_be_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]),
+        u64::from_be_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]),
+        u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+    ];
+    Fq::from_bigint(BigInt::<6>::new(limbs)).ok_or(CryptoError::InvalidBls(
         "field element >= BLS12-381 prime p",
     ))
 }
@@ -853,8 +1171,7 @@ fn ep2_map_legacy(msg: &[u8]) -> Result<G2Projective, CryptoError> {
 
     let p0 = ep2_sw_encode(t0);
     let p1 = ep2_sw_encode(t1);
-    let sum = (p0 + p1).into_affine();
-    Ok(ep2_mul_cof_b12(sum))
+    Ok(ep2_mul_cof_b12(&(p0 + p1)))
 }
 
 /// Exact Rust port of `ep2_sw_encode` from `dashpay/bls-signatures/src/legacy.cpp`.
@@ -890,22 +1207,21 @@ fn ep2_sw_encode(t: Fq2) -> G2Projective {
     let sqrt_neg3_fq2 = Fq2::new(sqrt_neg3, Fq::zero());
     let half_m1_fq2 = Fq2::new(half_sqrt_neg3_m1, Fq::zero());
 
+    // `index = ((((xx1 - 1) * xx2) % 3) + 3) % 3` selects `x1` whenever `y1.is_some()`,
+    // `x2` whenever `y1.is_none() && y2.is_some()`, and `x3` only when both fail (25%).
+    // Evaluating lazily avoids 50% of `Fq2::sqrt()` calls and 75% of `Fq2::inverse()` calls.
     let w = w_denom.inverse().expect("non-zero w_denom") * sqrt_neg3_fq2 * t;
     let x1 = (-w) * t + half_m1_fq2;
-    let x2 = -x1 - one;
-    let x3 = (w * w).inverse().expect("non-zero w^2") + one;
-
-    let y1 = (x1 * x1 * x1 + b).sqrt();
-    let y2 = (x2 * x2 * x2 + b).sqrt();
-
-    let xx1: i32 = if y1.is_some() { 1 } else { -1 };
-    let xx2: i32 = if y2.is_some() { 1 } else { -1 };
-    let index = ((((xx1 - 1) * xx2) % 3) + 3) % 3;
-
-    let (x, mut y) = match index {
-        0 => (x1, y1.expect("x1 is valid")),
-        1 => (x2, y2.expect("x2 is valid")),
-        _ => (x3, (x3 * x3 * x3 + b).sqrt().expect("x3 is valid")),
+    let (x, mut y) = if let Some(y1) = (x1 * x1 * x1 + b).sqrt() {
+        (x1, y1)
+    } else {
+        let x2 = -x1 - one;
+        if let Some(y2) = (x2 * x2 * x2 + b).sqrt() {
+            (x2, y2)
+        } else {
+            let x3 = (w * w).inverse().expect("non-zero w^2") + one;
+            (x3, (x3 * x3 * x3 + b).sqrt().expect("x3 is valid"))
+        }
     };
 
     if fq_is_lex_largest(&y.c1) != parity {
@@ -949,40 +1265,40 @@ const EP2_PSI_Y: Fq2 = Fq2::new(
     ])),
 );
 
-/// Applies the untwist-Frobenius-twist endomorphism `psi` (`ep2_frb(P, 1)`) on BLS12-381 G2.
-fn ep2_psi(p: G2Affine) -> G2Affine {
+/// Applies the untwist-Frobenius-twist endomorphism `psi` (`ep2_frb(P, 1)`) in
+/// Jacobian/projective coordinates on BLS12-381 G2 without affine inversions.
+#[inline]
+fn ep2_psi_proj(p: &G2Projective) -> G2Projective {
     if p.is_zero() {
-        return p;
+        return *p;
     }
     let x_conj = Fq2::new(p.x.c0, -p.x.c1);
     let y_conj = Fq2::new(p.y.c0, -p.y.c1);
-    G2Affine::new_unchecked(x_conj * EP2_PSI_X, y_conj * EP2_PSI_Y)
+    let z_conj = Fq2::new(p.z.c0, -p.z.c1);
+    G2Projective::new_unchecked(x_conj * EP2_PSI_X, y_conj * EP2_PSI_Y, z_conj)
 }
 
 /// Exact Rust port of `ep2_mul_cof_b12` from `dashpay/bls-signatures/src/legacy.cpp`:
 /// `r = (x^2 - x - 1)P + psi((x - 1)P) + psi^2(2P)` where `x = -0xd201000000010000`.
-fn ep2_mul_cof_b12(p: G2Affine) -> G2Projective {
+fn ep2_mul_cof_b12(p_proj: &G2Projective) -> G2Projective {
     const X_ABS: [u64; 1] = [0xd201_0000_0001_0000];
-    if p.is_zero() {
+    if p_proj.is_zero() {
         return G2Projective::zero();
     }
-    let p_proj = G2Projective::from(p);
     // t0 = x * P = -(X_ABS * P)
     let t0 = -p_proj.mul_bigint(X_ABS);
     // t1 = x^2 * P = -(X_ABS * t0)
     let t1 = -t0.mul_bigint(X_ABS);
 
     // t2 = (x^2 - x - 1) * P
-    let mut t2 = t1 - t0 - p_proj;
+    let mut t2 = t1 - t0 - *p_proj;
 
     // t3 = psi((x - 1) * P)
-    let t3_in = (t0 - p_proj).into_affine();
-    t2 = t2.add(G2Projective::from(ep2_psi(t3_in)));
+    t2 = t2.add(ep2_psi_proj(&(t0 - *p_proj)));
 
     // t4 = psi^2(2 * P)
-    let two_p = (p_proj + p_proj).into_affine();
-    let psi2_two_p = ep2_psi(ep2_psi(two_p));
-    t2 = t2.add(G2Projective::from(psi2_two_p));
+    let two_p = *p_proj + *p_proj;
+    t2 = t2.add(ep2_psi_proj(&ep2_psi_proj(&two_p)));
     t2
 }
 
@@ -1237,5 +1553,94 @@ mod tests {
             let expected = fq_to_be48(&f) > fq_to_be48(&(-f));
             assert_eq!(fq_is_lex_largest(&f), expected);
         }
+    }
+
+    #[test]
+    fn bls_verify_pair_same_msg_and_batch_verifier() {
+        let sk1 = BlsSecretKey::from_bytes([0x11; 32]).unwrap();
+        let sk2 = BlsSecretKey::from_bytes([0x22; 32]).unwrap();
+        let sk3 = BlsSecretKey::from_bytes([0x33; 32]).unwrap();
+        let pk1 = sk1.public_key();
+        let pk2 = sk2.public_key();
+        let pk3 = sk3.public_key();
+        let msg_a = [0xaa; 32];
+        let msg_b = [0xbb; 32];
+
+        for scheme in [BlsScheme::Legacy, BlsScheme::Basic] {
+            let s1a = sk1.sign(&msg_a, scheme).unwrap();
+            let s2a = sk2.sign(&msg_a, scheme).unwrap();
+            let s3b = sk3.sign(&msg_b, scheme).unwrap();
+
+            // verify_pair_same_msg: valid pair passes, tampered sig or msg fails.
+            assert!(
+                BlsSignature::verify_pair_same_msg(&pk1, &s1a, &pk2, &s2a, &msg_a, scheme).unwrap()
+            );
+            assert!(
+                !BlsSignature::verify_pair_same_msg(&pk1, &s1a, &pk2, &s3b, &msg_a, scheme)
+                    .unwrap()
+            );
+            assert!(
+                !BlsSignature::verify_pair_same_msg(&pk1, &s2a, &pk2, &s2a, &msg_a, scheme)
+                    .unwrap()
+            );
+
+            // BlsBatchVerifier: valid batch (with same-message dedup + push_secure).
+            let secure_pks = [pk1, pk2, pk3];
+            let secure_sigs = [
+                sk1.sign(&msg_b, scheme).unwrap(),
+                sk2.sign(&msg_b, scheme).unwrap(),
+                s3b,
+            ];
+            let secure_agg =
+                BlsSignature::aggregate_secure(&secure_pks, &secure_sigs, scheme).unwrap();
+
+            let mut batch = BlsBatchVerifier::new();
+            batch.push(&pk1, &msg_a, &s1a, scheme, 101);
+            batch.push(&pk2, &msg_a, &s2a, scheme, 202); // shares msg_a with entry 0
+            batch.push(&pk3, &msg_b, &s3b, scheme, 303);
+            batch.push_secure(&secure_pks, &msg_b, &secure_agg, scheme, 404);
+            assert_eq!(batch.len(), 4);
+            assert!(batch.verify_all());
+            assert_eq!(batch.verify_or_find_first_invalid(), Ok(()));
+
+            // Corrupt entry 1 and entry 3: batch fails and bisect pinpoints lowest invalid index (1).
+            let mut bad_batch = BlsBatchVerifier::new();
+            bad_batch.push(&pk1, &msg_a, &s1a, scheme, 101);
+            bad_batch.push(&pk2, &msg_a, &s3b, scheme, 202); // wrong sig (index 1)
+            bad_batch.push(&pk3, &msg_b, &s3b, scheme, 303);
+            bad_batch.push_secure(&secure_pks, &msg_b, &s1a, scheme, 404); // wrong sig (index 3)
+            assert!(!bad_batch.verify_all());
+            assert_eq!(bad_batch.verify_or_find_first_invalid(), Err(1));
+
+            // Only entry 3 corrupted: bisect pinpoints index 3.
+            let mut bad_tail = BlsBatchVerifier::new();
+            bad_tail.push(&pk1, &msg_a, &s1a, scheme, 101);
+            bad_tail.push(&pk2, &msg_a, &s2a, scheme, 202);
+            bad_tail.push(&pk3, &msg_b, &s3b, scheme, 303);
+            bad_tail.push_secure(&secure_pks, &msg_b, &s1a, scheme, 404);
+            assert!(!bad_tail.verify_all());
+            assert_eq!(bad_tail.verify_or_find_first_invalid(), Err(3));
+        }
+    }
+
+    #[test]
+    fn bls_aggregate_secure_weighted_matches_large_quorum_msm_path() {
+        // Test >= 8 public keys so aggregate_secure_weighted exercises the MSM path.
+        let mut sks = Vec::with_capacity(12);
+        let mut pks = Vec::with_capacity(12);
+        let mut sigs = Vec::with_capacity(12);
+        let msg = [0x77; 32];
+        for i in 1u8..=12 {
+            let sk = BlsSecretKey::from_bytes([i; 32]).unwrap();
+            pks.push(sk.public_key());
+            sigs.push(sk.sign(&msg, BlsScheme::Basic).unwrap());
+            sks.push(sk);
+        }
+        let agg = BlsSignature::aggregate_secure(&pks, &sigs, BlsScheme::Basic).unwrap();
+        assert!(agg.verify_secure(&pks, &msg, BlsScheme::Basic).unwrap());
+        assert!(
+            !agg.verify_secure(&pks, &[0x78; 32], BlsScheme::Basic)
+                .unwrap()
+        );
     }
 }

@@ -46,7 +46,7 @@ pub mod sighash;
 pub use bip32::{ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedPubKey, HARDENED_BIT};
 pub use bls::{
     BASIC_SCHEME_DST, BLS_ID_SIZE, BLS_PUBLIC_KEY_SIZE, BLS_SECRET_KEY_SIZE, BLS_SIGNATURE_SIZE,
-    BlsPublicKey, BlsScheme, BlsSecretKey, BlsSignature,
+    BlsBatchVerifier, BlsPublicKey, BlsScheme, BlsSecretKey, BlsSignature,
 };
 pub use error::CryptoError;
 pub use keys::{EcdsaSignature, PublicKey, SecretKey};
@@ -54,4 +54,7 @@ pub use message::{
     FIRO_MESSAGE_MAGIC, message_hash, recover_message_pubkey, sign_message, verify_message,
 };
 pub use mnemonic::Mnemonic;
-pub use sighash::{SighashType, legacy_sighash, segwit_v0_sighash};
+pub use sighash::{
+    LegacySighashAllPrecomp, PrecomputedTransactionData, SighashType, legacy_sighash,
+    segwit_v0_sighash, segwit_v0_sighash_precomputed,
+};

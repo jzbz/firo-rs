@@ -91,15 +91,14 @@ impl MintTransaction {
             return Ok(false);
         }
         let mut total_value: u64 = 0;
-        let mut seen_s = alloc::collections::BTreeSet::new();
         let mut value_statement = Vec::with_capacity(self.coins.len());
+        let neg_g = -params.g;
         for coin in &self.coins {
             if coin.coin_type != CoinType::Mint
                 || coin.v == 0
                 || coin.v > firo_primitives::MAX_MONEY
                 || coin.s.is_identity()
                 || coin.k.is_identity()
-                || !seen_s.insert(coin.s.to_bytes())
             {
                 return Ok(false);
             }
@@ -110,7 +109,28 @@ impl MintTransaction {
                 return Ok(false);
             }
             total_value = next_total;
-            value_statement.push(coin.c + (-params.g) * SparkScalar::from_u64(coin.v));
+            value_statement.push(coin.c + neg_g.mul_vartime(SparkScalar::from_u64(coin.v)));
+        }
+        match self.coins.len() {
+            1 => {}
+            2 => {
+                if self.coins[0].s == self.coins[1].s {
+                    return Ok(false);
+                }
+            }
+            _ => {
+                let s_pts: Vec<_> = self.coins.iter().map(|c| c.s).collect();
+                let mut seen_s = alloc::collections::BTreeSet::new();
+                let mut dup = false;
+                crate::group::SparkPoint::for_each_bytes_batch(&s_pts, |bytes| {
+                    if !seen_s.insert(*bytes) {
+                        dup = true;
+                    }
+                });
+                if dup {
+                    return Ok(false);
+                }
+            }
         }
         let schnorr = Schnorr::new(params.h);
         schnorr.verify(&value_statement, &self.value_proof)

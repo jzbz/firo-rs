@@ -10,7 +10,7 @@ use zeroize::Zeroize;
 
 use crate::decode_bounded_vec;
 use crate::error::SparkError;
-use crate::group::SparkPoint;
+use crate::group::{SparkPoint, UnifiedMsmAccum};
 use crate::scalar::SparkScalar;
 use crate::spend::MAX_V1_SPEND_INPUTS;
 use crate::transcript::{LABEL_TRANSCRIPT_CHAUM, LABEL_TRANSCRIPT_CHAUM_V2, Transcript};
@@ -284,6 +284,75 @@ impl Chaum {
         Ok(SparkPoint::multi_exp_vartime(&points, &scalars).is_identity())
     }
 
+    /// Accumulates a historical [`ChaumProofV1`] verification check into a unified MSM
+    /// accumulator using independent weights `(w1, w2)` for equation 1 and equation 2,
+    /// folding fixed generators `[F, G, H, U]` into `fixed_acc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_v1(
+        &self,
+        mu: SparkScalar,
+        s_pts: &[SparkPoint],
+        t_pts: &[SparkPoint],
+        proof: &ChaumProofV1,
+        w1: SparkScalar,
+        w2: SparkScalar,
+        fixed_acc: &mut [SparkScalar; 4],
+        accum: &mut UnifiedMsmAccum,
+    ) -> Result<(), SparkError> {
+        let n = s_pts.len();
+        if n == 0 || t_pts.len() != n || proof.a2.len() != n || proof.t1.len() != n {
+            return Err(SparkError::InvalidProof("bad Chaum v1 proof semantics"));
+        }
+        for i in 0..n {
+            if s_pts[i].is_identity() || t_pts[i].is_identity() {
+                return Err(SparkError::InvalidProof("Chaum v1 input contains identity"));
+            }
+        }
+
+        let c = self.challenge_v1(mu, s_pts, t_pts, proof.a1, &proof.a2);
+        if c.is_zero() {
+            return Err(SparkError::InvalidProof("unexpected zero Chaum challenge"));
+        }
+        let mut c_powers = Vec::with_capacity(n);
+        c_powers.push(c);
+        for i in 1..n {
+            let next = c_powers[i - 1] * c;
+            if next.is_zero() {
+                return Err(SparkError::InvalidProof("unexpected zero Chaum challenge"));
+            }
+            c_powers.push(next);
+        }
+
+        let mut f_scalar = SparkScalar::ZERO;
+        for &t1_i in &proof.t1 {
+            f_scalar -= t1_i;
+        }
+        fixed_acc[0] += w1 * f_scalar;
+        fixed_acc[1] -= (w1 + w2) * proof.t2;
+        fixed_acc[2] -= w1 * proof.t3;
+
+        let mut u_scalar = SparkScalar::ZERO;
+        for &cp in &c_powers {
+            u_scalar += cp;
+        }
+        fixed_acc[3] += w2 * u_scalar;
+
+        accum.push_point(proof.a1, w1);
+
+        let mut a2_sum = proof.a2[0];
+        for &pt in &proof.a2[1..] {
+            a2_sum += pt;
+        }
+        accum.push_point(a2_sum, w2);
+
+        for i in 0..n {
+            accum.push_point(s_pts[i], w1 * c_powers[i]);
+            accum.push_point(t_pts[i], (-w2) * proof.t1[i]);
+        }
+
+        Ok(())
+    }
+
     /// Verifies a single-input v1 proof directly (`Chaum::verify_single_input`).
     pub fn verify_single_input(
         &self,
@@ -308,14 +377,15 @@ impl Chaum {
             return Err(SparkError::InvalidProof("unexpected zero Chaum challenge"));
         }
 
-        let first_left = proof.a1 + s_pts[0] * c;
-        let first_right = self.f * proof.t1[0] + self.g * proof.t2 + self.h * proof.t3;
-        if first_left != first_right {
+        let g_t2 = self.g.mul_vartime(proof.t2);
+        let f_t1_h_t3 = SparkPoint::lincomb2_vartime(self.f, proof.t1[0], self.h, proof.t3);
+        let first_left = proof.a1 + s_pts[0].mul_vartime(c);
+        if first_left != f_t1_h_t3 + g_t2 {
             return Ok(false);
         }
 
-        let second_left = proof.a2[0] + self.u * c;
-        let second_right = t_pts[0] * proof.t1[0] + self.g * proof.t2;
+        let second_left = proof.a2[0] + self.u.mul_vartime(c);
+        let second_right = t_pts[0].mul_vartime(proof.t1[0]) + g_t2;
         Ok(second_left == second_right)
     }
 
@@ -462,16 +532,78 @@ impl Chaum {
             return false;
         }
 
-        let u_c = self.u * c;
+        let u_c = self.u.mul_vartime(c);
         for i in 0..n {
-            let g_t2 = self.g * proof.t2[i];
+            let g_t2 = self.g.mul_vartime(proof.t2[i]);
             let f_t1_h_t3 = SparkPoint::lincomb2_vartime(self.f, proof.t1[i], self.h, proof.t3[i]);
-            if proof.a1[i] + s_pts[i] * c != f_t1_h_t3 + g_t2
-                || proof.a2[i] + u_c != t_pts[i] * proof.t1[i] + g_t2
+            if proof.a1[i] + s_pts[i].mul_vartime(c) != f_t1_h_t3 + g_t2
+                || proof.a2[i] + u_c != t_pts[i].mul_vartime(proof.t1[i]) + g_t2
             {
                 return false;
             }
         }
+        true
+    }
+
+    /// Accumulates all `2 * n` componentwise [`ChaumProofV2`] equations into a unified MSM
+    /// accumulator using independent weights from `next_weight`, folding fixed generators
+    /// `[F, G, H, U]` into `fixed_acc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_v2(
+        &self,
+        mu: SparkScalar,
+        context: &ChaumV2Context,
+        s_pts: &[SparkPoint],
+        t_pts: &[SparkPoint],
+        proof: &ChaumProofV2,
+        mut next_weight: impl FnMut() -> SparkScalar,
+        fixed_acc: &mut [SparkScalar; 4],
+        accum: &mut UnifiedMsmAccum,
+    ) -> bool {
+        let n = s_pts.len();
+        if n == 0
+            || n > MAX_CHAUM_V2_INPUTS
+            || t_pts.len() != n
+            || proof.a1.len() != n
+            || proof.a2.len() != n
+            || proof.t1.len() != n
+            || proof.t2.len() != n
+            || proof.t3.len() != n
+        {
+            return false;
+        }
+        for i in 0..n {
+            if s_pts[i].is_identity()
+                || t_pts[i].is_identity()
+                || proof.a1[i].is_identity()
+                || proof.a2[i].is_identity()
+            {
+                return false;
+            }
+        }
+
+        let c = self.challenge_v2(mu, context, s_pts, t_pts, &proof.a1, &proof.a2);
+        if c.is_zero() {
+            return false;
+        }
+
+        for i in 0..n {
+            let w1 = next_weight();
+            let w2 = next_weight();
+
+            // Eq 1: w1 * (A1[i] + c*S[i] - t1[i]*F - t2[i]*G - t3[i]*H) == 0
+            accum.push_point(proof.a1[i], w1);
+            accum.push_point(s_pts[i], w1 * c);
+            fixed_acc[0] -= w1 * proof.t1[i];
+            fixed_acc[1] -= (w1 + w2) * proof.t2[i];
+            fixed_acc[2] -= w1 * proof.t3[i];
+
+            // Eq 2: w2 * (A2[i] + c*U - t1[i]*T[i] - t2[i]*G) == 0
+            accum.push_point(proof.a2[i], w2);
+            fixed_acc[3] += w2 * c;
+            accum.push_point(t_pts[i], (-w2) * proof.t1[i]);
+        }
+
         true
     }
 }

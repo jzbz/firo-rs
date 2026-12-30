@@ -322,15 +322,9 @@ impl Block {
     /// returning `(root, mutated)` where `mutated` is `true` if duplicate leaf/node
     /// pairs were encountered (CVE-2012-2459 check).
     pub fn compute_merkle_root(&self) -> (MerkleRoot, bool) {
-        if self.transactions.is_empty() {
-            return (MerkleRoot::ZERO, false);
-        }
-        let layer: Vec<[u8; 32]> = self
-            .transactions
-            .iter()
-            .map(|tx| *tx.txid().as_bytes())
-            .collect();
-        compute_merkle_root_from_layer(layer)
+        firo_hashes::compute_merkle_root_exact(
+            self.transactions.iter().map(|tx| tx.txid().to_bytes()),
+        )
     }
 
     /// Decodes a full block from `reader` using `network`'s header switch rules.
@@ -399,38 +393,7 @@ impl Encodable for Block {
 /// Computes the Bitcoin/Firo double-SHA256 merkle root over `txids`,
 /// returning `(root, mutated)`.
 pub fn compute_merkle_root(txids: &[Txid]) -> (MerkleRoot, bool) {
-    if txids.is_empty() {
-        return (MerkleRoot::ZERO, false);
-    }
-    let layer: Vec<[u8; 32]> = txids.iter().map(|t| *t.as_bytes()).collect();
-    compute_merkle_root_from_layer(layer)
-}
-
-fn compute_merkle_root_from_layer(mut layer: Vec<[u8; 32]>) -> (MerkleRoot, bool) {
-    let mut mutated = false;
-
-    while layer.len() > 1 {
-        let next_len = layer.len().div_ceil(2);
-        for i in 0..next_len {
-            let left = layer[2 * i];
-            let right = if 2 * i + 1 < layer.len() {
-                let r = layer[2 * i + 1];
-                if left == r {
-                    mutated = true;
-                }
-                r
-            } else {
-                left
-            };
-            let mut engine = Sha256dEngine::new();
-            engine.input(&left);
-            engine.input(&right);
-            layer[i] = engine.finalize().to_bytes();
-        }
-        layer.truncate(next_len);
-    }
-
-    (MerkleRoot::from_bytes(layer[0]), mutated)
+    firo_hashes::compute_merkle_root_exact(txids.iter().map(|t| *t.as_bytes()))
 }
 
 /// Encodes a header-only P2P `headers` vector entry (header without MTP proof + `0x00` tx count).

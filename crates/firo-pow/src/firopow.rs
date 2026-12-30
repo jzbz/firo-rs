@@ -101,14 +101,14 @@ impl MixRngState {
 
     #[inline]
     fn next_dst(&mut self) -> usize {
-        let idx = self.dst_seq[self.dst_counter % NUM_REGS];
+        let idx = self.dst_seq[self.dst_counter & (NUM_REGS - 1)];
         self.dst_counter += 1;
         idx
     }
 
     #[inline]
     fn next_src(&mut self) -> usize {
-        let idx = self.src_seq[self.src_counter % NUM_REGS];
+        let idx = self.src_seq[self.src_counter & (NUM_REGS - 1)];
         self.src_counter += 1;
         idx
     }
@@ -134,7 +134,7 @@ fn random_math(a: u32, b: u32, selector: u32) -> u32 {
 #[inline]
 fn random_merge(a: &mut u32, b: u32, selector: u32) {
     let x = ((selector >> 16) % 31) + 1;
-    match selector % 4 {
+    match selector & 3 {
         0 => *a = a.wrapping_mul(33).wrapping_add(b),
         1 => *a = (*a ^ b).wrapping_mul(33),
         2 => *a = a.rotate_left(x) ^ b,
@@ -158,43 +158,83 @@ fn init_mix(seed: u64) -> [[u32; NUM_REGS]; NUM_LANES] {
     mix
 }
 
+const NUM_WORDS_PER_LANE: usize = 64 / NUM_LANES; // 4
+const MAX_OPS: usize = if NUM_CACHE_ACCESSES > NUM_MATH_OPERATIONS {
+    NUM_CACHE_ACCESSES
+} else {
+    NUM_MATH_OPERATIONS
+};
+
+/// Pre-decoded per-period ProgPoW 0.9.4 instruction schedule (hoisted once per
+/// `hash_mix` instead of re-running Kiss99 64 times per block).
+struct ProgPowSchedule {
+    cache_ops: [(usize, usize, u32); NUM_CACHE_ACCESSES],
+    math_ops: [(usize, usize, usize, u32, u32); NUM_MATH_OPERATIONS],
+    dsts: [usize; NUM_WORDS_PER_LANE],
+    sels: [u32; NUM_WORDS_PER_LANE],
+}
+
+impl ProgPowSchedule {
+    fn build(mut state: MixRngState) -> Self {
+        let mut cache_ops = [(0usize, 0usize, 0u32); NUM_CACHE_ACCESSES];
+        let mut math_ops = [(0usize, 0usize, 0usize, 0u32, 0u32); NUM_MATH_OPERATIONS];
+        for i in 0..MAX_OPS {
+            if i < NUM_CACHE_ACCESSES {
+                let src = state.next_src();
+                let dst = state.next_dst();
+                let sel = state.rng.next();
+                cache_ops[i] = (src, dst, sel);
+            }
+            if i < NUM_MATH_OPERATIONS {
+                let src_rnd = (state.rng.next() as usize) % (NUM_REGS * (NUM_REGS - 1));
+                let src1 = src_rnd % NUM_REGS;
+                let mut src2 = src_rnd / NUM_REGS;
+                if src2 >= src1 {
+                    src2 += 1;
+                }
+                let sel1 = state.rng.next();
+                let dst = state.next_dst();
+                let sel2 = state.rng.next();
+                math_ops[i] = (src1, src2, dst, sel1, sel2);
+            }
+        }
+
+        let mut dsts = [0usize; NUM_WORDS_PER_LANE];
+        let mut sels = [0u32; NUM_WORDS_PER_LANE];
+        for i in 0..NUM_WORDS_PER_LANE {
+            dsts[i] = if i == 0 { 0 } else { state.next_dst() };
+            sels[i] = state.rng.next();
+        }
+        Self {
+            cache_ops,
+            math_ops,
+            dsts,
+            sels,
+        }
+    }
+}
+
 fn round(
     context: &EpochContext,
     r: u32,
     mix: &mut [[u32; NUM_REGS]; NUM_LANES],
-    mut state: MixRngState,
+    sched: &ProgPowSchedule,
 ) {
-    const NUM_WORDS_PER_LANE: usize = 64 / NUM_LANES; // 4
-    const MAX_OPS: usize = if NUM_CACHE_ACCESSES > NUM_MATH_OPERATIONS {
-        NUM_CACHE_ACCESSES
-    } else {
-        NUM_MATH_OPERATIONS
-    };
-
     let num_items = (context.full_dataset_num_items / 2) as u32;
-    let item_index = mix[(r as usize) % NUM_LANES][0] % num_items;
+    let item_index = mix[(r as usize) & (NUM_LANES - 1)][0] % num_items;
     let item = context.calculate_dataset_item_2048(item_index);
+    let l1 = context.l1_cache();
 
     for i in 0..MAX_OPS {
         if i < NUM_CACHE_ACCESSES {
-            let src = state.next_src();
-            let dst = state.next_dst();
-            let sel = state.rng.next();
+            let (src, dst, sel) = sched.cache_ops[i];
             for lane in mix.iter_mut() {
-                let offset = (lane[src] as usize) % L1_CACHE_NUM_ITEMS;
-                random_merge(&mut lane[dst], context.l1_cache[offset], sel);
+                let offset = (lane[src] as usize) & (L1_CACHE_NUM_ITEMS - 1);
+                random_merge(&mut lane[dst], l1[offset], sel);
             }
         }
         if i < NUM_MATH_OPERATIONS {
-            let src_rnd = (state.rng.next() as usize) % (NUM_REGS * (NUM_REGS - 1));
-            let src1 = src_rnd % NUM_REGS;
-            let mut src2 = src_rnd / NUM_REGS;
-            if src2 >= src1 {
-                src2 += 1;
-            }
-            let sel1 = state.rng.next();
-            let dst = state.next_dst();
-            let sel2 = state.rng.next();
+            let (src1, src2, dst, sel1, sel2) = sched.math_ops[i];
             for lane in mix.iter_mut() {
                 let data = random_math(lane[src1], lane[src2], sel1);
                 random_merge(&mut lane[dst], data, sel2);
@@ -202,27 +242,20 @@ fn round(
         }
     }
 
-    let mut dsts = [0usize; NUM_WORDS_PER_LANE];
-    let mut sels = [0u32; NUM_WORDS_PER_LANE];
-    for i in 0..NUM_WORDS_PER_LANE {
-        dsts[i] = if i == 0 { 0 } else { state.next_dst() };
-        sels[i] = state.rng.next();
-    }
-
     for (l, lane) in mix.iter_mut().enumerate() {
-        let offset = ((l ^ (r as usize)) % NUM_LANES) * NUM_WORDS_PER_LANE;
+        let offset = ((l ^ (r as usize)) & (NUM_LANES - 1)) * NUM_WORDS_PER_LANE;
         for i in 0..NUM_WORDS_PER_LANE {
-            random_merge(&mut lane[dsts[i]], item[offset + i], sels[i]);
+            random_merge(&mut lane[sched.dsts[i]], item[offset + i], sched.sels[i]);
         }
     }
 }
 
 fn hash_mix(context: &EpochContext, block_number: u32, seed: u64) -> [u8; 32] {
     let mut mix = init_mix(seed);
-    let state = MixRngState::new(u64::from(block_number / PERIOD_LENGTH));
+    let sched = ProgPowSchedule::build(MixRngState::new(u64::from(block_number / PERIOD_LENGTH)));
 
     for r in 0..NUM_ROUNDS {
-        round(context, r, &mut mix, state.clone());
+        round(context, r, &mut mix, &sched);
     }
 
     let mut lane_hash = [FNV_OFFSET_BASIS; NUM_LANES];
@@ -236,7 +269,7 @@ fn hash_mix(context: &EpochContext, block_number: u32, seed: u64) -> [u8; 32] {
 
     let mut mix_words = [FNV_OFFSET_BASIS; 8];
     for (l, &lh) in lane_hash.iter().enumerate() {
-        mix_words[l % 8] = fnv1a(mix_words[l % 8], lh);
+        mix_words[l & 7] = fnv1a(mix_words[l & 7], lh);
     }
 
     let mut out = [0u8; 32];

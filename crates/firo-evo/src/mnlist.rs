@@ -7,12 +7,14 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use firo_crypto::BLS_PUBLIC_KEY_SIZE;
-use firo_hashes::{BlockHash, MerkleRoot, PubkeyHash, Sha256dEngine, Txid, Uint256};
+use firo_hashes::{
+    BlockHash, MerkleRoot, PubkeyHash, Txid, Uint256, compute_merkle_root_exact, sha256d_64,
+};
+use firo_primitives::Transaction;
 use firo_primitives::encoding::{
     CompactSize, Decodable, Encodable, EncodeError, Read, Write, decode_bytes, decode_vec,
     encode_bytes, encode_vec, serialize_hash,
 };
-use firo_primitives::{Transaction, compute_merkle_root};
 
 use crate::error::EvoError;
 use crate::llmq::{FinalCommitment, LlmqType};
@@ -134,10 +136,10 @@ impl PartialMerkleTree {
             left
         };
 
-        let mut engine = Sha256dEngine::new();
-        engine.input(left.as_bytes());
-        engine.input(right.as_bytes());
-        Ok(Uint256::from(engine.finalize()))
+        let mut pair = [0u8; 64];
+        pair[..32].copy_from_slice(left.as_bytes());
+        pair[32..].copy_from_slice(right.as_bytes());
+        Ok(Uint256::from_bytes(sha256d_64(&pair)))
     }
 }
 
@@ -382,12 +384,26 @@ impl SimplifiedMnList {
 
     /// Computes the consensus `merkleRootMNList` matching `CSimplifiedMNList::CalcMerkleRoot`.
     pub fn calc_merkle_root(&self) -> (MerkleRoot, bool) {
-        let leaves: Vec<Txid> = self
-            .entries
-            .values()
-            .map(|e| Txid::from_bytes(e.calc_hash().to_bytes()))
-            .collect();
-        compute_merkle_root(&leaves)
+        compute_merkle_root_exact(self.entries.values().map(|e| e.calc_hash().to_bytes()))
+    }
+
+    /// Applies an [`MnListDiff`] in place without cloning the underlying masternode map.
+    ///
+    /// Follows the same `BlockHash::ZERO` genesis-bootstrap rule as [`Self::apply_diff`].
+    pub fn apply_diff_mut(&mut self, diff: &MnListDiff) -> Result<(), EvoError> {
+        if !self.block_hash.is_zero() && diff.base_block_hash != self.block_hash {
+            return Err(EvoError::InvalidMnList(
+                "MNListDiff base_block_hash does not match current list",
+            ));
+        }
+        self.block_hash = diff.block_hash;
+        for deleted in &diff.deleted_mns {
+            self.remove(deleted);
+        }
+        for entry in &diff.mn_list {
+            self.upsert(entry.clone());
+        }
+        Ok(())
     }
 
     /// Applies an [`MnListDiff`] to produce the updated [`SimplifiedMnList`] at `diff.block_hash`.
@@ -404,13 +420,7 @@ impl SimplifiedMnList {
             ));
         }
         let mut next = self.clone();
-        next.block_hash = diff.block_hash;
-        for deleted in &diff.deleted_mns {
-            next.remove(deleted);
-        }
-        for entry in &diff.mn_list {
-            next.upsert(entry.clone());
-        }
+        next.apply_diff_mut(diff)?;
         Ok(next)
     }
 }

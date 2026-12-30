@@ -22,10 +22,11 @@ extern crate std;
 
 pub mod ethash;
 pub mod firopow;
+pub mod keccakf1600;
 pub mod keccakf800;
 
 pub use ethash::{
-    EPOCH_LENGTH, EpochContext, FULL_DATASET_GROWTH, FULL_DATASET_INIT_SIZE,
+    EPOCH_LENGTH, EpochCache, EpochContext, FULL_DATASET_GROWTH, FULL_DATASET_INIT_SIZE,
     FULL_DATASET_ITEM_PARENTS, L1_CACHE_SIZE, LIGHT_CACHE_GROWTH, LIGHT_CACHE_INIT_SIZE,
     MAX_SUPPORTED_EPOCH, calculate_epoch_seed, clamped_epoch_number, epoch_number,
     full_dataset_num_items, light_cache_num_items,

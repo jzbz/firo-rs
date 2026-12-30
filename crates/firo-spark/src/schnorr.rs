@@ -7,7 +7,7 @@ use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
 use crate::error::SparkError;
-use crate::group::SparkPoint;
+use crate::group::{SparkPoint, UnifiedMsmAccum};
 use crate::scalar::SparkScalar;
 use crate::transcript::{LABEL_TRANSCRIPT_SCHNORR, Transcript};
 
@@ -168,6 +168,42 @@ impl Schnorr {
         }
 
         Ok(SparkPoint::multi_exp_vartime(&points, &scalars) == proof.a)
+    }
+
+    /// Accumulates a weighted Schnorr verification equation
+    /// `weight * (t*G - A + sum_i c^(i+1) * Y_i) == 0` into `accum`, folding the base
+    /// generator scalar into `g_acc`.
+    pub(crate) fn accumulate(
+        &self,
+        y_points: &[SparkPoint],
+        proof: &SchnorrProof,
+        weight: SparkScalar,
+        g_acc: &mut SparkScalar,
+        accum: &mut UnifiedMsmAccum,
+    ) -> Result<(), SparkError> {
+        for yp in y_points {
+            if yp.is_identity() {
+                return Err(SparkError::InvalidProof(
+                    "Schnorr statement contains identity",
+                ));
+            }
+        }
+
+        let c = self.challenge(y_points, proof.a);
+        *g_acc += weight * proof.t;
+        accum.push_point(proof.a, -weight);
+
+        let mut c_power = c;
+        for &yp in y_points {
+            if c_power.is_zero() {
+                return Err(SparkError::InvalidProof(
+                    "unexpected zero Schnorr challenge",
+                ));
+            }
+            accum.push_point(yp, weight * c_power);
+            c_power *= c;
+        }
+        Ok(())
     }
 }
 

@@ -42,6 +42,12 @@ use core::str::FromStr;
 use ripemd::Ripemd160;
 use sha2::{Digest, Sha256 as Sha2_256};
 
+pub mod merkle;
+pub mod sha256_x8;
+
+pub use merkle::{compute_merkle_root, compute_merkle_root_exact, compute_merkle_root_from_iter};
+pub use sha256_x8::{sha256_64, sha256d_64, sha256d_64_x8, sha256d_slices_x8};
+
 /// Error returned when parsing a hex-encoded hash digest or constructing one from a byte slice fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

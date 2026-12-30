@@ -234,8 +234,27 @@ impl FinalCommitment {
         {
             return Ok(false);
         }
-        Ok(self.verify_quorum_signature(scheme)?
-            && self.verify_members_signature(member_pubkeys, scheme)?)
+        let quorum_pk = BlsPublicKey::from_bytes(&self.quorum_public_key, scheme)?;
+        let quorum_sig = BlsSignature::from_bytes(&self.quorum_sig, scheme)?;
+        let members_sig = BlsSignature::from_bytes(&self.members_sig, scheme)?;
+        let signing_pks: Vec<BlsPublicKey> = member_pubkeys
+            .iter()
+            .zip(self.signers.0.iter())
+            .filter_map(|(&pk, &signed)| signed.then_some(pk))
+            .collect();
+        if signing_pks.is_empty() || signing_pks.iter().any(BlsPublicKey::is_identity) {
+            return Ok(false);
+        }
+        let agg_members_pk = BlsPublicKey::aggregate_secure_weighted(&signing_pks, scheme)?;
+        let hash = self.commitment_hash();
+        Ok(BlsSignature::verify_pair_same_msg(
+            &quorum_pk,
+            &quorum_sig,
+            &agg_members_pk,
+            &members_sig,
+            hash.as_bytes(),
+            scheme,
+        )?)
     }
 }
 

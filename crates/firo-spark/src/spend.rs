@@ -3,6 +3,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -12,6 +13,7 @@ use firo_primitives::encoding::{
     serialize,
 };
 use rand_core::CryptoRng;
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::bpplus::{BpPlusProof, BpPlusRef};
@@ -20,13 +22,12 @@ use crate::coin::{Coin, CoinType};
 use crate::decode_bounded_vec;
 use crate::error::SparkError;
 use crate::grootle::{GrootleProof, GrootleRef};
-use crate::group::SparkPoint;
+use crate::group::{MsmScratch, SparkPoint, UnifiedMsmAccum};
 use crate::hash::{SparkHash, hash_ser1, hash_val, hash_val1};
 use crate::keys::{FullViewKey, SparkAddress, SpendKey};
 use crate::params::{Params, PreparedParams};
 use crate::scalar::SparkScalar;
 use crate::schnorr::{Schnorr, SchnorrProof};
-use crate::transcript::Transcript;
 
 /// Maximum number of Spark output coins permitted in a V2 spend transaction (`MAX_SPARK_V2_OUTPUTS = 16`).
 pub const MAX_SPARK_V2_OUTPUTS: usize = 16;
@@ -166,9 +167,26 @@ impl SpendTransaction {
         block_hashes: BTreeMap<u64, Uint256>,
         rng: &mut impl CryptoRng,
     ) -> Result<Self, SparkError> {
+        #[cfg(feature = "std")]
+        if let Some(prepared) = PreparedParams::match_default_cached(params) {
+            return Self::prove_prepared(
+                prepared,
+                fvk,
+                spend_key,
+                inputs,
+                cover_set_data,
+                cover_sets,
+                fee,
+                vout,
+                outputs,
+                version,
+                extension_commitment,
+                block_hashes,
+                rng,
+            );
+        }
         Self::prove_inner(
             params,
-            None,
             None,
             fvk,
             spend_key,
@@ -205,8 +223,7 @@ impl SpendTransaction {
     ) -> Result<Self, SparkError> {
         Self::prove_inner(
             prepared.params(),
-            Some(prepared.bpplus_base_transcript()),
-            Some(prepared.grootle_base_transcript()),
+            Some(prepared),
             fvk,
             spend_key,
             inputs,
@@ -225,8 +242,7 @@ impl SpendTransaction {
     #[allow(clippy::too_many_arguments)]
     fn prove_inner(
         params: &Params,
-        cached_bp_tr: Option<&Transcript>,
-        cached_grootle_tr: Option<&Transcript>,
+        prepared: Option<&PreparedParams>,
         fvk: &FullViewKey,
         spend_key: &SpendKey,
         inputs: &[InputCoinData],
@@ -287,8 +303,8 @@ impl SpendTransaction {
             params.m_grootle,
         )?;
         let owned_grootle_tr;
-        let grootle_base_tr = if let Some(tr) = cached_grootle_tr {
-            tr
+        let grootle_base_tr = if let Some(p) = prepared {
+            p.grootle_base_transcript()
         } else {
             owned_grootle_tr = grootle.base_transcript();
             &owned_grootle_tr
@@ -356,8 +372,11 @@ impl SpendTransaction {
 
             for u in indices {
                 let inp = &inputs[u];
-                let gp = grootle.prove_with_base_tr(
+                let grootle_aff =
+                    prepared.map(|p| (p.h_aff(), p.g_grootle_aff(), p.h_grootle_aff()));
+                let gp = grootle.prove_with_prepared(
                     grootle_base_tr,
+                    grootle_aff,
                     inp.index,
                     input_ser1[u],
                     &s_vec,
@@ -407,11 +426,16 @@ impl SpendTransaction {
         }
 
         let bp = BpPlusRef::new(params.g, params.h, &params.g_range, &params.h_range, 64)?;
-        let range_proof = if let Some(bp_tr) = cached_bp_tr {
-            bp.prove_with_base_tr(bp_tr, &range_v, &range_r, &range_c, rng)?
+        let bp_aff = prepared.map(|p| (p.g_aff(), p.h_aff(), p.g_range_aff(), p.h_range_aff()));
+        let owned_bp_tr;
+        let bp_tr = if let Some(p) = prepared {
+            p.bpplus_base_transcript()
         } else {
-            bp.prove(&range_v, &range_r, &range_c, rng)?
+            owned_bp_tr = bp.base_transcript();
+            &owned_bp_tr
         };
+        let range_proof =
+            bp.prove_with_prepared(bp_tr, bp_aff, &range_v, &range_r, &range_c, rng)?;
 
         // Balance proof: sum(C1) - sum(out_coins.C) - (fee + vout)*G == witness * H
         let mut balance_stmt = SparkPoint::IDENTITY;
@@ -597,8 +621,9 @@ impl SpendTransaction {
         )
     }
 
-    /// Batch-verifies a slice of spend transactions (batching all Bulletproofs+
-    /// range proofs and grouping Grootle proofs by cover set ID).
+    /// Batch-verifies a slice of spend transactions in a single unified GLV-Pippenger
+    /// multi-scalar multiplication (folding Chaum V1/V2, balance Schnorr, Bulletproofs+,
+    /// and Grootle cover-set buckets together with full static generator deduplication).
     pub fn verify_batch(
         params: &Params,
         transactions: &[Self],
@@ -606,9 +631,18 @@ impl SpendTransaction {
         require_single_input: bool,
         rng: &mut impl CryptoRng,
     ) -> Result<bool, SparkError> {
+        #[cfg(feature = "std")]
+        if let Some(prepared) = PreparedParams::match_default_cached(params) {
+            return Self::verify_batch_prepared(
+                prepared,
+                transactions,
+                cover_sets,
+                require_single_input,
+                rng,
+            );
+        }
         Self::verify_batch_inner(
             params,
-            None,
             None,
             transactions,
             cover_sets,
@@ -618,7 +652,8 @@ impl SpendTransaction {
     }
 
     /// Batch-verifies a slice of spend transactions, reusing the pre-hashed Bulletproofs+
-    /// and Grootle generator transcripts cached in `prepared`.
+    /// and Grootle generator transcripts and pre-normalized affine generators cached in
+    /// `prepared`.
     pub fn verify_batch_prepared(
         prepared: &PreparedParams,
         transactions: &[Self],
@@ -628,8 +663,7 @@ impl SpendTransaction {
     ) -> Result<bool, SparkError> {
         Self::verify_batch_inner(
             prepared.params(),
-            Some(prepared.bpplus_base_transcript()),
-            Some(prepared.grootle_base_transcript()),
+            Some(prepared),
             transactions,
             cover_sets,
             require_single_input,
@@ -637,21 +671,281 @@ impl SpendTransaction {
         )
     }
 
+    /// Batch-verifies a slice of spend transactions and, if the unified batch fails,
+    /// performs `O(log B)` iterative binary-split blame attribution returning the sorted
+    /// indices of every invalid transaction.
+    ///
+    /// Returns `Ok(Vec::new())` when all transactions are valid.
+    pub fn verify_batch_with_blame(
+        params: &Params,
+        transactions: &[Self],
+        cover_sets: &BTreeMap<u64, Vec<Coin>>,
+        require_single_input: bool,
+        rng: &mut impl CryptoRng,
+    ) -> Result<Vec<usize>, SparkError> {
+        #[cfg(feature = "std")]
+        if let Some(prepared) = PreparedParams::match_default_cached(params) {
+            return Self::verify_batch_prepared_with_blame(
+                prepared,
+                transactions,
+                cover_sets,
+                require_single_input,
+                rng,
+            );
+        }
+        Self::verify_batch_with_blame_inner(
+            params,
+            None,
+            transactions,
+            cover_sets,
+            require_single_input,
+            rng,
+        )
+    }
+
+    /// [`Self::verify_batch_with_blame`] reusing precomputed transcripts and affine
+    /// generators from `prepared`.
+    pub fn verify_batch_prepared_with_blame(
+        prepared: &PreparedParams,
+        transactions: &[Self],
+        cover_sets: &BTreeMap<u64, Vec<Coin>>,
+        require_single_input: bool,
+        rng: &mut impl CryptoRng,
+    ) -> Result<Vec<usize>, SparkError> {
+        Self::verify_batch_with_blame_inner(
+            prepared.params(),
+            Some(prepared),
+            transactions,
+            cover_sets,
+            require_single_input,
+            rng,
+        )
+    }
+
+    fn verify_batch_with_blame_inner(
+        params: &Params,
+        prepared: Option<&PreparedParams>,
+        transactions: &[Self],
+        cover_sets: &BTreeMap<u64, Vec<Coin>>,
+        require_single_input: bool,
+        rng: &mut impl CryptoRng,
+    ) -> Result<Vec<usize>, SparkError> {
+        if transactions.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pre-extract `(S, C)` slices once across all referenced cover sets so binary-split
+        // blame attribution never re-extracts cover sets O(log B) times.
+        let max_set = params.max_cover_set_size();
+        let mut cover_pts: BTreeMap<u64, (Vec<SparkPoint>, Vec<SparkPoint>)> = BTreeMap::new();
+        for tx in transactions {
+            for &set_id in &tx.cover_set_ids {
+                if let alloc::collections::btree_map::Entry::Vacant(e) = cover_pts.entry(set_id) {
+                    let cs = cover_sets
+                        .get(&set_id)
+                        .ok_or(SparkError::InvalidTransaction("cover set missing"))?;
+                    if cs.len() > max_set {
+                        return Err(SparkError::InvalidTransaction("cover set exceeds maximum"));
+                    }
+                    let s_vec: Vec<SparkPoint> = cs.iter().map(|c| c.s).collect();
+                    let v_vec: Vec<SparkPoint> = cs.iter().map(|c| c.c).collect();
+                    e.insert((s_vec, v_vec));
+                }
+            }
+        }
+
+        let mut provider = |sid: u64| -> Result<(&[SparkPoint], &[SparkPoint]), SparkError> {
+            let (s, v) = cover_pts
+                .get(&sid)
+                .ok_or(SparkError::InvalidTransaction("cover set missing"))?;
+            Ok((s.as_slice(), v.as_slice()))
+        };
+
+        let mut msm_scratch = MsmScratch::with_capacity(512);
+        if Self::verify_batch_core(
+            params,
+            prepared,
+            transactions,
+            &mut provider,
+            require_single_input,
+            rng,
+            &mut msm_scratch,
+        )? {
+            return Ok(Vec::new());
+        }
+
+        let mut bad_indices = Vec::new();
+        let mut stack = Vec::new();
+        stack.push((0usize, transactions.len()));
+
+        while let Some((start, end)) = stack.pop() {
+            let len = end - start;
+            if len == 0 {
+                continue;
+            }
+            if len == 1 {
+                bad_indices.push(start);
+                continue;
+            }
+            let mid = start + len / 2;
+            let right_ok = Self::verify_batch_core(
+                params,
+                prepared,
+                &transactions[mid..end],
+                &mut provider,
+                require_single_input,
+                rng,
+                &mut msm_scratch,
+            )
+            .unwrap_or(false);
+            let left_ok = Self::verify_batch_core(
+                params,
+                prepared,
+                &transactions[start..mid],
+                &mut provider,
+                require_single_input,
+                rng,
+                &mut msm_scratch,
+            )
+            .unwrap_or(false);
+            if !right_ok {
+                stack.push((mid, end));
+            }
+            if !left_ok {
+                stack.push((start, mid));
+            }
+            if left_ok && right_ok {
+                // Both halves are individually valid: check singletons and cross-tx duplicate
+                // linking tags or output serials across the split boundary.
+                let mut seen_tags = alloc::collections::BTreeSet::new();
+                let mut seen_out_s = alloc::collections::BTreeSet::new();
+                for idx in start..end {
+                    let tx = &transactions[idx];
+                    let mut dup = false;
+                    SparkPoint::for_each_bytes_batch(&tx.tags, |b| {
+                        if !seen_tags.insert(*b) {
+                            dup = true;
+                        }
+                    });
+                    let out_s: Vec<SparkPoint> = tx.out_coins.iter().map(|c| c.s).collect();
+                    SparkPoint::for_each_bytes_batch(&out_s, |b| {
+                        if !seen_out_s.insert(*b) {
+                            dup = true;
+                        }
+                    });
+                    let single_ok = !dup
+                        && Self::verify_batch_core(
+                            params,
+                            prepared,
+                            &transactions[idx..=idx],
+                            &mut provider,
+                            require_single_input,
+                            rng,
+                            &mut msm_scratch,
+                        )
+                        .unwrap_or(false);
+                    if !single_ok {
+                        bad_indices.push(idx);
+                    }
+                }
+            }
+        }
+
+        bad_indices.sort_unstable();
+        bad_indices.dedup();
+        Ok(bad_indices)
+    }
+
     fn verify_batch_inner(
         params: &Params,
-        cached_bp_tr: Option<&Transcript>,
-        cached_grootle_tr: Option<&Transcript>,
+        prepared: Option<&PreparedParams>,
         transactions: &[Self],
         cover_sets: &BTreeMap<u64, Vec<Coin>>,
         require_single_input: bool,
         rng: &mut impl CryptoRng,
     ) -> Result<bool, SparkError> {
+        if transactions.is_empty() {
+            return Ok(true);
+        }
         let max_set = params.max_cover_set_size();
+        let mut cover_pts: BTreeMap<u64, (Vec<SparkPoint>, Vec<SparkPoint>)> = BTreeMap::new();
+        for tx in transactions {
+            for &set_id in &tx.cover_set_ids {
+                if let alloc::collections::btree_map::Entry::Vacant(e) = cover_pts.entry(set_id) {
+                    let cs = cover_sets
+                        .get(&set_id)
+                        .ok_or(SparkError::InvalidTransaction("cover set missing"))?;
+                    if cs.len() > max_set {
+                        return Err(SparkError::InvalidTransaction("cover set exceeds maximum"));
+                    }
+                    let s_vec: Vec<SparkPoint> = cs.iter().map(|c| c.s).collect();
+                    let v_vec: Vec<SparkPoint> = cs.iter().map(|c| c.c).collect();
+                    e.insert((s_vec, v_vec));
+                }
+            }
+        }
+
+        let mut provider = |sid: u64| -> Result<(&[SparkPoint], &[SparkPoint]), SparkError> {
+            let (s, v) = cover_pts
+                .get(&sid)
+                .ok_or(SparkError::InvalidTransaction("cover set missing"))?;
+            Ok((s.as_slice(), v.as_slice()))
+        };
+        let mut msm_scratch = MsmScratch::with_capacity(512);
+        Self::verify_batch_core(
+            params,
+            prepared,
+            transactions,
+            &mut provider,
+            require_single_input,
+            rng,
+            &mut msm_scratch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_batch_core<'a, F>(
+        params: &Params,
+        prepared: Option<&PreparedParams>,
+        transactions: &[Self],
+        cover_provider: &mut F,
+        require_single_input: bool,
+        rng: &mut impl CryptoRng,
+        msm_scratch: &mut MsmScratch,
+    ) -> Result<bool, SparkError>
+    where
+        F: FnMut(u64) -> Result<(&'a [SparkPoint], &'a [SparkPoint]), SparkError>,
+    {
+        if transactions.is_empty() {
+            return Ok(true);
+        }
+
+        let bp = BpPlusRef::new(params.g, params.h, &params.g_range, &params.h_range, 64)?;
+        let grootle = GrootleRef::new(
+            params.h,
+            &params.g_grootle,
+            &params.h_grootle,
+            params.n_grootle,
+            params.m_grootle,
+        )?;
+
         let mut range_c_owned: Vec<Vec<SparkPoint>> = Vec::with_capacity(transactions.len());
         let mut range_proofs: Vec<&BpPlusProof> = Vec::with_capacity(transactions.len());
         let mut grootle_buckets: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
-        let mut seen_tags = alloc::collections::BTreeSet::new();
-        let mut seen_out_s = alloc::collections::BTreeSet::new();
+        let mut all_tags: Vec<SparkPoint> = Vec::with_capacity(transactions.len());
+        let mut all_out_s: Vec<SparkPoint> = Vec::with_capacity(transactions.len() * 2);
+        let mut tx_mus: Vec<SparkScalar> = Vec::with_capacity(transactions.len());
+        let mut tx_fee_plus_vout: Vec<u64> = Vec::with_capacity(transactions.len());
+
+        // Transcript-bound batch randomizer seed: binds 256 bits of caller CSPRNG entropy
+        // together with every transaction's `mu` and Chaum proof so even deterministic RNGs
+        // cannot be exploited for cross-proof cancellation.
+        let mut rng_seed = [0u8; 32];
+        rng.fill_bytes(&mut rng_seed);
+        let mut seed_hasher = Sha256::new();
+        seed_hasher.update(b"FIRO_SPARK_UNIFIED_BATCH_V1");
+        seed_hasher.update(rng_seed);
+        seed_hasher.update((transactions.len() as u64).to_le_bytes());
 
         for (tx_idx, tx) in transactions.iter().enumerate() {
             let w = tx.cover_set_ids.len();
@@ -669,13 +963,11 @@ impl SpendTransaction {
                 return Ok(false);
             }
             for coin in &tx.out_coins {
-                if coin.coin_type != CoinType::Spend
-                    || coin.s.is_identity()
-                    || coin.k.is_identity()
-                    || !seen_out_s.insert(coin.s.to_bytes())
+                if coin.coin_type != CoinType::Spend || coin.s.is_identity() || coin.k.is_identity()
                 {
                     return Ok(false);
                 }
+                all_out_s.push(coin.s);
             }
             let Some(fee_plus_vout) = tx.fee.checked_add(tx.vout) else {
                 return Ok(false);
@@ -696,10 +988,11 @@ impl SpendTransaction {
                     "bad spend transaction semantics",
                 ));
             }
-            for tag in &tx.tags {
-                if tag.is_identity() || !seen_tags.insert(tag.to_bytes()) {
+            for &tag in &tx.tags {
+                if tag.is_identity() {
                     return Ok(false);
                 }
+                all_tags.push(tag);
             }
 
             range_c_owned.push(tx.out_coins.iter().map(|c| c.c).collect());
@@ -719,9 +1012,56 @@ impl SpendTransaction {
                 &tx.range_proof,
             );
             let mu = Self::hash_bind(&inner, &tx.out_coins, fee_plus_vout);
+            tx_mus.push(mu);
+            tx_fee_plus_vout.push(fee_plus_vout);
 
-            let chaum = Chaum::new(params.f, params.g, params.h, params.u);
-            let chaum_ok = match tx.version {
+            seed_hasher.update([tx.version as u8]);
+            seed_hasher.update(mu.to_bytes());
+            seed_hasher.update(tx.fee.to_le_bytes());
+            seed_hasher.update(tx.vout.to_le_bytes());
+            seed_hasher.update(tx.extension_commitment.to_bytes());
+            match tx.version {
+                SpendTransactionVersion::V1 => {
+                    seed_hasher.update(tx.chaum_proof_v1.t2.to_bytes());
+                    seed_hasher.update(tx.chaum_proof_v1.t3.to_bytes());
+                    for s in &tx.chaum_proof_v1.t1 {
+                        seed_hasher.update(s.to_bytes());
+                    }
+                }
+                SpendTransactionVersion::V2 => {
+                    for s in &tx.chaum_proof_v2.t1 {
+                        seed_hasher.update(s.to_bytes());
+                    }
+                    for s in &tx.chaum_proof_v2.t2 {
+                        seed_hasher.update(s.to_bytes());
+                    }
+                    for s in &tx.chaum_proof_v2.t3 {
+                        seed_hasher.update(s.to_bytes());
+                    }
+                }
+            }
+        }
+
+        // Duplicate linking tag and output serial checks (avoiding per-point inversions for 1..=2 items).
+        if has_duplicate_points(&all_tags) || has_duplicate_points(&all_out_s) {
+            return Ok(false);
+        }
+
+        let effective_seed: [u8; 32] = seed_hasher.finalize().into();
+        let mut weights = BatchWeightGen::new(effective_seed);
+
+        let mut accum = UnifiedMsmAccum::with_capacity(512, 512);
+        // Fixed global generators `[F, G, H, U]` deduplicated across Chaum, Schnorr, BP+, Grootle.
+        let mut fixed_acc = [SparkScalar::ZERO; 4];
+
+        let chaum = Chaum::new(params.f, params.g, params.h, params.u);
+        let schnorr = Schnorr::new(params.h);
+
+        for (tx_idx, tx) in transactions.iter().enumerate() {
+            let mu = tx_mus[tx_idx];
+            let fee_plus_vout = tx_fee_plus_vout[tx_idx];
+
+            match tx.version {
                 SpendTransactionVersion::V2 => {
                     let ctx = Self::build_chaum_v2_context(
                         &tx.out_coins,
@@ -731,21 +1071,36 @@ impl SpendTransaction {
                         &tx.cover_set_ids,
                         &tx.set_id_block_hash,
                     );
-                    chaum.verify_v2(mu, &ctx, &tx.s1, &tx.tags, &tx.chaum_proof_v2)
-                }
-                SpendTransactionVersion::V1 => {
-                    if require_single_input {
-                        chaum.verify_single_input(mu, &tx.s1, &tx.tags, &tx.chaum_proof_v1)?
-                    } else {
-                        chaum.verify_v1(mu, &tx.s1, &tx.tags, &tx.chaum_proof_v1, rng)?
+                    if !chaum.accumulate_v2(
+                        mu,
+                        &ctx,
+                        &tx.s1,
+                        &tx.tags,
+                        &tx.chaum_proof_v2,
+                        || weights.next_scalar(*b"c2"),
+                        &mut fixed_acc,
+                        &mut accum,
+                    ) {
+                        return Ok(false);
                     }
                 }
-            };
-            if !chaum_ok {
-                return Ok(false);
+                SpendTransactionVersion::V1 => {
+                    let w1 = weights.next_scalar(*b"c1");
+                    let w2 = weights.next_scalar(*b"c1");
+                    chaum.accumulate_v1(
+                        mu,
+                        &tx.s1,
+                        &tx.tags,
+                        &tx.chaum_proof_v1,
+                        w1,
+                        w2,
+                        &mut fixed_acc,
+                        &mut accum,
+                    )?;
+                }
             }
 
-            // Balance proof
+            // Balance proof: sum(C1) - sum(out_coins.C) - (fee + vout)*G == witness * H
             let mut balance_stmt = SparkPoint::IDENTITY;
             for &c1_pt in &tx.c1 {
                 balance_stmt += c1_pt;
@@ -753,52 +1108,60 @@ impl SpendTransaction {
             for coin in &tx.out_coins {
                 balance_stmt += -coin.c;
             }
-            balance_stmt += -(params.g * SparkScalar::from_u64(fee_plus_vout));
+            balance_stmt += -params.g.mul_vartime(SparkScalar::from_u64(fee_plus_vout));
 
-            let schnorr = Schnorr::new(params.h);
-            if !schnorr.verify_single(balance_stmt, &tx.balance_proof)? {
-                return Ok(false);
-            }
+            let w_bal = weights.next_scalar(*b"bl");
+            schnorr.accumulate(
+                &[balance_stmt],
+                &tx.balance_proof,
+                w_bal,
+                &mut fixed_acc[2],
+                &mut accum,
+            )?;
         }
 
-        // Batch verify all Bulletproofs+ range proofs.
-        let bp = BpPlusRef::new(params.g, params.h, &params.g_range, &params.h_range, 64)?;
+        // Accumulate all Bulletproofs+ range proofs into the same MSM.
         let range_c_refs: Vec<&[SparkPoint]> = range_c_owned.iter().map(Vec::as_slice).collect();
-        if !bp.verify_batch_with_base_tr(cached_bp_tr, &range_c_refs, &range_proofs, rng) {
+        let bp_aff = prepared.map(|p| (p.g_range_aff(), p.h_range_aff()));
+        let mut bp_g = SparkScalar::ZERO;
+        let mut bp_h = SparkScalar::ZERO;
+        if !bp.accumulate_batch(
+            prepared.map(PreparedParams::bpplus_base_transcript),
+            bp_aff,
+            &range_c_refs,
+            &range_proofs,
+            || weights.next_scalar(*b"bp"),
+            &mut bp_g,
+            &mut bp_h,
+            &mut accum,
+        ) {
             return Ok(false);
         }
+        fixed_acc[1] += bp_g;
+        fixed_acc[2] += bp_h;
 
-        // Batch verify Grootle proofs grouped by cover_set_id.
-        let grootle = GrootleRef::new(
-            params.h,
-            &params.g_grootle,
-            &params.h_grootle,
-            params.n_grootle,
-            params.m_grootle,
-        )?;
+        // Accumulate all Grootle cover-set buckets into the same MSM, deduplicating
+        // `G_grootle` and `H_grootle` across every bucket in the batch!
         let owned_grootle_tr;
-        let grootle_base_tr = if let Some(tr) = cached_grootle_tr {
-            tr
+        let grootle_base_tr = if let Some(p) = prepared {
+            p.grootle_base_transcript()
         } else {
             owned_grootle_tr = grootle.base_transcript();
             &owned_grootle_tr
         };
-        for (set_id, indices) in grootle_buckets {
-            let cover_set = cover_sets
-                .get(&set_id)
-                .ok_or(SparkError::InvalidTransaction("cover set missing"))?;
-            if cover_set.len() > max_set {
-                return Err(SparkError::InvalidTransaction("cover set exceeds maximum"));
-            }
+        let nm_grootle = params.n_grootle * params.m_grootle;
+        let mut grootle_gi_scalars = vec![SparkScalar::ZERO; nm_grootle];
+        let mut grootle_hi_scalars = vec![SparkScalar::ZERO; nm_grootle];
 
-            let s_vec: Vec<SparkPoint> = cover_set.iter().map(|c| c.s).collect();
-            let v_vec: Vec<SparkPoint> = cover_set.iter().map(|c| c.c).collect();
+        for (set_id, indices) in grootle_buckets {
+            let (s_vec, v_vec) = cover_provider(set_id)?;
 
             let mut s1_batch = Vec::with_capacity(indices.len());
             let mut v1_batch = Vec::with_capacity(indices.len());
             let mut roots: Vec<&[u8]> = Vec::with_capacity(indices.len());
             let mut sizes = Vec::with_capacity(indices.len());
             let mut proofs: Vec<&GrootleProof> = Vec::with_capacity(indices.len());
+            let mut item_weights = Vec::with_capacity(indices.len());
 
             for (tx_idx, u) in indices {
                 let tx = &transactions[tx_idx];
@@ -815,24 +1178,54 @@ impl SpendTransaction {
                 roots.push(rep.as_slice());
                 sizes.push(size);
                 proofs.push(&tx.grootle_proofs[u]);
+                item_weights.push((weights.next_scalar(*b"g1"), weights.next_scalar(*b"g2")));
             }
 
-            if !grootle.verify_batch_with_base_tr(
+            let bind_weight = weights.next_scalar(*b"gb");
+            if !grootle.accumulate_bucket(
                 Some(grootle_base_tr),
-                &s_vec,
+                s_vec,
                 &s1_batch,
-                &v_vec,
+                v_vec,
                 &v1_batch,
                 &roots,
                 &sizes,
                 &proofs,
-                rng,
+                bind_weight,
+                &item_weights,
+                &mut fixed_acc[2],
+                &mut grootle_gi_scalars,
+                &mut grootle_hi_scalars,
+                &mut accum,
             ) {
                 return Ok(false);
             }
         }
 
-        Ok(true)
+        // Emit deduplicated Grootle generators and global `[F, G, H, U]` generators once.
+        if let Some(p) = prepared {
+            let g_grootle_aff = p.g_grootle_aff();
+            let h_grootle_aff = p.h_grootle_aff();
+            for i in 0..nm_grootle {
+                accum.push_affine(g_grootle_aff[i], grootle_gi_scalars[i]);
+                accum.push_affine(h_grootle_aff[i], grootle_hi_scalars[i]);
+            }
+            accum.push_affine(p.f_aff(), fixed_acc[0]);
+            accum.push_affine(p.g_aff(), fixed_acc[1]);
+            accum.push_affine(p.h_aff(), fixed_acc[2]);
+            accum.push_affine(p.u_aff(), fixed_acc[3]);
+        } else {
+            for i in 0..nm_grootle {
+                accum.push_point(params.g_grootle[i], grootle_gi_scalars[i]);
+                accum.push_point(params.h_grootle[i], grootle_hi_scalars[i]);
+            }
+            accum.push_point(params.f, fixed_acc[0]);
+            accum.push_point(params.g, fixed_acc[1]);
+            accum.push_point(params.h, fixed_acc[2]);
+            accum.push_point(params.u, fixed_acc[3]);
+        }
+
+        Ok(accum.finish(msm_scratch).is_identity())
     }
 
     /// Consensus-encodes this spend transaction payload (V1 or V2 wire layout).
@@ -1140,6 +1533,51 @@ impl SpendTransaction {
             balance_proof,
             range_proof,
         })
+    }
+}
+
+struct BatchWeightGen {
+    seed: [u8; 32],
+    counter: u64,
+}
+
+impl BatchWeightGen {
+    #[inline]
+    const fn new(seed: [u8; 32]) -> Self {
+        Self { seed, counter: 0 }
+    }
+
+    #[inline]
+    fn next_scalar(&mut self, domain: [u8; 2]) -> SparkScalar {
+        loop {
+            let mut h = Sha256::new();
+            h.update(self.seed);
+            h.update(domain);
+            h.update(self.counter.to_le_bytes());
+            self.counter = self.counter.wrapping_add(1);
+            let digest: [u8; 32] = h.finalize().into();
+            let s = SparkScalar::from_bytes_mod_order(&digest);
+            if !s.is_zero() {
+                return s;
+            }
+        }
+    }
+}
+
+fn has_duplicate_points(points: &[SparkPoint]) -> bool {
+    match points.len() {
+        0 | 1 => false,
+        2 => points[0] == points[1],
+        _ => {
+            let mut seen = alloc::collections::BTreeSet::new();
+            let mut dup = false;
+            SparkPoint::for_each_bytes_batch(points, |bytes| {
+                if !seen.insert(*bytes) {
+                    dup = true;
+                }
+            });
+            dup
+        }
     }
 }
 
@@ -1463,12 +1901,66 @@ mod tests {
                 .unwrap()
         );
 
-        let mut huge_vout = dec_v2;
+        let mut huge_vout = dec_v2.clone();
         huge_vout.vout = firo_primitives::MAX_MONEY + 1;
         assert!(
             !huge_vout
                 .verify(&params, &cover_sets, true, &mut UnwrapErr(SysRng))
                 .unwrap()
+        );
+
+        // Unified verify_batch_with_blame: valid batch -> empty; tampered or duplicate -> exact culprits.
+        assert_eq!(
+            SpendTransaction::verify_batch_with_blame(
+                &params,
+                &[dec_v1.clone(), dec_v2.clone()],
+                &cover_sets,
+                true,
+                &mut UnwrapErr(SysRng)
+            )
+            .unwrap(),
+            Vec::<usize>::new()
+        );
+
+        let mut bad_grootle = dec_v2.clone();
+        bad_grootle.grootle_proofs[0].z += SparkScalar::ONE;
+        assert_eq!(
+            SpendTransaction::verify_batch_with_blame(
+                &params,
+                &[dec_v1.clone(), bad_grootle],
+                &cover_sets,
+                true,
+                &mut UnwrapErr(SysRng)
+            )
+            .unwrap(),
+            vec![1]
+        );
+
+        let mut bad_chaum = dec_v2.clone();
+        bad_chaum.chaum_proof_v2.t1[0] += SparkScalar::ONE;
+        assert_eq!(
+            SpendTransaction::verify_batch_with_blame(
+                &params,
+                &[bad_chaum, dec_v1.clone()],
+                &cover_sets,
+                true,
+                &mut UnwrapErr(SysRng)
+            )
+            .unwrap(),
+            vec![0]
+        );
+
+        // Duplicate linking tag across valid txs blames index 1.
+        assert_eq!(
+            SpendTransaction::verify_batch_with_blame(
+                &params,
+                &[dec_v1.clone(), dec_v1],
+                &cover_sets,
+                true,
+                &mut UnwrapErr(SysRng)
+            )
+            .unwrap(),
+            vec![1]
         );
     }
 }

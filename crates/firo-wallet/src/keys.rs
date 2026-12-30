@@ -9,6 +9,8 @@
 //!
 //! Where `<coin_type>` is `136` on Mainnet and `1` on Testnet/Devnet/Regtest.
 
+use std::sync::Arc;
+
 use firo_crypto::bip32::{ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedPubKey};
 use firo_crypto::keys::{PublicKey, SecretKey};
 use firo_crypto::mnemonic::Mnemonic;
@@ -52,6 +54,50 @@ pub const fn bip44_coin_type(network: Network) -> u32 {
     }
 }
 
+/// Shared handle to Spark [`PreparedParams`], avoiding cloning 2,131 generators and
+/// transcripts when creating, cloning, or exporting view keyrings.
+#[derive(Debug, Clone)]
+enum SparkParamsRef {
+    /// Process-wide lazily initialized default mainnet/testnet parameters.
+    Default,
+    /// Caller-supplied custom parameters (e.g., [`Params::test_params`]).
+    Custom(Arc<PreparedParams>),
+}
+
+impl SparkParamsRef {
+    #[inline]
+    fn prepared(&self) -> &PreparedParams {
+        match self {
+            Self::Default => PreparedParams::default_cached(),
+            Self::Custom(p) => p.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn params(&self) -> &Params {
+        self.prepared().params()
+    }
+}
+
+/// Shared handle to Spark [`Params`] for watch-only [`ViewKeyring`]s.
+#[derive(Debug, Clone)]
+enum ViewSparkParamsRef {
+    Default,
+    Prepared(Arc<PreparedParams>),
+    Custom(Arc<Params>),
+}
+
+impl ViewSparkParamsRef {
+    #[inline]
+    fn params(&self) -> &Params {
+        match self {
+            Self::Default => PreparedParams::default_cached().params(),
+            Self::Prepared(p) => p.params(),
+            Self::Custom(p) => p.as_ref(),
+        }
+    }
+}
+
 /// Unified transparent + Spark HD keyring derived from a single BIP39 mnemonic or master seed.
 #[derive(Debug, Clone)]
 pub struct WalletKeyring {
@@ -60,7 +106,7 @@ pub struct WalletKeyring {
     spark_spend_key: SpendKey,
     spark_fvk: FullViewKey,
     spark_ivk: IncomingViewKey,
-    spark_prepared: PreparedParams,
+    spark_prepared: SparkParamsRef,
 }
 
 impl WalletKeyring {
@@ -72,10 +118,10 @@ impl WalletKeyring {
         network: Network,
     ) -> Result<Self, WalletError> {
         let mut seed = mnemonic.to_seed(passphrase);
-        let res = Self::from_seed_with_params(
+        let res = Self::from_seed_inner(
             &seed,
             network,
-            Params::default_params(),
+            SparkParamsRef::Default,
             DEFAULT_SPARK_NCOUNT,
         );
         seed.zeroize();
@@ -84,12 +130,7 @@ impl WalletKeyring {
 
     /// Derives a complete Firo keyring from a raw BIP32 master seed using default Spark parameters.
     pub fn from_seed(seed: &[u8], network: Network) -> Result<Self, WalletError> {
-        Self::from_seed_with_params(
-            seed,
-            network,
-            Params::default_params(),
-            DEFAULT_SPARK_NCOUNT,
-        )
+        Self::from_seed_inner(seed, network, SparkParamsRef::Default, DEFAULT_SPARK_NCOUNT)
     }
 
     /// Derives a keyring from `seed` with custom Spark [`Params`] (e.g. [`Params::test_params`]
@@ -98,6 +139,16 @@ impl WalletKeyring {
         seed: &[u8],
         network: Network,
         spark_params: Params,
+        spark_ncount: u32,
+    ) -> Result<Self, WalletError> {
+        let spark_prepared = SparkParamsRef::Custom(Arc::new(PreparedParams::new(spark_params)?));
+        Self::from_seed_inner(seed, network, spark_prepared, spark_ncount)
+    }
+
+    fn from_seed_inner(
+        seed: &[u8],
+        network: Network,
+        spark_prepared: SparkParamsRef,
         spark_ncount: u32,
     ) -> Result<Self, WalletError> {
         let master = ExtendedPrivKey::from_seed(seed, network)?;
@@ -130,7 +181,6 @@ impl WalletKeyring {
         r_hash.zeroize();
 
         let spark_spend_key = SpendKey::from_r(r)?;
-        let spark_prepared = PreparedParams::new(spark_params)?;
         let spark_fvk = FullViewKey::from_spend_key(&spark_spend_key, spark_prepared.params());
         let spark_ivk = IncomingViewKey::from_full_view_key(&spark_fvk);
 
@@ -190,7 +240,23 @@ impl WalletKeyring {
     /// Returns the precomputed [`PreparedParams`] bound to this keyring.
     #[inline]
     pub fn spark_prepared_params(&self) -> &PreparedParams {
-        &self.spark_prepared
+        self.spark_prepared.prepared()
+    }
+
+    /// Derives the depth-4 BIP44 transparent branch extended private key
+    /// (`m/44'/<coin_type>'/0'/<change>`) for memoized multi-input signing.
+    pub(crate) fn derive_transparent_branch_xprv(
+        &self,
+        change: bool,
+    ) -> Result<ExtendedPrivKey, WalletError> {
+        let chain = if change {
+            BIP44_INTERNAL_CHAIN
+        } else {
+            BIP44_EXTERNAL_CHAIN
+        };
+        Ok(self
+            .account_xprv
+            .derive_child(ChildNumber::normal(chain)?)?)
     }
 
     /// Derives the transparent keypair and P2PKH address at `m/44'/<coin_type>'/0'/<change>/<index>`.
@@ -199,14 +265,8 @@ impl WalletKeyring {
         change: bool,
         index: u32,
     ) -> Result<(SecretKey, PublicKey, TransparentAddress), WalletError> {
-        let chain = if change {
-            BIP44_INTERNAL_CHAIN
-        } else {
-            BIP44_EXTERNAL_CHAIN
-        };
         let child = self
-            .account_xprv
-            .derive_child(ChildNumber::normal(chain)?)?
+            .derive_transparent_branch_xprv(change)?
             .derive_child(ChildNumber::normal(index)?)?;
         let sk = child.secret_key().clone();
         let pk = sk.public_key();
@@ -266,6 +326,13 @@ impl WalletKeyring {
         Ok(address.encode(self.network))
     }
 
+    fn view_spark_params(&self) -> ViewSparkParamsRef {
+        match &self.spark_prepared {
+            SparkParamsRef::Default => ViewSparkParamsRef::Default,
+            SparkParamsRef::Custom(p) => ViewSparkParamsRef::Prepared(Arc::clone(p)),
+        }
+    }
+
     /// Exports a full-view watch-only [`ViewKeyring`] containing the depth-4 transparent
     /// external/internal `xpub`s (`.../0` and `.../1`) and Spark [`FullViewKey`].
     ///
@@ -282,7 +349,7 @@ impl WalletKeyring {
                 .expect("valid BIP44 internal chain xpub"),
             spark_fvk: Some(self.spark_fvk.clone()),
             spark_ivk: self.spark_ivk.clone(),
-            spark_params: self.spark_prepared.params().clone(),
+            spark_params: self.view_spark_params(),
         }
     }
 
@@ -299,7 +366,7 @@ impl WalletKeyring {
                 .expect("valid BIP44 internal chain xpub"),
             spark_fvk: None,
             spark_ivk: self.spark_ivk.clone(),
-            spark_params: self.spark_prepared.params().clone(),
+            spark_params: self.view_spark_params(),
         }
     }
 }
@@ -314,7 +381,7 @@ pub struct ViewKeyring {
     internal_xpub: ExtendedPubKey,
     spark_fvk: Option<FullViewKey>,
     spark_ivk: IncomingViewKey,
-    spark_params: Params,
+    spark_params: ViewSparkParamsRef,
 }
 
 impl ViewKeyring {
@@ -328,13 +395,16 @@ impl ViewKeyring {
         internal_xpub: ExtendedPubKey,
         spark_fvk: FullViewKey,
     ) -> Result<Self, WalletError> {
-        Self::from_full_view_key_with_params(
+        Self::validate_chain_xpubs(network, &external_xpub, &internal_xpub)?;
+        let spark_ivk = IncomingViewKey::from_full_view_key(&spark_fvk);
+        Ok(Self {
             network,
             external_xpub,
             internal_xpub,
-            spark_fvk,
-            Params::default_params(),
-        )
+            spark_fvk: Some(spark_fvk),
+            spark_ivk,
+            spark_params: ViewSparkParamsRef::Default,
+        })
     }
 
     fn validate_chain_xpubs(
@@ -390,7 +460,7 @@ impl ViewKeyring {
             internal_xpub,
             spark_fvk: Some(spark_fvk),
             spark_ivk,
-            spark_params,
+            spark_params: ViewSparkParamsRef::Custom(Arc::new(spark_params)),
         })
     }
 
@@ -404,13 +474,15 @@ impl ViewKeyring {
         internal_xpub: ExtendedPubKey,
         spark_ivk: IncomingViewKey,
     ) -> Result<Self, WalletError> {
-        Self::from_incoming_view_key_with_params(
+        Self::validate_chain_xpubs(network, &external_xpub, &internal_xpub)?;
+        Ok(Self {
             network,
             external_xpub,
             internal_xpub,
+            spark_fvk: None,
             spark_ivk,
-            Params::default_params(),
-        )
+            spark_params: ViewSparkParamsRef::Default,
+        })
     }
 
     /// Creates an incoming-only watch-only keyring with explicit Spark [`Params`].
@@ -428,7 +500,7 @@ impl ViewKeyring {
             internal_xpub,
             spark_fvk: None,
             spark_ivk,
-            spark_params,
+            spark_params: ViewSparkParamsRef::Custom(Arc::new(spark_params)),
         })
     }
 
@@ -453,7 +525,7 @@ impl ViewKeyring {
     /// Returns the Spark parameter set bound to this view keyring.
     #[inline]
     pub fn spark_params(&self) -> &Params {
-        &self.spark_params
+        self.spark_params.params()
     }
 
     /// Returns the Spark [`FullViewKey`] if this is a full-view keyring, or `None` if incoming-only.
@@ -506,7 +578,7 @@ impl ViewKeyring {
         Ok(SparkAddress::from_incoming_view_key(
             &self.spark_ivk,
             diversifier,
-            &self.spark_params,
+            self.spark_params.params(),
         ))
     }
 

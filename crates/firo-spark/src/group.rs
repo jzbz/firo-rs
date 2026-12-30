@@ -12,15 +12,414 @@ use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write};
 use k256::elliptic_curve::ff::PrimeField;
 use k256::elliptic_curve::hazmat::FieldArithmetic;
-use k256::elliptic_curve::ops::LinearCombination;
+use k256::elliptic_curve::ops::{LinearCombination, MulVartime};
 use k256::elliptic_curve::point::AffineCoordinates;
 use k256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
-use k256::elliptic_curve::subtle::{Choice, ConditionallySelectable};
-use k256::elliptic_curve::{BatchNormalize, Group};
+use k256::elliptic_curve::{BatchNormalize, CurveAffine, Group};
 use k256::{AffinePoint, ProjectivePoint, Sec1Point, Secp256k1};
 use zeroize::Zeroize;
 
 type FieldElement = <Secp256k1 as FieldArithmetic>::FieldElement;
+
+/// secp256k1 GLV endomorphism beta (`beta^3 = 1 mod p`, `phi(x, y) = (beta * x, y)`).
+const ENDOMORPHISM_BETA_BE: [u8; 32] = [
+    0x7a, 0xe9, 0x6a, 0x2b, 0x65, 0x7c, 0x07, 0x10, 0x6e, 0x64, 0x47, 0x9e, 0xac, 0x34, 0x34, 0xe9,
+    0x9c, 0xf0, 0x49, 0x75, 0x12, 0xf5, 0x89, 0x95, 0xc1, 0x39, 0x6c, 0x28, 0x71, 0x95, 0x01, 0xee,
+];
+
+/// Reusable scratchpad for GLV-accelerated signed-digit Pippenger MSM.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct MsmScratch {
+    buckets: Vec<ProjectivePoint>,
+    populated: Vec<bool>,
+    half_scalars: Vec<u128>,
+    half_points: Vec<AffinePoint>,
+    carries: Vec<u8>,
+}
+
+impl MsmScratch {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            populated: Vec::new(),
+            half_scalars: Vec::new(),
+            half_points: Vec::new(),
+            carries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_capacity(max_terms: usize) -> Self {
+        let half_cap = max_terms.saturating_mul(2);
+        let w = optimal_glv_window(half_cap);
+        let num_buckets = 1usize << (w - 1);
+        Self {
+            buckets: Vec::with_capacity(num_buckets),
+            populated: Vec::with_capacity(num_buckets),
+            half_scalars: Vec::with_capacity(half_cap),
+            half_points: Vec::with_capacity(half_cap),
+            carries: Vec::with_capacity(half_cap),
+        }
+    }
+}
+
+/// Accumulator for unified multi-proof MSM verification that avoids re-normalizing
+/// pre-normalized affine generators while batch-normalizing dynamic proof points once.
+pub(crate) struct UnifiedMsmAccum {
+    affine_pts: Vec<AffinePoint>,
+    affine_scs: Vec<SparkScalar>,
+    proj_pts: Vec<ProjectivePoint>,
+    proj_scs: Vec<SparkScalar>,
+    unit_acc: ProjectivePoint,
+}
+
+impl UnifiedMsmAccum {
+    pub(crate) fn with_capacity(affine_cap: usize, proj_cap: usize) -> Self {
+        Self {
+            affine_pts: Vec::with_capacity(affine_cap),
+            affine_scs: Vec::with_capacity(affine_cap),
+            proj_pts: Vec::with_capacity(proj_cap),
+            proj_scs: Vec::with_capacity(proj_cap),
+            unit_acc: ProjectivePoint::IDENTITY,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_affine(&mut self, pt: AffinePoint, sc: SparkScalar) {
+        if sc.is_zero() || bool::from(pt.is_identity()) {
+            return;
+        }
+        if sc == SparkScalar::ONE {
+            self.unit_acc += &pt;
+        } else if sc == -SparkScalar::ONE {
+            self.unit_acc += &(-pt);
+        } else {
+            self.affine_pts.push(pt);
+            self.affine_scs.push(sc);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_point(&mut self, pt: SparkPoint, sc: SparkScalar) {
+        if sc.is_zero() || pt.is_identity() {
+            return;
+        }
+        if sc == SparkScalar::ONE {
+            self.unit_acc += pt.0;
+        } else if sc == -SparkScalar::ONE {
+            self.unit_acc -= pt.0;
+        } else {
+            self.proj_pts.push(pt.0);
+            self.proj_scs.push(sc);
+        }
+    }
+
+    pub(crate) fn finish(mut self, scratch: &mut MsmScratch) -> SparkPoint {
+        let total_active = self.affine_pts.len() + self.proj_pts.len();
+        if total_active == 0 {
+            return SparkPoint(self.unit_acc);
+        }
+        if total_active < 24 {
+            let mut acc = self.unit_acc;
+            if !self.proj_pts.is_empty() {
+                acc += small_lincomb_vartime(&self.proj_pts, &self.proj_scs);
+            }
+            if !self.affine_pts.is_empty() {
+                let mut proj_from_aff = Vec::with_capacity(self.affine_pts.len());
+                for pt in &self.affine_pts {
+                    proj_from_aff.push(ProjectivePoint::from(*pt));
+                }
+                acc += small_lincomb_vartime(&proj_from_aff, &self.affine_scs);
+            }
+            return SparkPoint(acc);
+        }
+
+        if !self.proj_pts.is_empty() {
+            self.affine_pts.reserve(self.proj_pts.len());
+            batch_normalize_proj_into(&self.proj_pts, &mut self.affine_pts);
+            self.affine_scs.extend_from_slice(&self.proj_scs);
+            drop(self.proj_pts);
+            drop(self.proj_scs);
+        }
+
+        let msm = msm_affine_glv_inner(&self.affine_pts, &self.affine_scs, scratch, false);
+        SparkPoint(msm + self.unit_acc)
+    }
+}
+
+/// Optimal signed-digit Pippenger window width `w` in `4..=13` for `n_half` 128-bit GLV
+/// half-terms under k256 complete projective/mixed addition costs (`ceil(129 / w) * (n + 2^w)`).
+#[inline]
+const fn optimal_glv_window(n_half: usize) -> usize {
+    if n_half < 44 {
+        4
+    } else if n_half < 144 {
+        5
+    } else if n_half < 342 {
+        6
+    } else if n_half < 960 {
+        7
+    } else if n_half < 1_664 {
+        8
+    } else if n_half < 2_816 {
+        9
+    } else if n_half < 11_264 {
+        10
+    } else if n_half < 24_576 {
+        11
+    } else if n_half < 40_960 {
+        12
+    } else {
+        13
+    }
+}
+
+/// Computes the secp256k1 GLV endomorphism `phi(x, y) = (beta * x, y)` in affine form.
+#[inline]
+fn affine_endomorphism(p: &AffinePoint) -> AffinePoint {
+    let beta = Option::<FieldElement>::from(FieldElement::from_repr(ENDOMORPHISM_BETA_BE.into()))
+        .expect("valid beta constant");
+    let x = Option::<FieldElement>::from(FieldElement::from_repr(p.x())).expect("valid affine x");
+    let x_beta = x * beta;
+    Option::<AffinePoint>::from(AffinePoint::from_coordinates(&x_beta.to_repr(), &p.y()))
+        .expect("endomorphism of valid point lies on curve")
+}
+
+/// Batch-normalizes a slice of non-identity projective points in 64-point stack chunks
+/// using Montgomery's trick (compatible with `no_std` without `k256/alloc`).
+pub(crate) fn batch_normalize_proj_into(points: &[ProjectivePoint], out: &mut Vec<AffinePoint>) {
+    for chunk in points.chunks(64) {
+        if chunk.len() == 64 {
+            let arr: [ProjectivePoint; 64] = chunk.try_into().unwrap();
+            out.extend_from_slice(&ProjectivePoint::batch_normalize_vartime(&arr));
+        } else {
+            let mut arr = [ProjectivePoint::GENERATOR; 64];
+            arr[..chunk.len()].copy_from_slice(chunk);
+            let norm = ProjectivePoint::batch_normalize_vartime(&arr);
+            out.extend_from_slice(&norm[..chunk.len()]);
+        }
+    }
+}
+
+fn small_lincomb_vartime(pts: &[ProjectivePoint], scs: &[SparkScalar]) -> ProjectivePoint {
+    let mut acc = ProjectivePoint::IDENTITY;
+    let mut i = 0usize;
+    let m = pts.len();
+    while i + 8 <= m {
+        acc += ProjectivePoint::lincomb_vartime(&[
+            (pts[i], scs[i].0),
+            (pts[i + 1], scs[i + 1].0),
+            (pts[i + 2], scs[i + 2].0),
+            (pts[i + 3], scs[i + 3].0),
+            (pts[i + 4], scs[i + 4].0),
+            (pts[i + 5], scs[i + 5].0),
+            (pts[i + 6], scs[i + 6].0),
+            (pts[i + 7], scs[i + 7].0),
+        ]);
+        i += 8;
+    }
+    if i + 4 <= m {
+        acc += ProjectivePoint::lincomb_vartime(&[
+            (pts[i], scs[i].0),
+            (pts[i + 1], scs[i + 1].0),
+            (pts[i + 2], scs[i + 2].0),
+            (pts[i + 3], scs[i + 3].0),
+        ]);
+        i += 4;
+    }
+    if i + 2 <= m {
+        acc += ProjectivePoint::lincomb_vartime(&[(pts[i], scs[i].0), (pts[i + 1], scs[i + 1].0)]);
+        i += 2;
+    }
+    if i < m {
+        acc += pts[i].mul_vartime(scs[i].0);
+    }
+    acc
+}
+
+fn small_lincomb_ct(pts: &[ProjectivePoint], scs: &[SparkScalar]) -> ProjectivePoint {
+    let mut acc = ProjectivePoint::IDENTITY;
+    let mut i = 0usize;
+    let m = pts.len();
+    while i + 4 <= m {
+        acc += ProjectivePoint::lincomb(&[
+            (pts[i], scs[i].0),
+            (pts[i + 1], scs[i + 1].0),
+            (pts[i + 2], scs[i + 2].0),
+            (pts[i + 3], scs[i + 3].0),
+        ]);
+        i += 4;
+    }
+    if i + 2 <= m {
+        acc += ProjectivePoint::lincomb(&[(pts[i], scs[i].0), (pts[i + 1], scs[i + 1].0)]);
+        i += 2;
+    }
+    if i < m {
+        acc += pts[i] * scs[i].0;
+    }
+    acc
+}
+
+/// Core GLV-accelerated signed-digit Pippenger MSM over pre-normalized `AffinePoint`s
+/// with bottom-up carry-only window scanning (zero `num_windows * m` digit table allocation).
+fn msm_affine_glv_inner(
+    affine_pts: &[AffinePoint],
+    active_scs: &[SparkScalar],
+    scratch: &mut MsmScratch,
+    zeroize_scalars: bool,
+) -> ProjectivePoint {
+    debug_assert_eq!(affine_pts.len(), active_scs.len());
+    scratch.half_scalars.clear();
+    scratch.half_points.clear();
+    scratch
+        .half_scalars
+        .reserve(affine_pts.len().saturating_mul(2));
+    scratch
+        .half_points
+        .reserve(affine_pts.len().saturating_mul(2));
+
+    for (pt, sc) in affine_pts.iter().zip(active_scs.iter()) {
+        if sc.is_zero() || bool::from(pt.is_identity()) {
+            continue;
+        }
+        let ((k1, neg1), (k2, neg2)) = sc.split_lambda_signed();
+        if k1 != 0 {
+            let p1 = if neg1 { -(*pt) } else { *pt };
+            scratch.half_scalars.push(k1);
+            scratch.half_points.push(p1);
+        }
+        if k2 != 0 {
+            let phi = affine_endomorphism(pt);
+            let p2 = if neg2 { -phi } else { phi };
+            scratch.half_scalars.push(k2);
+            scratch.half_points.push(p2);
+        }
+    }
+
+    let n_half = scratch.half_scalars.len();
+    if n_half == 0 {
+        return ProjectivePoint::IDENTITY;
+    }
+
+    let w = optimal_glv_window(n_half);
+    // Treating each < 2^128 half-scalar as 129 bits with bit 128 == 0 guarantees that
+    // the top signed digit fits in [0..=2^(w-1)] with carry_out == 0.
+    let num_windows = 129usize.div_ceil(w);
+    let num_buckets = 1usize << (w - 1);
+    let mask = (1u128 << w) - 1;
+    let half_radix = 1u32 << (w - 1);
+    let radix = 1i32 << w;
+
+    debug_assert!(num_windows <= 33);
+    let mut window_sums = [ProjectivePoint::IDENTITY; 33];
+    let mut window_nonempty = [false; 33];
+
+    scratch.carries.clear();
+    scratch.carries.resize(n_half, 0u8);
+    if scratch.buckets.len() < num_buckets {
+        scratch
+            .buckets
+            .resize(num_buckets, ProjectivePoint::IDENTITY);
+        scratch.populated.resize(num_buckets, false);
+    }
+
+    for win_idx in 0..num_windows {
+        let bit_shift = win_idx * w;
+        for i in 0..n_half {
+            let raw = if bit_shift < 128 {
+                ((scratch.half_scalars[i] >> bit_shift) & mask) as u32
+            } else {
+                0
+            };
+            let val = raw + u32::from(scratch.carries[i]);
+            let digit: i32 = if val > half_radix {
+                scratch.carries[i] = 1;
+                (val as i32) - radix
+            } else {
+                scratch.carries[i] = 0;
+                val as i32
+            };
+
+            if digit > 0 {
+                let idx = (digit - 1) as usize;
+                let pt = &scratch.half_points[i];
+                if scratch.populated[idx] {
+                    scratch.buckets[idx] += pt;
+                } else {
+                    scratch.buckets[idx] = ProjectivePoint::from(*pt);
+                    scratch.populated[idx] = true;
+                }
+            } else if digit < 0 {
+                let idx = ((-digit) - 1) as usize;
+                let neg_pt = -scratch.half_points[i];
+                if scratch.populated[idx] {
+                    scratch.buckets[idx] += &neg_pt;
+                } else {
+                    scratch.buckets[idx] = ProjectivePoint::from(neg_pt);
+                    scratch.populated[idx] = true;
+                }
+            }
+        }
+
+        let mut running = ProjectivePoint::IDENTITY;
+        let mut window_sum = ProjectivePoint::IDENTITY;
+        let mut running_started = false;
+        let mut sum_started = false;
+        for idx in (0..num_buckets).rev() {
+            if scratch.populated[idx] {
+                scratch.populated[idx] = false;
+                if running_started {
+                    running += scratch.buckets[idx];
+                } else {
+                    running = scratch.buckets[idx];
+                    running_started = true;
+                }
+            }
+            if running_started {
+                if sum_started {
+                    window_sum += running;
+                } else {
+                    window_sum = running;
+                    sum_started = true;
+                }
+            }
+        }
+        if sum_started {
+            window_sums[win_idx] = window_sum;
+            window_nonempty[win_idx] = true;
+        }
+    }
+
+    debug_assert!(
+        scratch.carries.iter().all(|&c| c == 0),
+        "signed-digit carry must vanish after ceil(129 / w) windows"
+    );
+
+    if zeroize_scalars {
+        scratch.half_scalars.zeroize();
+        scratch.carries.zeroize();
+    }
+
+    let mut total = ProjectivePoint::IDENTITY;
+    let mut total_started = false;
+    for win_idx in (0..num_windows).rev() {
+        if total_started {
+            for _ in 0..w {
+                total.double_in_place();
+            }
+        }
+        if window_nonempty[win_idx] {
+            if total_started {
+                total += window_sums[win_idx];
+            } else {
+                total = window_sums[win_idx];
+                total_started = true;
+            }
+        }
+    }
+
+    total
+}
 
 use crate::error::SparkError;
 use crate::scalar::SparkScalar;
@@ -218,14 +617,51 @@ impl SparkPoint {
             .map_err(|_| EncodeError::InvalidData("non-canonical Spark group element"))
     }
 
-    /// Constant-time selection: returns `if_true` when `choice` is `true`, else `if_false`.
+    /// Serializes a pre-normalized [`AffinePoint`] to Firo Core's 34-byte format.
     #[inline]
-    pub(crate) fn select_ct(if_false: Self, if_true: Self, choice: bool) -> Self {
-        Self(ProjectivePoint::conditional_select(
-            &if_false.0,
-            &if_true.0,
-            Choice::from(u8::from(choice)),
-        ))
+    pub(crate) fn affine_to_bytes(affine: &AffinePoint) -> [u8; GROUP_ELEMENT_LEN] {
+        let mut out = [0u8; GROUP_ELEMENT_LEN];
+        if bool::from(affine.is_identity()) {
+            out[33] = 1;
+        } else {
+            out[0..32].copy_from_slice(&affine.x());
+            out[32] = u8::from(bool::from(affine.y_is_odd()));
+        }
+        out
+    }
+
+    /// Batch-normalizes a slice of [`SparkPoint`]s to [`AffinePoint`]s using 64-point
+    /// Montgomery chunks, preserving identity points.
+    pub(crate) fn batch_to_affine_vartime(points: &[Self]) -> Vec<AffinePoint> {
+        const CHUNK: usize = 64;
+        let mut out = Vec::with_capacity(points.len());
+        for chunk in points.chunks(CHUNK) {
+            let mut proj = [ProjectivePoint::GENERATOR; CHUNK];
+            let mut is_id = [false; CHUNK];
+            for (i, p) in chunk.iter().enumerate() {
+                if p.is_identity() {
+                    is_id[i] = true;
+                } else {
+                    proj[i] = p.0;
+                }
+            }
+            let affines = ProjectivePoint::batch_normalize_vartime(&proj);
+            for i in 0..chunk.len() {
+                out.push(if is_id[i] {
+                    AffinePoint::IDENTITY
+                } else {
+                    affines[i]
+                });
+            }
+        }
+        out
+    }
+
+    /// Variable-time scalar multiplication (`k * self`) using k256's GLV + wNAF-5
+    /// (for public scalars such as Fiat-Shamir challenges or public mint values).
+    #[inline]
+    pub(crate) fn mul_vartime(self, rhs: SparkScalar) -> Self {
+        Self(self.0.mul_vartime(rhs.0))
     }
 
     /// Computes `s1 * p1 + s2 * p2` using k256's GLV-accelerated variable-time linear combination
@@ -252,6 +688,72 @@ impl SparkPoint {
     /// and batch weights).
     pub fn multi_exp_vartime(points: &[Self], scalars: &[SparkScalar]) -> Self {
         Self::multi_exp_inner(points, scalars, false)
+    }
+
+    /// Computes a multi-scalar multiplication over pre-normalized [`AffinePoint`]s,
+    /// reusing `scratch` to avoid repeated heap allocations.
+    pub(crate) fn multi_exp_affine_with_scratch(
+        points: &[AffinePoint],
+        scalars: &[SparkScalar],
+        scratch: &mut MsmScratch,
+        zeroize_scalars: bool,
+    ) -> Self {
+        assert_eq!(
+            points.len(),
+            scalars.len(),
+            "multi_exp points and scalars length mismatch"
+        );
+        let n = points.len();
+        if n == 0 {
+            return Self::IDENTITY;
+        }
+
+        let neg_one = -SparkScalar::ONE;
+        let mut unit_acc = ProjectivePoint::IDENTITY;
+        let mut active_pts: Vec<AffinePoint> = Vec::with_capacity(n);
+        let mut active_scs: Vec<SparkScalar> = Vec::with_capacity(n);
+
+        for (&p, &s) in points.iter().zip(scalars.iter()) {
+            if s.is_zero() || bool::from(p.is_identity()) {
+                continue;
+            }
+            if s == SparkScalar::ONE {
+                unit_acc += &p;
+            } else if s == neg_one {
+                unit_acc += &(-p);
+            } else {
+                active_pts.push(p);
+                active_scs.push(s);
+            }
+        }
+
+        let m = active_pts.len();
+        if m == 0 {
+            return Self(unit_acc);
+        }
+        if m < 24 {
+            let proj_pts: Vec<ProjectivePoint> =
+                active_pts.into_iter().map(ProjectivePoint::from).collect();
+            let sum = if zeroize_scalars {
+                small_lincomb_ct(&proj_pts, &active_scs)
+            } else {
+                small_lincomb_vartime(&proj_pts, &active_scs)
+            };
+            if zeroize_scalars {
+                for s in &mut active_scs {
+                    s.zeroize();
+                }
+            }
+            return Self(unit_acc + sum);
+        }
+
+        let total = msm_affine_glv_inner(&active_pts, &active_scs, scratch, zeroize_scalars);
+        if zeroize_scalars {
+            for s in &mut active_scs {
+                s.zeroize();
+            }
+        }
+        Self(total + unit_acc)
     }
 
     fn multi_exp_inner(points: &[Self], scalars: &[SparkScalar], zeroize_scalars: bool) -> Self {
@@ -289,171 +791,30 @@ impl SparkPoint {
             return Self(unit_acc);
         }
         if m < 24 {
-            let mut acc = unit_acc;
-            for (p, s) in active_pts.iter().zip(active_scs.iter()) {
-                acc += *p * s.0;
-            }
+            let sum = if zeroize_scalars {
+                small_lincomb_ct(&active_pts, &active_scs)
+            } else {
+                small_lincomb_vartime(&active_pts, &active_scs)
+            };
             if zeroize_scalars {
                 for s in &mut active_scs {
                     s.zeroize();
                 }
             }
-            return Self(acc);
+            return Self(unit_acc + sum);
         }
 
-        // Batch-normalize active points in 64-point stack chunks using Montgomery's trick
-        // (compatible with no_std/k256 without alloc feature) so bucket accumulation uses
-        // fast mixed projective+affine additions.
         let mut affine_pts: Vec<AffinePoint> = Vec::with_capacity(m);
-        for chunk in active_pts.chunks(64) {
-            if chunk.len() == 64 {
-                let arr: [ProjectivePoint; 64] = chunk.try_into().unwrap();
-                affine_pts.extend_from_slice(&ProjectivePoint::batch_normalize_vartime(&arr));
-            } else {
-                let mut arr = [ProjectivePoint::GENERATOR; 64];
-                arr[..chunk.len()].copy_from_slice(chunk);
-                let norm = ProjectivePoint::batch_normalize_vartime(&arr);
-                affine_pts.extend_from_slice(&norm[..chunk.len()]);
-            }
-        }
+        batch_normalize_proj_into(&active_pts, &mut affine_pts);
         drop(active_pts);
 
-        // Signed-digit (Booth) Pippenger bucketed MSM over 256-bit scalars.
-        // Using `num_windows = (256 / c) + 1` ensures the top window has at least
-        // one zero bit above bit 255, so the final carry after recoding is always 0.
-        let window_bits: usize = if m >= 2048 {
-            11
-        } else if m >= 512 {
-            9
-        } else if m >= 128 {
-            7
-        } else if m >= 48 {
-            6
-        } else {
-            5
-        };
-        let half = 1usize << (window_bits - 1);
-        let radix = 1usize << window_bits;
-        let mask = radix - 1;
-        let num_buckets = half;
-        let num_windows = (256 / window_bits) + 1;
-
-        // Precompute signed window digits in window-major order `[w * m + i]` for
-        // sequential cache access during bucket accumulation.
-        let mut digits = alloc::vec![0i16; num_windows * m];
-        for (i, s) in active_scs.iter().enumerate() {
-            let mut sb = s.to_bytes();
-            let mut limbs = [
-                u64::from_be_bytes(sb[24..32].try_into().unwrap()),
-                u64::from_be_bytes(sb[16..24].try_into().unwrap()),
-                u64::from_be_bytes(sb[8..16].try_into().unwrap()),
-                u64::from_be_bytes(sb[0..8].try_into().unwrap()),
-            ];
-            if zeroize_scalars {
-                sb.zeroize();
-            }
-
-            let mut carry = 0usize;
-            for w in 0..num_windows {
-                let bit_start = w * window_bits;
-                let raw = if bit_start >= 256 {
-                    0
-                } else {
-                    let word = bit_start >> 6;
-                    let bit = bit_start & 63;
-                    let lo = (limbs[word] >> bit) as usize;
-                    let combined = if bit + window_bits > 64 && word + 1 < 4 {
-                        lo | ((limbs[word + 1] << (64 - bit)) as usize)
-                    } else {
-                        lo
-                    };
-                    combined & mask
-                };
-                let val = raw + carry;
-                if val > half {
-                    digits[w * m + i] = (val as isize - radix as isize) as i16;
-                    carry = 1;
-                } else {
-                    digits[w * m + i] = val as i16;
-                    carry = 0;
-                }
-            }
-            if zeroize_scalars {
-                limbs.zeroize();
-            }
-            debug_assert_eq!(carry, 0);
-        }
+        let mut scratch = MsmScratch::with_capacity(m);
+        let total = msm_affine_glv_inner(&affine_pts, &active_scs, &mut scratch, zeroize_scalars);
         if zeroize_scalars {
             for s in &mut active_scs {
                 s.zeroize();
             }
         }
-
-        let mut buckets = alloc::vec![ProjectivePoint::IDENTITY; num_buckets];
-        let mut populated = alloc::vec![false; num_buckets];
-        let mut total = ProjectivePoint::IDENTITY;
-        let mut total_started = false;
-
-        for w in (0..num_windows).rev() {
-            if total_started {
-                for _ in 0..window_bits {
-                    total = total.double();
-                }
-            }
-
-            let window_digits = &digits[w * m..(w + 1) * m];
-            for (pt, &digit) in affine_pts.iter().zip(window_digits.iter()) {
-                if digit > 0 {
-                    let idx = (digit as usize) - 1;
-                    if populated[idx] {
-                        buckets[idx] += pt;
-                    } else {
-                        buckets[idx] = ProjectivePoint::from(*pt);
-                        populated[idx] = true;
-                    }
-                } else if digit < 0 {
-                    let idx = ((-digit) as usize) - 1;
-                    let neg_pt = -(*pt);
-                    if populated[idx] {
-                        buckets[idx] += &neg_pt;
-                    } else {
-                        buckets[idx] = ProjectivePoint::from(neg_pt);
-                        populated[idx] = true;
-                    }
-                }
-            }
-
-            let mut running = ProjectivePoint::IDENTITY;
-            let mut window_sum = ProjectivePoint::IDENTITY;
-            let mut running_started = false;
-            for idx in (0..num_buckets).rev() {
-                if populated[idx] {
-                    populated[idx] = false;
-                    if running_started {
-                        running += buckets[idx];
-                    } else {
-                        running = buckets[idx];
-                        running_started = true;
-                    }
-                }
-                if running_started {
-                    window_sum += running;
-                }
-            }
-            if running_started {
-                if total_started {
-                    total += window_sum;
-                } else {
-                    total = window_sum;
-                    total_started = true;
-                }
-            }
-        }
-
-        if zeroize_scalars {
-            digits.zeroize();
-        }
-
         Self(total + unit_acc)
     }
 }
@@ -583,7 +944,7 @@ mod tests {
         assert_eq!(idx, batch_pts.len());
 
         // Test edge scalars (0, +1, -1, n-1 with top bit set) and larger window tiers.
-        for count in [1usize, 24, 60, 150] {
+        for count in [1usize, 15, 24, 60, 150] {
             let mut pts = Vec::with_capacity(count);
             let mut scs = Vec::with_capacity(count);
             let mut exp = SparkPoint::IDENTITY;
@@ -604,6 +965,27 @@ mod tests {
             }
             assert_eq!(SparkPoint::multi_exp(&pts, &scs), exp);
             assert_eq!(SparkPoint::multi_exp_vartime(&pts, &scs), exp);
+
+            // Also verify UnifiedMsmAccum mixing pre-normalized affine and projective terms.
+            let aff = SparkPoint::batch_to_affine_vartime(&pts);
+            let mut accum = UnifiedMsmAccum::with_capacity(count / 2 + 1, count / 2 + 1);
+            for i in 0..count {
+                if i % 2 == 0 {
+                    accum.push_affine(aff[i], scs[i]);
+                } else {
+                    accum.push_point(pts[i], scs[i]);
+                }
+            }
+            let mut scratch = MsmScratch::new();
+            assert_eq!(accum.finish(&mut scratch), exp);
         }
+
+        // Verify affine_endomorphism matches k256 ProjectivePoint::endomorphism().
+        let p = g * SparkScalar::from_u64(12_345_678);
+        let p_aff = p.0.to_affine();
+        assert_eq!(
+            ProjectivePoint::from(affine_endomorphism(&p_aff)),
+            p.0.endomorphism()
+        );
     }
 }

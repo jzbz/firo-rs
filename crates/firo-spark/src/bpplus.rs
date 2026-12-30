@@ -5,12 +5,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, encode_vec};
+use k256::AffinePoint;
+use k256::elliptic_curve::subtle::{Choice, ConditionallySelectable};
 use rand_core::CryptoRng;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::decode_bounded_vec;
 use crate::error::SparkError;
-use crate::group::SparkPoint;
+use crate::group::{MsmScratch, SparkPoint, UnifiedMsmAccum};
 use crate::scalar::SparkScalar;
 use crate::transcript::{LABEL_TRANSCRIPT_BPPLUS, Transcript};
 
@@ -229,6 +231,18 @@ impl BpPlusRef<'_> {
         unpadded_c: &[SparkPoint],
         rng: &mut impl CryptoRng,
     ) -> Result<BpPlusProof, SparkError> {
+        self.prove_with_prepared(base_tr, None, unpadded_v, unpadded_r, unpadded_c, rng)
+    }
+
+    pub(crate) fn prove_with_prepared(
+        &self,
+        base_tr: &Transcript,
+        affine_gens: Option<(AffinePoint, AffinePoint, &[AffinePoint], &[AffinePoint])>,
+        unpadded_v: &[SparkScalar],
+        unpadded_r: &[SparkScalar],
+        unpadded_c: &[SparkPoint],
+        rng: &mut impl CryptoRng,
+    ) -> Result<BpPlusProof, SparkError> {
         let unpadded_m = unpadded_c.len();
         if unpadded_m == 0 || unpadded_v.len() != unpadded_m || unpadded_r.len() != unpadded_m {
             return Err(SparkError::InvalidProof("bad BPPlus statement sizes"));
@@ -265,6 +279,19 @@ impl BpPlusRef<'_> {
             }
         }
 
+        let (g_aff, h_aff, mut gi1_aff, mut hi1_aff) =
+            if let Some((ga, ha, gi_a, hi_a)) = affine_gens {
+                (ga, ha, gi_a[..nm].to_vec(), hi_a[..nm].to_vec())
+            } else {
+                let gh = SparkPoint::batch_to_affine_vartime(&[self.g, self.h]);
+                (
+                    gh[0],
+                    gh[1],
+                    SparkPoint::batch_to_affine_vartime(&self.gi[..nm]),
+                    SparkPoint::batch_to_affine_vartime(&self.hi[..nm]),
+                )
+            };
+
         let mut a_l = Zeroizing::new(Vec::with_capacity(nm));
         let mut a_r = Zeroizing::new(Vec::with_capacity(nm));
         let alpha = Zeroizing::new(SparkScalar::random(rng));
@@ -283,14 +310,19 @@ impl BpPlusRef<'_> {
                 a_r.push(s - SparkScalar::ONE);
                 // When bit == 1: a_l = 1, a_r = 0 -> +gi[bit_idx].
                 // When bit == 0: a_l = 0, a_r = -1 -> -hi[bit_idx].
-                proof_a += SparkPoint::select_ct(-self.hi[bit_idx], self.gi[bit_idx], bit);
+                let selected = AffinePoint::conditional_select(
+                    &(-hi1_aff[bit_idx]),
+                    &gi1_aff[bit_idx],
+                    Choice::from(u8::from(bit)),
+                );
+                proof_a.0 += &selected;
                 bit_idx += 1;
             }
         }
         tr.add_point("A", &proof_a);
 
         let y = tr.challenge("y");
-        let y_inv = y.invert().ok_or(SparkError::InvalidScalar)?;
+        let y_inv = y.invert_vartime().ok_or(SparkError::InvalidScalar)?;
         let z = tr.challenge("z");
         let z_sq = z.square();
 
@@ -346,10 +378,11 @@ impl BpPlusRef<'_> {
         let mut proof_l = Vec::with_capacity(rounds);
         let mut proof_r = Vec::with_capacity(rounds);
 
-        let mut l_pts = Vec::with_capacity(nm + 2);
+        let mut l_pts: Vec<AffinePoint> = Vec::with_capacity(nm + 2);
         let mut l_scs = Zeroizing::new(Vec::with_capacity(nm + 2));
-        let mut r_pts = Vec::with_capacity(nm + 2);
+        let mut r_pts: Vec<AffinePoint> = Vec::with_capacity(nm + 2);
         let mut r_scs = Zeroizing::new(Vec::with_capacity(nm + 2));
+        let mut msm_scratch = MsmScratch::with_capacity(nm + 2);
 
         while n1 > 1 {
             n1 /= 2;
@@ -375,35 +408,37 @@ impl BpPlusRef<'_> {
             r_scs.clear();
 
             for i in 0..n1 {
-                l_pts.push(gi1[i + n1]);
+                l_pts.push(gi1_aff[i + n1]);
                 l_scs.push(a1[i] * y_n1_inv);
-                l_pts.push(hi1[i]);
+                l_pts.push(hi1_aff[i]);
                 l_scs.push(b1[i + n1]);
 
-                r_pts.push(gi1[i]);
+                r_pts.push(gi1_aff[i]);
                 r_scs.push(a1[i + n1] * y_n1);
-                r_pts.push(hi1[i + n1]);
+                r_pts.push(hi1_aff[i + n1]);
                 r_scs.push(b1[i]);
             }
-            l_pts.push(self.g);
+            l_pts.push(g_aff);
             l_scs.push(c_l);
-            l_pts.push(self.h);
+            l_pts.push(h_aff);
             l_scs.push(d_l);
 
-            r_pts.push(self.g);
+            r_pts.push(g_aff);
             r_scs.push(c_r);
-            r_pts.push(self.h);
+            r_pts.push(h_aff);
             r_scs.push(d_r);
 
-            let l_pt = SparkPoint::multi_exp(&l_pts, &l_scs);
-            let r_pt = SparkPoint::multi_exp(&r_pts, &r_scs);
+            let l_pt =
+                SparkPoint::multi_exp_affine_with_scratch(&l_pts, &l_scs, &mut msm_scratch, true);
+            let r_pt =
+                SparkPoint::multi_exp_affine_with_scratch(&r_pts, &r_scs, &mut msm_scratch, true);
             proof_l.push(l_pt);
             proof_r.push(r_pt);
 
             tr.add_point("L", &l_pt);
             tr.add_point("R", &r_pt);
             let e = tr.challenge("e");
-            let e_inv = e.invert().ok_or(SparkError::InvalidScalar)?;
+            let e_inv = e.invert_vartime().ok_or(SparkError::InvalidScalar)?;
             let e_y_n1_inv = e * y_n1_inv;
             let y_n1_e_inv = y_n1 * e_inv;
 
@@ -417,6 +452,11 @@ impl BpPlusRef<'_> {
             hi1.truncate(n1);
             a1.truncate(n1);
             b1.truncate(n1);
+
+            if n1 > 1 {
+                gi1_aff = SparkPoint::batch_to_affine_vartime(&gi1);
+                hi1_aff = SparkPoint::batch_to_affine_vartime(&hi1);
+            }
 
             *alpha1 = d_l * e.square() + *alpha1 + d_r * e_inv.square();
             d_l.zeroize();
@@ -476,10 +516,51 @@ impl BpPlusRef<'_> {
         if proofs.is_empty() {
             return true;
         }
+        let mut g_acc = SparkScalar::ZERO;
+        let mut h_acc = SparkScalar::ZERO;
+        let mut accum = UnifiedMsmAccum::with_capacity(0, 256);
+        if !self.accumulate_batch(
+            cached_base_tr,
+            None,
+            unpadded_c_batch,
+            proofs,
+            || SparkScalar::random(rng),
+            &mut g_acc,
+            &mut h_acc,
+            &mut accum,
+        ) {
+            return false;
+        }
+        accum.push_point(self.g, g_acc);
+        accum.push_point(self.h, h_acc);
+        let mut scratch = MsmScratch::new();
+        accum.finish(&mut scratch).is_identity()
+    }
+
+    /// Accumulates a batch of Bulletproofs+ range proofs into a shared [`UnifiedMsmAccum`],
+    /// deduplicating `Gi`/`Hi` range generators across all proofs and folding `G`/`H`
+    /// contributions into `g_acc`/`h_acc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_batch(
+        &self,
+        cached_base_tr: Option<&Transcript>,
+        affine_gens: Option<(&[AffinePoint], &[AffinePoint])>,
+        unpadded_c_batch: &[&[SparkPoint]],
+        proofs: &[&BpPlusProof],
+        mut next_weight: impl FnMut() -> SparkScalar,
+        g_acc: &mut SparkScalar,
+        h_acc: &mut SparkScalar,
+        accum: &mut UnifiedMsmAccum,
+    ) -> bool {
+        if unpadded_c_batch.len() != proofs.len() {
+            return false;
+        }
+        if proofs.is_empty() {
+            return true;
+        }
 
         let n = self.bit_len;
         let mut max_m = 0usize;
-        let mut final_size = 0usize;
 
         for (c_slice, proof) in unpadded_c_batch.iter().zip(proofs.iter()) {
             let unpadded_m = c_slice.len();
@@ -498,24 +579,14 @@ impl BpPlusRef<'_> {
             if proof.r.len() != rounds || floor_log2(n * m) != rounds {
                 return false;
             }
-            final_size += 3 + m + 2 * rounds;
         }
-        final_size += 2 + 2 * max_m * n;
-        if max_m * n > self.gi.len() {
+        let max_nm = max_m * n;
+        if max_nm > self.gi.len() {
             return false;
         }
 
-        let mut points = Vec::with_capacity(final_size);
-        let mut scalars = Vec::with_capacity(final_size);
-        let mut g_scalar = SparkScalar::ZERO;
-        let mut h_scalar = SparkScalar::ZERO;
-
-        for i in 0..(max_m * n) {
-            points.push(self.gi[i]);
-            scalars.push(SparkScalar::ZERO);
-            points.push(self.hi[i]);
-            scalars.push(SparkScalar::ZERO);
-        }
+        let mut gi_scalars = vec![SparkScalar::ZERO; max_nm];
+        let mut hi_scalars = vec![SparkScalar::ZERO; max_nm];
 
         // Reuse cached generator prefix transcript if provided, or hash once for this batch.
         let owned_base_tr;
@@ -529,7 +600,7 @@ impl BpPlusRef<'_> {
         for (c_slice, &proof) in unpadded_c_batch.iter().zip(proofs.iter()) {
             let unpadded_m = c_slice.len();
             let rounds = proof.l.len();
-            let w = SparkScalar::random(rng);
+            let w = next_weight();
 
             let mut tr = base_tr.clone();
             tr.add_points("C", c_slice);
@@ -562,7 +633,7 @@ impl BpPlusRef<'_> {
                 e.push(ej);
             }
 
-            // Batch-invert [y, e[0], ..., e[rounds - 1]] in a single scalar inversion.
+            // Batch-invert [y, e[0], ..., e[rounds - 1]] in a single variable-time inversion.
             let mut to_inv = Vec::with_capacity(1 + rounds);
             to_inv.push(y);
             to_inv.extend_from_slice(&e);
@@ -572,7 +643,7 @@ impl BpPlusRef<'_> {
                 prefix.push(acc);
                 acc *= val;
             }
-            let Some(mut inv_acc) = acc.invert() else {
+            let Some(mut inv_acc) = acc.invert_vartime() else {
                 return false;
             };
             let mut invs = vec![SparkScalar::ZERO; to_inv.len()];
@@ -602,21 +673,15 @@ impl BpPlusRef<'_> {
 
             let mut c_scalar = (-e1_sq) * z_sq * y_nm_1 * w;
             for &cj in *c_slice {
-                points.push(cj);
-                scalars.push(c_scalar);
+                accum.push_point(cj, c_scalar);
                 c_scalar *= z_sq;
             }
 
-            points.push(proof.b);
-            scalars.push(-w);
+            accum.push_point(proof.b, -w);
+            accum.push_point(proof.a1, (-w) * e1);
+            accum.push_point(proof.a, (-w) * e1_sq);
 
-            points.push(proof.a1);
-            scalars.push((-w) * e1);
-
-            points.push(proof.a);
-            scalars.push((-w) * e1_sq);
-
-            h_scalar += w * proof.d1;
+            *h_acc += w * proof.d1;
 
             let nm = n * m;
 
@@ -630,7 +695,7 @@ impl BpPlusRef<'_> {
             }
             sum_d *= self.two_n_minus_one;
 
-            g_scalar +=
+            *g_acc +=
                 w * (proof.r1 * y * proof.s1 + e1_sq * (y_nm_1 * z * sum_d + (z_sq - z) * sum_y));
 
             // Expand Bulletproofs s-vector in nm - 1 multiplications instead of O(nm * rounds).
@@ -660,8 +725,8 @@ impl BpPlusRef<'_> {
                 let mut d_val = z_chunk;
                 for bit_i in 0..n {
                     let i = chunk_j * n + bit_i;
-                    scalars[2 * i] += w_r1_e1 * iter_y_inv * s[i] + w_e1_sq_z;
-                    scalars[2 * i + 1] +=
+                    gi_scalars[i] += w_r1_e1 * iter_y_inv * s[i] + w_e1_sq_z;
+                    hi_scalars[i] +=
                         w_s1_e1 * s[nm - 1 - i] - w_e1_sq * (d_val * iter_y_nm) - w_e1_sq_z;
                     iter_y_inv *= y_inv;
                     iter_y_nm *= y_inv;
@@ -670,20 +735,26 @@ impl BpPlusRef<'_> {
                 z_chunk *= z_sq;
             }
 
+            let neg_w_e1_sq = w * (-e1_sq);
             for j in 0..rounds {
-                points.push(proof.l[j]);
-                scalars.push(w * ((-e1_sq) * e[j].square()));
-                points.push(proof.r[j]);
-                scalars.push(w * ((-e1_sq) * e_inv[j].square()));
+                accum.push_point(proof.l[j], neg_w_e1_sq * e[j].square());
+                accum.push_point(proof.r[j], neg_w_e1_sq * e_inv[j].square());
             }
         }
 
-        points.push(self.g);
-        scalars.push(g_scalar);
-        points.push(self.h);
-        scalars.push(h_scalar);
+        if let Some((gi_aff, hi_aff)) = affine_gens {
+            for i in 0..max_nm {
+                accum.push_affine(gi_aff[i], gi_scalars[i]);
+                accum.push_affine(hi_aff[i], hi_scalars[i]);
+            }
+        } else {
+            for i in 0..max_nm {
+                accum.push_point(self.gi[i], gi_scalars[i]);
+                accum.push_point(self.hi[i], hi_scalars[i]);
+            }
+        }
 
-        SparkPoint::multi_exp_vartime(&points, &scalars).is_identity()
+        true
     }
 }
 

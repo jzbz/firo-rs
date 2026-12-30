@@ -1,5 +1,6 @@
 //! Fiat-Shamir transcript matching `src/libspark/transcript.cpp`.
 
+use k256::AffinePoint;
 use sha2::{Digest, Sha512};
 
 use crate::group::SparkPoint;
@@ -57,6 +58,23 @@ impl Transcript {
         SparkPoint::for_each_bytes_batch(points, |bytes| {
             self.include_data(bytes);
         });
+    }
+
+    /// Adds a single pre-normalized [`AffinePoint`] without re-inverting Z.
+    pub(crate) fn add_affine_point(&mut self, label: &str, point: &AffinePoint) {
+        self.include_flag(FLAG_DATA);
+        self.include_label(label);
+        self.include_data(&SparkPoint::affine_to_bytes(point));
+    }
+
+    /// Adds a labeled slice of pre-normalized [`AffinePoint`]s without re-inverting Z.
+    pub(crate) fn add_affine_points(&mut self, label: &str, points: &[AffinePoint]) {
+        self.include_flag(FLAG_VECTOR);
+        self.include_size(points.len());
+        self.include_label(label);
+        for p in points {
+            self.include_data(&SparkPoint::affine_to_bytes(p));
+        }
     }
 
     /// Adds a labeled [`SparkScalar`].

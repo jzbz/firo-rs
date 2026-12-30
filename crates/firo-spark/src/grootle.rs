@@ -5,12 +5,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, encode_vec};
+use k256::AffinePoint;
 use rand_core::CryptoRng;
 use zeroize::Zeroizing;
 
 use crate::decode_bounded_vec;
 use crate::error::SparkError;
-use crate::group::SparkPoint;
+use crate::group::{MsmScratch, SparkPoint, UnifiedMsmAccum};
 use crate::scalar::SparkScalar;
 use crate::transcript::{LABEL_TRANSCRIPT_GROOTLE, Transcript};
 
@@ -240,6 +241,26 @@ impl GrootleRef<'_> {
         root: &[u8],
         rng: &mut impl CryptoRng,
     ) -> Result<GrootleProof, SparkError> {
+        self.prove_with_prepared(
+            base_tr, None, l, s_blind, s_set, s1, v_blind, v_set, v1, root, rng,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prove_with_prepared(
+        &self,
+        base_tr: &Transcript,
+        affine_gens: Option<(AffinePoint, &[AffinePoint], &[AffinePoint])>,
+        l: usize,
+        s_blind: SparkScalar,
+        s_set: &[SparkPoint],
+        s1: SparkPoint,
+        v_blind: SparkScalar,
+        v_set: &[SparkPoint],
+        v1: SparkPoint,
+        root: &[u8],
+        rng: &mut impl CryptoRng,
+    ) -> Result<GrootleProof, SparkError> {
         let cap = self.n.pow(self.m as u32);
         let size = s_set.len();
         if size == 0 || size > cap || l >= size || v_set.len() != size {
@@ -256,6 +277,21 @@ impl GrootleRef<'_> {
 
         let nm = self.n * self.m;
 
+        // Pre-assemble affine basis `[Gi..., Hi..., H]` once for both `A` and `B` commitments.
+        let mut vc_pts: Vec<AffinePoint> = Vec::with_capacity(2 * nm + 1);
+        if let Some((h_aff, gi_aff, hi_aff)) = affine_gens {
+            vc_pts.extend_from_slice(gi_aff);
+            vc_pts.extend_from_slice(hi_aff);
+            vc_pts.push(h_aff);
+        } else {
+            let mut proj_basis = Vec::with_capacity(2 * nm + 1);
+            proj_basis.extend_from_slice(self.gi);
+            proj_basis.extend_from_slice(self.hi);
+            proj_basis.push(self.h);
+            vc_pts = SparkPoint::batch_to_affine_vartime(&proj_basis);
+        }
+        let mut msm_scratch = MsmScratch::with_capacity(size.max(2 * nm + 1));
+
         // Compute A
         let mut a = Zeroizing::new(vec![SparkScalar::ZERO; nm]);
         for j in 0..self.m {
@@ -265,20 +301,28 @@ impl GrootleRef<'_> {
                 a[j * self.n] -= r;
             }
         }
-        let d = Zeroizing::new(a.iter().map(|ai| -ai.square()).collect::<Vec<_>>());
         let r_a = Zeroizing::new(SparkScalar::random(rng));
-        let commit_a = vector_commit(self.gi, self.hi, &a, &d, self.h, *r_a);
+        let mut a_scs = Zeroizing::new(Vec::with_capacity(2 * nm + 1));
+        a_scs.extend_from_slice(&a);
+        for ai in a.iter() {
+            a_scs.push(-ai.square());
+        }
+        a_scs.push(*r_a);
+        let commit_a =
+            SparkPoint::multi_exp_affine_with_scratch(&vc_pts, &a_scs, &mut msm_scratch, true);
 
         // Compute B
         let sigma = Zeroizing::new(convert_to_sigma(l, self.n, self.m));
         let two = SparkScalar::from_u64(2);
-        let c = Zeroizing::new(
-            (0..nm)
-                .map(|i| a[i] * (SparkScalar::ONE - two * sigma[i]))
-                .collect::<Vec<_>>(),
-        );
         let r_b = Zeroizing::new(SparkScalar::random(rng));
-        let commit_b = vector_commit(self.gi, self.hi, &sigma, &c, self.h, *r_b);
+        let mut b_scs = Zeroizing::new(Vec::with_capacity(2 * nm + 1));
+        b_scs.extend_from_slice(&sigma);
+        for i in 0..nm {
+            b_scs.push(a[i] * (SparkScalar::ONE - two * sigma[i]));
+        }
+        b_scs.push(*r_b);
+        let commit_b =
+            SparkPoint::multi_exp_affine_with_scratch(&vc_pts, &b_scs, &mut msm_scratch, true);
 
         // Compute polynomial convolutions P_i_j stored column-major (`p_cols[j * size + i]`)
         // to avoid `O(size)` per-row Vec allocations and the final column transpose copy.
@@ -334,7 +378,7 @@ impl GrootleRef<'_> {
             p_cols[j * size + (size - 1)] = p_i_sum[j];
         }
 
-        // Offset commitments
+        // Offset commitments — batch-normalize ONCE and reuse across all `m` MSMs.
         let mut s_offset = Vec::with_capacity(size);
         let mut v_offset = Vec::with_capacity(size);
         for k in 0..size {
@@ -348,6 +392,10 @@ impl GrootleRef<'_> {
             s_offset.push(so);
             v_offset.push(vo);
         }
+        let s_off_aff = SparkPoint::batch_to_affine_vartime(&s_offset);
+        let v_off_aff = SparkPoint::batch_to_affine_vartime(&v_offset);
+        drop(s_offset);
+        drop(v_offset);
 
         let rho_s = Zeroizing::new(
             (0..self.m)
@@ -364,8 +412,22 @@ impl GrootleRef<'_> {
         let mut x1_pts = Vec::with_capacity(self.m);
         for j in 0..self.m {
             let p_col = &p_cols[j * size..(j + 1) * size];
-            x_pts.push(SparkPoint::multi_exp(&s_offset, p_col) + self.h * rho_s[j]);
-            x1_pts.push(SparkPoint::multi_exp(&v_offset, p_col) + self.h * rho_v[j]);
+            x_pts.push(
+                SparkPoint::multi_exp_affine_with_scratch(
+                    &s_off_aff,
+                    p_col,
+                    &mut msm_scratch,
+                    true,
+                ) + self.h * rho_s[j],
+            );
+            x1_pts.push(
+                SparkPoint::multi_exp_affine_with_scratch(
+                    &v_off_aff,
+                    p_col,
+                    &mut msm_scratch,
+                    true,
+                ) + self.h * rho_v[j],
+            );
         }
 
         tr.add_point("A", &commit_a);
@@ -442,6 +504,78 @@ impl GrootleRef<'_> {
         proofs: &[&GrootleProof],
         rng: &mut impl CryptoRng,
     ) -> bool {
+        if proofs.is_empty() {
+            let cap = self.n.pow(self.m as u32);
+            return !s_set.is_empty()
+                && s_set.len() <= cap
+                && s_set.len() == v_set.len()
+                && s1_batch.is_empty()
+                && v1_batch.is_empty()
+                && roots.is_empty()
+                && sizes.is_empty();
+        }
+
+        let bind_weight = SparkScalar::random(rng);
+        let weights: Vec<(SparkScalar, SparkScalar)> = (0..proofs.len())
+            .map(|_| (SparkScalar::random(rng), SparkScalar::random(rng)))
+            .collect();
+
+        let nm = self.n * self.m;
+        let mut h_acc = SparkScalar::ZERO;
+        let mut gi_scalars = vec![SparkScalar::ZERO; nm];
+        let mut hi_scalars = vec![SparkScalar::ZERO; nm];
+        let mut accum = UnifiedMsmAccum::with_capacity(0, s_set.len().saturating_mul(2) + 2 * nm);
+
+        if !self.accumulate_bucket(
+            cached_base_tr,
+            s_set,
+            s1_batch,
+            v_set,
+            v1_batch,
+            roots,
+            sizes,
+            proofs,
+            bind_weight,
+            &weights,
+            &mut h_acc,
+            &mut gi_scalars,
+            &mut hi_scalars,
+            &mut accum,
+        ) {
+            return false;
+        }
+
+        accum.push_point(self.h, h_acc);
+        for i in 0..nm {
+            accum.push_point(self.gi[i], gi_scalars[i]);
+            accum.push_point(self.hi[i], hi_scalars[i]);
+        }
+
+        let mut scratch = MsmScratch::new();
+        accum.finish(&mut scratch).is_identity()
+    }
+
+    /// Accumulates a bucket of Grootle proofs sharing one monotonic cover set `(s_set, v_set)`
+    /// into a shared [`UnifiedMsmAccum`], folding `H`, `Gi`, and `Hi` scalar contributions into
+    /// caller-owned accumulators so multiple cover-set buckets deduplicate static generators too.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_bucket(
+        &self,
+        cached_base_tr: Option<&Transcript>,
+        s_set: &[SparkPoint],
+        s1_batch: &[SparkPoint],
+        v_set: &[SparkPoint],
+        v1_batch: &[SparkPoint],
+        roots: &[&[u8]],
+        sizes: &[usize],
+        proofs: &[&GrootleProof],
+        bind_weight: SparkScalar,
+        weights: &[(SparkScalar, SparkScalar)],
+        h_acc: &mut SparkScalar,
+        gi_scalars: &mut [SparkScalar],
+        hi_scalars: &mut [SparkScalar],
+        accum: &mut UnifiedMsmAccum,
+    ) -> bool {
         let cap = self.n.pow(self.m as u32);
         let num_proofs = proofs.len();
         if s_set.is_empty()
@@ -451,6 +585,7 @@ impl GrootleRef<'_> {
             || v1_batch.len() != num_proofs
             || roots.len() != num_proofs
             || sizes.len() != num_proofs
+            || weights.len() != num_proofs
         {
             return false;
         }
@@ -458,6 +593,7 @@ impl GrootleRef<'_> {
             return true;
         }
 
+        let mut max_size = 0usize;
         for (t, proof) in proofs.iter().enumerate() {
             if sizes[t] == 0
                 || sizes[t] > s_set.len()
@@ -474,19 +610,10 @@ impl GrootleRef<'_> {
                     return false;
                 }
             }
+            if sizes[t] > max_size {
+                max_size = sizes[t];
+            }
         }
-
-        let bind_weight = SparkScalar::random(rng);
-        let set_len = s_set.len();
-
-        let nm = self.n * self.m;
-        let mut h_scalar = SparkScalar::ZERO;
-        let mut gi_scalars = vec![SparkScalar::ZERO; nm];
-        let mut hi_scalars = vec![SparkScalar::ZERO; nm];
-        let mut commit_scalars = vec![SparkScalar::ZERO; set_len];
-
-        let mut points = Vec::new();
-        let mut scalars = Vec::new();
 
         let owned_base_tr;
         let base_tr = if let Some(tr) = cached_base_tr {
@@ -496,117 +623,256 @@ impl GrootleRef<'_> {
             &owned_base_tr
         };
 
-        for (t, &proof) in proofs.iter().enumerate() {
-            let mut tr = base_tr.clone();
-            tr.add_bytes("root", roots[t]);
-            tr.add_point("S1", &s1_batch[t]);
-            tr.add_point("V1", &v1_batch[t]);
-            tr.add_point("A", &proof.a);
-            tr.add_point("B", &proof.b);
-            tr.add_points("X", &proof.x);
-            tr.add_points("X1", &proof.x1);
-            let x_chal = tr.challenge("x");
+        let set_len = s_set.len();
+        let base_offset = set_len - max_size;
 
-            let w1 = SparkScalar::random(rng);
-            let w2 = SparkScalar::random(rng);
+        #[cfg(feature = "parallel")]
+        let commit_scalars = if num_proofs >= 2 {
+            use rayon::prelude::*;
 
-            let Some(f_full) = compute_fs(proof, x_chal, self.n, self.m) else {
+            let n = self.n;
+            let m = self.m;
+            let nm = n * m;
+            let indices: Vec<usize> = (0..num_proofs).collect();
+            let partials: Option<Vec<GrootleProofPartial>> = indices
+                .par_iter()
+                .map(|&t| {
+                    let mut p_h = SparkScalar::ZERO;
+                    let mut p_gi = vec![SparkScalar::ZERO; nm];
+                    let mut p_hi = vec![SparkScalar::ZERO; nm];
+                    let mut p_commit = vec![SparkScalar::ZERO; sizes[t]];
+                    let mut p_dyn = Vec::with_capacity(4 + 2 * m);
+                    let ok = accumulate_single_grootle_proof(
+                        base_tr,
+                        n,
+                        m,
+                        s1_batch[t],
+                        v1_batch[t],
+                        roots[t],
+                        sizes[t],
+                        proofs[t],
+                        bind_weight,
+                        weights[t].0,
+                        weights[t].1,
+                        &mut p_h,
+                        &mut p_gi,
+                        &mut p_hi,
+                        &mut p_commit,
+                        0,
+                        &mut p_dyn,
+                    );
+                    ok.then_some(GrootleProofPartial {
+                        h_scalar: p_h,
+                        gi_scalars: p_gi,
+                        hi_scalars: p_hi,
+                        size: sizes[t],
+                        commit_scalars: p_commit,
+                        dyn_terms: p_dyn,
+                    })
+                })
+                .collect();
+
+            let Some(partials) = partials else {
                 return false;
             };
 
-            let size = sizes[t];
-
-            points.push(proof.a);
-            scalars.push(-w1);
-            points.push(proof.b);
-            scalars.push((-x_chal) * w1);
-
-            h_scalar += proof.z * w1;
-            for i in 0..nm {
-                gi_scalars[i] += f_full[i] * w1;
-                hi_scalars[i] += f_full[i] * (x_chal - f_full[i]) * w1;
-            }
-
-            h_scalar += (proof.z_s + bind_weight * proof.z_v) * (-w2);
-
-            let mut f_sum_scaled = SparkScalar::ZERO;
-            let start_idx = set_len - size;
-            let end_idx = start_idx + size - 1;
-            let mut cursor = start_idx;
-            compute_batch_fis(
-                &mut f_sum_scaled,
-                w2,
-                self.m as isize,
-                &f_full,
-                &mut cursor,
-                start_idx,
-                end_idx,
-                &mut commit_scalars,
-                self.n,
-            );
-
-            let last_digits = decompose(size - 1, self.n, self.m);
-            let mut pow = SparkScalar::ONE;
-            let mut f_part_product = Vec::with_capacity(self.m);
-            for j in (0..self.m).rev() {
-                f_part_product.push(pow);
-                pow *= f_full[j * self.n + last_digits[j]];
-            }
-
-            let mut x_powers = SparkScalar::ONE;
-            for j in 0..self.m {
-                let mut fi_sum = SparkScalar::ZERO;
-                for i in (last_digits[j] + 1)..self.n {
-                    fi_sum += f_full[j * self.n + i];
+            let mut commit_scalars = vec![SparkScalar::ZERO; max_size];
+            for part in partials {
+                *h_acc += part.h_scalar;
+                for i in 0..nm {
+                    gi_scalars[i] += part.gi_scalars[i];
+                    hi_scalars[i] += part.hi_scalars[i];
                 }
-                pow += fi_sum * x_powers * f_part_product[self.m - j - 1];
-                x_powers *= x_chal;
+                let rel_offset = max_size - part.size;
+                for (dst, &src) in commit_scalars[rel_offset..]
+                    .iter_mut()
+                    .zip(part.commit_scalars.iter())
+                {
+                    *dst += src;
+                }
+                for (pt, sc) in part.dyn_terms {
+                    accum.push_point(pt, sc);
+                }
             }
-
-            let pow_scaled = pow * w2;
-            f_sum_scaled += pow_scaled;
-            commit_scalars[set_len - 1] += pow_scaled;
-
-            let s1_scalar = -f_sum_scaled;
-            points.push(s1_batch[t]);
-            scalars.push(s1_scalar);
-            points.push(v1_batch[t]);
-            scalars.push(s1_scalar * bind_weight);
-
-            let mut x_pow = SparkScalar::ONE;
-            for j in 0..self.m {
-                if x_pow.is_zero() {
+            commit_scalars
+        } else {
+            let mut commit_scalars = vec![SparkScalar::ZERO; max_size];
+            let mut dyn_terms = Vec::with_capacity(4 + 2 * self.m);
+            for t in 0..num_proofs {
+                dyn_terms.clear();
+                let offset = max_size - sizes[t];
+                if !accumulate_single_grootle_proof(
+                    base_tr,
+                    self.n,
+                    self.m,
+                    s1_batch[t],
+                    v1_batch[t],
+                    roots[t],
+                    sizes[t],
+                    proofs[t],
+                    bind_weight,
+                    weights[t].0,
+                    weights[t].1,
+                    h_acc,
+                    gi_scalars,
+                    hi_scalars,
+                    &mut commit_scalars,
+                    offset,
+                    &mut dyn_terms,
+                ) {
                     return false;
                 }
-                let x_scalar = (-x_pow) * w2;
-                points.push(proof.x[j]);
-                scalars.push(x_scalar);
-                points.push(proof.x1[j]);
-                scalars.push(x_scalar * bind_weight);
-                x_pow *= x_chal;
+                for &(pt, sc) in &dyn_terms {
+                    accum.push_point(pt, sc);
+                }
             }
-        }
+            commit_scalars
+        };
 
-        points.push(self.h);
-        scalars.push(h_scalar);
-        for i in 0..nm {
-            points.push(self.gi[i]);
-            scalars.push(gi_scalars[i]);
-            points.push(self.hi[i]);
-            scalars.push(hi_scalars[i]);
-        }
-        for i in 0..set_len {
-            let sc = commit_scalars[i];
+        #[cfg(not(feature = "parallel"))]
+        let commit_scalars = {
+            let mut commit_scalars = vec![SparkScalar::ZERO; max_size];
+            let mut dyn_terms = Vec::with_capacity(4 + 2 * self.m);
+            for t in 0..num_proofs {
+                dyn_terms.clear();
+                let offset = max_size - sizes[t];
+                if !accumulate_single_grootle_proof(
+                    base_tr,
+                    self.n,
+                    self.m,
+                    s1_batch[t],
+                    v1_batch[t],
+                    roots[t],
+                    sizes[t],
+                    proofs[t],
+                    bind_weight,
+                    weights[t].0,
+                    weights[t].1,
+                    h_acc,
+                    gi_scalars,
+                    hi_scalars,
+                    &mut commit_scalars,
+                    offset,
+                    &mut dyn_terms,
+                ) {
+                    return false;
+                }
+                for &(pt, sc) in &dyn_terms {
+                    accum.push_point(pt, sc);
+                }
+            }
+            commit_scalars
+        };
+
+        for (i, &sc) in commit_scalars.iter().enumerate() {
             if !sc.is_zero() {
-                points.push(s_set[i]);
-                scalars.push(sc);
-                points.push(v_set[i]);
-                scalars.push(sc * bind_weight);
+                accum.push_point(s_set[base_offset + i], sc);
+                accum.push_point(v_set[base_offset + i], sc * bind_weight);
             }
         }
 
-        SparkPoint::multi_exp_vartime(&points, &scalars).is_identity()
+        true
     }
+}
+
+#[cfg(feature = "parallel")]
+struct GrootleProofPartial {
+    h_scalar: SparkScalar,
+    gi_scalars: Vec<SparkScalar>,
+    hi_scalars: Vec<SparkScalar>,
+    size: usize,
+    commit_scalars: Vec<SparkScalar>,
+    dyn_terms: Vec<(SparkPoint, SparkScalar)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate_single_grootle_proof(
+    base_tr: &Transcript,
+    n: usize,
+    m: usize,
+    s1: SparkPoint,
+    v1: SparkPoint,
+    root: &[u8],
+    size: usize,
+    proof: &GrootleProof,
+    bind_weight: SparkScalar,
+    w1: SparkScalar,
+    w2: SparkScalar,
+    h_acc: &mut SparkScalar,
+    gi_scalars: &mut [SparkScalar],
+    hi_scalars: &mut [SparkScalar],
+    commit_scalars: &mut [SparkScalar],
+    commit_offset: usize,
+    dyn_terms: &mut Vec<(SparkPoint, SparkScalar)>,
+) -> bool {
+    let mut tr = base_tr.clone();
+    tr.add_bytes("root", root);
+    tr.add_point("S1", &s1);
+    tr.add_point("V1", &v1);
+    tr.add_point("A", &proof.a);
+    tr.add_point("B", &proof.b);
+    tr.add_points("X", &proof.x);
+    tr.add_points("X1", &proof.x1);
+    let x_chal = tr.challenge("x");
+
+    let Some(f_full) = compute_fs(proof, x_chal, n, m) else {
+        return false;
+    };
+
+    let nm = n * m;
+    dyn_terms.push((proof.a, -w1));
+    dyn_terms.push((proof.b, (-x_chal) * w1));
+
+    *h_acc += proof.z * w1;
+    for i in 0..nm {
+        gi_scalars[i] += f_full[i] * w1;
+        hi_scalars[i] += f_full[i] * (x_chal - f_full[i]) * w1;
+    }
+
+    *h_acc += (proof.z_s + bind_weight * proof.z_v) * (-w2);
+
+    accumulate_batch_fis_weighted(&f_full, n, m, size - 1, w2, commit_scalars, commit_offset);
+
+    let last_digits = decompose(size - 1, n, m);
+    let mut pow = SparkScalar::ONE;
+    let mut f_part_product = Vec::with_capacity(m);
+    for j in (0..m).rev() {
+        f_part_product.push(pow);
+        pow *= f_full[j * n + last_digits[j]];
+    }
+
+    let mut x_powers = SparkScalar::ONE;
+    for j in 0..m {
+        let mut fi_sum = SparkScalar::ZERO;
+        for i in (last_digits[j] + 1)..n {
+            fi_sum += f_full[j * n + i];
+        }
+        pow += fi_sum * x_powers * f_part_product[m - j - 1];
+        x_powers *= x_chal;
+    }
+
+    let pow_scaled = pow * w2;
+    let last_idx = commit_offset + size - 1;
+    commit_scalars[last_idx] += pow_scaled;
+
+    // Because every row j of `f_full` sums to `x_chal`, the sum of all `n^m` leaf products
+    // (`f_sum + pow`) is identically `x_chal^m` (`x_powers`), saving `size - 1` scalar adds.
+    let s1_scalar = -(x_powers * w2);
+    dyn_terms.push((s1, s1_scalar));
+    dyn_terms.push((v1, s1_scalar * bind_weight));
+
+    let mut x_pow = SparkScalar::ONE;
+    for j in 0..m {
+        if x_pow.is_zero() {
+            return false;
+        }
+        let x_scalar = (-x_pow) * w2;
+        dyn_terms.push((proof.x[j], x_scalar));
+        dyn_terms.push((proof.x1[j], x_scalar * bind_weight));
+        x_pow *= x_chal;
+    }
+
+    true
 }
 
 fn convert_to_sigma(mut num: usize, n: usize, m: usize) -> Vec<SparkScalar> {
@@ -635,17 +901,6 @@ fn decompose(num: usize, n: usize, m: usize) -> Vec<usize> {
     let mut out = vec![0usize; m];
     decompose_into(num, n, &mut out);
     out
-}
-
-fn vector_commit(
-    gi: &[SparkPoint],
-    hi: &[SparkPoint],
-    a: &[SparkScalar],
-    b: &[SparkScalar],
-    h: SparkPoint,
-    r: SparkScalar,
-) -> SparkPoint {
-    SparkPoint::multi_exp(gi, a) + SparkPoint::multi_exp(hi, b) + h * r
 }
 
 fn convolve(x_1: SparkScalar, x_0: SparkScalar, coeffs: &mut Vec<SparkScalar>) {
@@ -683,47 +938,80 @@ fn compute_fs(
     Some(f_full)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_batch_fis(
-    f_sum_scaled: &mut SparkScalar,
-    f_i: SparkScalar,
-    mut j: isize,
-    f: &[SparkScalar],
-    cursor: &mut usize,
-    start_idx: usize,
-    end_idx: usize,
-    commit_scalars: &mut [SparkScalar],
+/// Iteratively accumulates `weight * prod_{j=0}^{m-1} f_mat[j*n + digit_j(idx)]` into
+/// `commit_scalars[offset + idx]` for `idx in 0..count`, pre-scaling only the `n` top-row
+/// entries by `weight` and using stack arrays for `n <= 16, m <= 8` (zero heap allocation).
+fn accumulate_batch_fis_weighted(
+    f_mat: &[SparkScalar],
     n: usize,
+    m: usize,
+    count: usize,
+    weight: SparkScalar,
+    commit_scalars: &mut [SparkScalar],
+    offset: usize,
 ) {
-    if *cursor >= end_idx {
+    if count == 0 {
         return;
     }
-    j -= 1;
-    if j == -1 {
-        if *cursor >= start_idx {
-            commit_scalars[*cursor] += f_i;
-            *cursor += 1;
-            *f_sum_scaled += f_i;
+    let top_base = (m - 1) * n;
+    let mut top_stack = [SparkScalar::ZERO; 16];
+    let mut top_heap = Vec::new();
+    let top_weighted: &[SparkScalar] = if n <= 16 {
+        for i in 0..n {
+            top_stack[i] = f_mat[top_base + i] * weight;
         }
-        return;
+        &top_stack[..n]
+    } else {
+        top_heap.reserve_exact(n);
+        for i in 0..n {
+            top_heap.push(f_mat[top_base + i] * weight);
+        }
+        &top_heap
+    };
+
+    let mut digits_stack = [0usize; 8];
+    let mut prefix_stack = [SparkScalar::ONE; 8];
+    let mut digits_heap = Vec::new();
+    let mut prefix_heap = Vec::new();
+    let (digits, prefix): (&mut [usize], &mut [SparkScalar]) = if m <= 8 {
+        (&mut digits_stack[..m], &mut prefix_stack[..m])
+    } else {
+        digits_heap.resize(m, 0usize);
+        prefix_heap.resize(m, SparkScalar::ONE);
+        (&mut digits_heap, &mut prefix_heap)
+    };
+
+    prefix[0] = top_weighted[0];
+    for lvl in 1..m {
+        let j = m - 1 - lvl;
+        prefix[lvl] = prefix[lvl - 1] * f_mat[j * n];
     }
-    let ju = j as usize;
-    for i in 0..n {
-        if *cursor >= end_idx {
-            return;
+
+    let mut produced = 0usize;
+    loop {
+        commit_scalars[offset + produced] += prefix[m - 1];
+        produced += 1;
+        if produced == count {
+            break;
         }
-        let t = f[ju * n + i] * f_i;
-        compute_batch_fis(
-            f_sum_scaled,
-            t,
-            j,
-            f,
-            cursor,
-            start_idx,
-            end_idx,
-            commit_scalars,
-            n,
-        );
+
+        let mut lvl = m - 1;
+        loop {
+            digits[lvl] += 1;
+            if digits[lvl] < n {
+                break;
+            }
+            digits[lvl] = 0;
+            lvl -= 1;
+        }
+        for k in lvl..m {
+            prefix[k] = if k == 0 {
+                top_weighted[digits[0]]
+            } else {
+                let j = m - 1 - k;
+                prefix[k - 1] * f_mat[j * n + digits[k]]
+            };
+        }
     }
 }
 

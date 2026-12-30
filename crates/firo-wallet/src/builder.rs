@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use firo_crypto::sighash::{SighashType, legacy_sighash};
+use firo_crypto::bip32::{ChildNumber, ExtendedPrivKey};
+use firo_crypto::keys::{PublicKey, SecretKey};
+use firo_crypto::sighash::{LegacySighashAllPrecomp, SighashType, legacy_sighash};
 use firo_hashes::Uint256;
 use firo_primitives::encoding::{Encodable, serialize};
 use firo_primitives::{
@@ -90,10 +92,9 @@ pub fn select_utxos(
     extra_output_bytes: usize,
     fee_rate: FeeRate,
 ) -> Result<CoinSelection, WalletError> {
-    let candidates: Vec<TransparentUtxo> = utxos
+    let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
         .filter(|u| !u.spent && !u.is_coinbase)
-        .cloned()
         .collect();
     select_utxos_from_candidates(candidates, target_amount, extra_output_bytes, fee_rate)
 }
@@ -107,23 +108,22 @@ pub fn select_utxos_at_height(
     fee_rate: FeeRate,
     synced_height: u32,
 ) -> Result<CoinSelection, WalletError> {
-    let candidates: Vec<TransparentUtxo> = utxos
+    let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
         .filter(|u| !u.spent && u.is_mature(synced_height))
-        .cloned()
         .collect();
     select_utxos_from_candidates(candidates, target_amount, extra_output_bytes, fee_rate)
 }
 
 fn select_utxos_from_candidates(
-    mut candidates: Vec<TransparentUtxo>,
+    mut candidates: Vec<&TransparentUtxo>,
     target_amount: Amount,
     extra_output_bytes: usize,
     fee_rate: FeeRate,
 ) -> Result<CoinSelection, WalletError> {
     candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
 
-    let mut selected = Vec::new();
+    let mut selected: Vec<&TransparentUtxo> = Vec::new();
     let mut total_sat: u64 = 0;
     let target_sat = target_amount.to_sat();
 
@@ -157,9 +157,10 @@ fn select_utxos_from_candidates(
             && total_sat >= req_with_change
         {
             let change_sat = total_sat - req_with_change;
+            let selected_owned: Vec<TransparentUtxo> = selected.into_iter().cloned().collect();
             if change_sat >= DUST_THRESHOLD.to_sat() {
                 return Ok(CoinSelection {
-                    selected,
+                    selected: selected_owned,
                     total_in: Amount::from_sat(total_sat),
                     fee: Amount::from_sat(fee_with_change),
                     change: Amount::from_sat(change_sat),
@@ -167,7 +168,7 @@ fn select_utxos_from_candidates(
             }
             // Absorb sub-dust change into the fee.
             return Ok(CoinSelection {
-                selected,
+                selected: selected_owned,
                 total_in: Amount::from_sat(total_sat),
                 fee: Amount::from_sat(total_sat - target_sat),
                 change: Amount::ZERO,
@@ -175,8 +176,9 @@ fn select_utxos_from_candidates(
         } else if let Some(req_no_change) = target_sat.checked_add(fee_no_change)
             && total_sat >= req_no_change
         {
+            let selected_owned: Vec<TransparentUtxo> = selected.into_iter().cloned().collect();
             return Ok(CoinSelection {
-                selected,
+                selected: selected_owned,
                 total_in: Amount::from_sat(total_sat),
                 fee: Amount::from_sat(total_sat - target_sat),
                 change: Amount::ZERO,
@@ -206,11 +208,11 @@ pub fn select_spark_coins(
     coins: &[SparkCoinRecord],
     target_amount: Amount,
 ) -> Result<(Vec<SparkCoinRecord>, Amount), WalletError> {
-    let mut candidates: Vec<SparkCoinRecord> = coins.iter().filter(|c| !c.spent).cloned().collect();
+    let mut candidates: Vec<&SparkCoinRecord> = coins.iter().filter(|c| !c.spent).collect();
     candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
 
     let target_sat = target_amount.to_sat();
-    let mut selected = Vec::new();
+    let mut selected: Vec<&SparkCoinRecord> = Vec::new();
     let mut total_sat: u64 = 0;
 
     for coin in candidates {
@@ -223,7 +225,8 @@ pub fn select_spark_coins(
         total_sat = next_total;
         selected.push(coin);
         if total_sat >= target_sat {
-            return Ok((selected, Amount::from_sat(total_sat)));
+            let owned: Vec<SparkCoinRecord> = selected.into_iter().cloned().collect();
+            return Ok((owned, Amount::from_sat(total_sat)));
         }
     }
 
@@ -233,12 +236,20 @@ pub fn select_spark_coins(
     })
 }
 
-/// Signs all transparent P2PKH inputs of `tx` using the BIP44 keys in `keyring`.
+/// Signs all transparent P2PKH inputs of `tx` using the BIP44 keys in `keyring`,
+/// memoizing depth-4 branch keys, per-address keypairs, and `SIGHASH_ALL` precomputation
+/// (`O(N)` instead of `O(N^2)` for multi-input transactions).
 fn sign_p2pkh_inputs(
     tx: &mut Transaction,
     selected: &[TransparentUtxo],
     keyring: &WalletKeyring,
 ) -> Result<(), WalletError> {
+    let mut external_branch: Option<ExtendedPrivKey> = None;
+    let mut internal_branch: Option<ExtendedPrivKey> = None;
+    let mut key_cache: BTreeMap<(bool, u32), (SecretKey, PublicKey)> = BTreeMap::new();
+    let mut precomp = (selected.len() >= 2).then(|| LegacySighashAllPrecomp::new(tx));
+    let mut script_sigs = Vec::with_capacity(selected.len());
+
     for (idx, utxo) in selected.iter().enumerate() {
         let Some((change, addr_index)) = utxo.derivation else {
             return Err(WalletError::UnsupportedScript(format!(
@@ -246,9 +257,37 @@ fn sign_p2pkh_inputs(
                 utxo.outpoint.txid, utxo.outpoint.vout
             )));
         };
-        let (sk, pk, _) = keyring.derive_transparent_key(change, addr_index)?;
+
+        let (sk, pk) = match key_cache.entry((change, addr_index)) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let branch =
+                    if change {
+                        match &internal_branch {
+                            Some(b) => b,
+                            None => internal_branch
+                                .insert(keyring.derive_transparent_branch_xprv(true)?),
+                        }
+                    } else {
+                        match &external_branch {
+                            Some(b) => b,
+                            None => external_branch
+                                .insert(keyring.derive_transparent_branch_xprv(false)?),
+                        }
+                    };
+                let child = branch.derive_child(ChildNumber::normal(addr_index)?)?;
+                let sk = child.secret_key().clone();
+                let pk = sk.public_key();
+                entry.insert((sk, pk))
+            }
+        };
+
         let script_code = utxo.script_pubkey();
-        let sighash = legacy_sighash(tx, idx, &script_code, SighashType::ALL);
+        let sighash = if let Some(ref mut p) = precomp {
+            p.sighash_all(idx, &script_code)
+        } else {
+            legacy_sighash(tx, idx, &script_code, SighashType::ALL)
+        };
         let sig = sk.sign_digest(sighash.as_bytes());
 
         let mut sig_with_hashtype = sig.to_der();
@@ -257,7 +296,11 @@ fn sign_p2pkh_inputs(
         let mut script_sig = ScriptBuf::new();
         script_sig.push_slice(&sig_with_hashtype);
         script_sig.push_slice(&pk.to_compressed_bytes());
-        tx.inputs[idx].script_sig = script_sig;
+        script_sigs.push(script_sig);
+    }
+    drop(precomp);
+    for (inp, script_sig) in tx.inputs.iter_mut().zip(script_sigs) {
+        inp.script_sig = script_sig;
     }
     Ok(())
 }
@@ -279,12 +322,11 @@ pub fn build_transparent_tx(
             got: change_address.network(),
         });
     }
-    let non_coinbase: Vec<TransparentUtxo> = utxos
+    let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
         .filter(|u| !u.spent && !u.is_coinbase)
-        .cloned()
         .collect();
-    build_transparent_tx_with_change(keyring, &non_coinbase, recipients, fee_rate, || {
+    build_transparent_tx_from_candidates(keyring, candidates, recipients, fee_rate, || {
         Ok(*change_address)
     })
 }
@@ -305,12 +347,11 @@ pub fn build_transparent_tx_at_height(
             got: change_address.network(),
         });
     }
-    let mature: Vec<TransparentUtxo> = utxos
+    let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
         .filter(|u| !u.spent && u.is_mature(synced_height))
-        .cloned()
         .collect();
-    build_transparent_tx_with_change(keyring, &mature, recipients, fee_rate, || {
+    build_transparent_tx_from_candidates(keyring, candidates, recipients, fee_rate, || {
         Ok(*change_address)
     })
 }
@@ -318,6 +359,17 @@ pub fn build_transparent_tx_at_height(
 pub(crate) fn build_transparent_tx_with_change(
     keyring: &WalletKeyring,
     utxos: &[TransparentUtxo],
+    recipients: &[TransparentRecipient],
+    fee_rate: FeeRate,
+    alloc_change: impl FnOnce() -> Result<TransparentAddress, WalletError>,
+) -> Result<Transaction, WalletError> {
+    let candidates: Vec<&TransparentUtxo> = utxos.iter().filter(|u| !u.spent).collect();
+    build_transparent_tx_from_candidates(keyring, candidates, recipients, fee_rate, alloc_change)
+}
+
+fn build_transparent_tx_from_candidates(
+    keyring: &WalletKeyring,
+    candidates: Vec<&TransparentUtxo>,
     recipients: &[TransparentRecipient],
     fee_rate: FeeRate,
     alloc_change: impl FnOnce() -> Result<TransparentAddress, WalletError>,
@@ -353,7 +405,7 @@ pub(crate) fn build_transparent_tx_with_change(
     }
 
     let selection = select_utxos_from_candidates(
-        utxos.iter().filter(|u| !u.spent).cloned().collect(),
+        candidates,
         Amount::from_sat(target_sat),
         output_bytes,
         fee_rate,
@@ -423,15 +475,14 @@ pub fn build_spark_mint_tx_with_rng(
             got: change_address.network(),
         });
     }
-    let non_coinbase: Vec<TransparentUtxo> = utxos
+    let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
         .filter(|u| !u.spent && !u.is_coinbase)
-        .cloned()
         .collect();
-    build_spark_mint_tx_with_change(
+    build_spark_mint_tx_from_candidates(
         keyring,
         params,
-        &non_coinbase,
+        candidates,
         recipients,
         fee_rate,
         rng,
@@ -458,20 +509,46 @@ pub fn build_spark_mint_tx_at_height_with_rng(
             got: change_address.network(),
         });
     }
-    let mature: Vec<TransparentUtxo> = utxos
+    let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
         .filter(|u| !u.spent && u.is_mature(synced_height))
-        .cloned()
         .collect();
-    build_spark_mint_tx_with_change(keyring, params, &mature, recipients, fee_rate, rng, || {
-        Ok(*change_address)
-    })
+    build_spark_mint_tx_from_candidates(
+        keyring,
+        params,
+        candidates,
+        recipients,
+        fee_rate,
+        rng,
+        || Ok(*change_address),
+    )
 }
 
 pub(crate) fn build_spark_mint_tx_with_change(
     keyring: &WalletKeyring,
     params: &Params,
     utxos: &[TransparentUtxo],
+    recipients: &[SparkRecipient],
+    fee_rate: FeeRate,
+    rng: &mut impl CryptoRng,
+    alloc_change: impl FnOnce() -> Result<TransparentAddress, WalletError>,
+) -> Result<(Transaction, MintTransaction), WalletError> {
+    let candidates: Vec<&TransparentUtxo> = utxos.iter().filter(|u| !u.spent).collect();
+    build_spark_mint_tx_from_candidates(
+        keyring,
+        params,
+        candidates,
+        recipients,
+        fee_rate,
+        rng,
+        alloc_change,
+    )
+}
+
+fn build_spark_mint_tx_from_candidates(
+    keyring: &WalletKeyring,
+    params: &Params,
+    candidates: Vec<&TransparentUtxo>,
     recipients: &[SparkRecipient],
     fee_rate: FeeRate,
     rng: &mut impl CryptoRng,
@@ -511,7 +588,7 @@ pub(crate) fn build_spark_mint_tx_with_change(
     // Approximate serialized size of each OP_SPARKMINT output (~250 B per coin + ~70 B Schnorr proof).
     let estimated_mint_output_bytes = recipients.len() * 260 + 80;
     let selection = select_utxos_from_candidates(
-        utxos.iter().filter(|u| !u.spent).cloned().collect(),
+        candidates,
         Amount::from_sat(target_sat),
         estimated_mint_output_bytes,
         fee_rate,

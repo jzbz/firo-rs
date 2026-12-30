@@ -6,13 +6,15 @@
 //! - `FULL_DATASET_INIT_SIZE = 1.5 GiB`, growth `8 MiB / epoch`, `512` item parents
 //! - `L1_CACHE_SIZE = 16 KiB` (`4096` `u32` words)
 
-use alloc::vec;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use firo_primitives::Network;
 use sha3::{Digest, Keccak256, Keccak512};
 
 use crate::firopow::PowError;
+use crate::keccakf1600::{keccak512_words16, keccak512_words16_x4};
 
 /// Number of blocks per FiroPoW epoch (`ETHASH_EPOCH_LENGTH = 1300`).
 pub const EPOCH_LENGTH: u32 = 1300;
@@ -160,32 +162,19 @@ pub fn calculate_epoch_seed(epoch: u32) -> [u8; 32] {
 }
 
 #[inline]
-fn keccak512_64(input: &[u8; 64]) -> [u8; 64] {
-    Keccak512::digest(input).into()
-}
-
-#[inline]
 fn words_from_64(bytes: &[u8; 64]) -> [u32; 16] {
     let mut words = [0u32; 16];
-    for i in 0..16 {
-        words[i] = u32::from_le_bytes([
-            bytes[i * 4],
-            bytes[i * 4 + 1],
-            bytes[i * 4 + 2],
-            bytes[i * 4 + 3],
-        ]);
+    for (dst, chunk) in words.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *dst = u32::from_le_bytes(*chunk);
     }
     words
 }
 
-#[inline]
-fn bytes_from_16_words(words: &[u32; 16]) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&words[i].to_le_bytes());
-    }
-    out
-}
+/// 64-byte aligned Ethash light-cache item (`16 x u32`) so every random parent lookup
+/// hits a single hardware cache line instead of splitting across two lines under `mmap`.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+struct CacheItem([u32; 16]);
 
 /// Precomputed Lemire fastmod reciprocal `ceil(2^64 / d)` for `d >= 2`.
 #[inline]
@@ -208,14 +197,14 @@ pub struct EpochContext {
     pub(crate) epoch: u32,
     /// Number of 128-byte items in the full DAG dataset.
     pub(crate) full_dataset_num_items: usize,
-    /// Light cache stored as `[u32; 16]` little-endian words per 64-byte item.
-    light_cache: Vec<[u32; 16]>,
+    /// 64-byte aligned light cache stored as `[u32; 16]` little-endian words per 64-byte item.
+    light_cache: Vec<CacheItem>,
     /// Cached `light_cache.len() as u32` for fastmod indexing.
     num_cache_u32: u32,
     /// Precomputed Lemire fastmod reciprocal for `num_cache_u32`.
     fastmod_m: u64,
     /// Precomputed 16 KiB L1 cache (`4096` `u32` words = first 64 `hash2048` dataset items).
-    pub(crate) l1_cache: [u32; L1_CACHE_NUM_ITEMS],
+    pub(crate) l1_cache: Box<[u32; L1_CACHE_NUM_ITEMS]>,
 }
 
 impl EpochContext {
@@ -231,24 +220,28 @@ impl EpochContext {
         let num_cache_u32 = num_cache as u32;
         let fastmod_m = fastmod_compute_m(num_cache_u32);
 
-        let mut light_cache = vec![[0u32; 16]; num_cache];
-        let mut item: [u8; 64] = Keccak512::digest(seed).into();
-        light_cache[0] = words_from_64(&item);
-        for slot in light_cache.iter_mut().skip(1) {
-            item = keccak512_64(&item);
-            *slot = words_from_64(&item);
+        let mut light_cache = Vec::with_capacity(num_cache);
+        let init_bytes: [u8; 64] = Keccak512::digest(seed).into();
+        let mut item = words_from_64(&init_bytes);
+        light_cache.push(CacheItem(item));
+        for _ in 1..num_cache {
+            item = keccak512_words16(&item);
+            light_cache.push(CacheItem(item));
         }
 
         for _ in 0..LIGHT_CACHE_ROUNDS {
             for i in 0..num_cache {
-                let v = fastmod_u32(light_cache[i][0], fastmod_m, num_cache_u32) as usize;
+                let v = fastmod_u32(light_cache[i].0[0], fastmod_m, num_cache_u32) as usize;
                 let w = if i == 0 { num_cache - 1 } else { i - 1 };
                 let mut x_words = [0u32; 16];
-                for lane in 0..16 {
-                    x_words[lane] = light_cache[v][lane] ^ light_cache[w][lane];
+                for ((dst, &lv), &lw) in x_words
+                    .iter_mut()
+                    .zip(light_cache[v].0.iter())
+                    .zip(light_cache[w].0.iter())
+                {
+                    *dst = lv ^ lw;
                 }
-                let hashed = keccak512_64(&bytes_from_16_words(&x_words));
-                light_cache[i] = words_from_64(&hashed);
+                light_cache[i] = CacheItem(keccak512_words16(&x_words));
             }
         }
 
@@ -258,7 +251,7 @@ impl EpochContext {
             light_cache,
             num_cache_u32,
             fastmod_m,
-            l1_cache: [0u32; L1_CACHE_NUM_ITEMS],
+            l1_cache: Box::new([0u32; L1_CACHE_NUM_ITEMS]),
         };
 
         // Precompute the 16 KiB L1 cache (64 x 256-byte hash2048 items).
@@ -300,12 +293,22 @@ impl EpochContext {
 
     /// Returns the precomputed 16 KiB ProgPoW L1 cache (`4096` `u32` words).
     #[inline]
-    pub const fn l1_cache(&self) -> &[u32; L1_CACHE_NUM_ITEMS] {
+    pub fn l1_cache(&self) -> &[u32; L1_CACHE_NUM_ITEMS] {
         &self.l1_cache
     }
 
+    /// Approximate heap bytes occupied by this epoch context's light cache and L1 cache.
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        self.light_cache
+            .len()
+            .saturating_mul(core::mem::size_of::<CacheItem>())
+            .saturating_add(L1_CACHE_SIZE)
+    }
+
     /// Computes a 256-byte (`64 x u32`, `hash2048`) dataset item used by ProgPoW rounds
-    /// by interleaving all 4 independent 64-byte light-cache pointer-chasing lanes in lockstep.
+    /// by interleaving all 4 independent 64-byte light-cache pointer-chasing lanes in lockstep
+    /// with 4-way parallel Keccak-512 init and finalization.
     pub fn calculate_dataset_item_2048(&self, index: u32) -> [u32; 64] {
         let cache = self.light_cache.as_slice();
         let d = self.num_cache_u32;
@@ -318,31 +321,30 @@ impl EpochContext {
         let seed2 = (base + 2) as u32;
         let seed3 = (base + 3) as u32;
 
-        let mut mix0 = cache[(base % num_cache_u64) as usize];
-        let mut mix1 = cache[((base + 1) % num_cache_u64) as usize];
-        let mut mix2 = cache[((base + 2) % num_cache_u64) as usize];
-        let mut mix3 = cache[((base + 3) % num_cache_u64) as usize];
+        let mut mixes = [
+            cache[(base % num_cache_u64) as usize].0,
+            cache[((base + 1) % num_cache_u64) as usize].0,
+            cache[((base + 2) % num_cache_u64) as usize].0,
+            cache[((base + 3) % num_cache_u64) as usize].0,
+        ];
 
-        mix0[0] ^= seed0;
-        mix1[0] ^= seed1;
-        mix2[0] ^= seed2;
-        mix3[0] ^= seed3;
+        mixes[0][0] ^= seed0;
+        mixes[1][0] ^= seed1;
+        mixes[2][0] ^= seed2;
+        mixes[3][0] ^= seed3;
+        keccak512_words16_x4(&mut mixes);
 
-        mix0 = words_from_64(&keccak512_64(&bytes_from_16_words(&mix0)));
-        mix1 = words_from_64(&keccak512_64(&bytes_from_16_words(&mix1)));
-        mix2 = words_from_64(&keccak512_64(&bytes_from_16_words(&mix2)));
-        mix3 = words_from_64(&keccak512_64(&bytes_from_16_words(&mix3)));
-
+        let [mut mix0, mut mix1, mut mix2, mut mix3] = mixes;
         for round in 0..FULL_DATASET_ITEM_PARENTS {
             let word_idx = (round as usize) & 15;
             let p0 = fastmod_u32(fnv1(seed0 ^ round, mix0[word_idx]), m, d) as usize;
             let p1 = fastmod_u32(fnv1(seed1 ^ round, mix1[word_idx]), m, d) as usize;
             let p2 = fastmod_u32(fnv1(seed2 ^ round, mix2[word_idx]), m, d) as usize;
             let p3 = fastmod_u32(fnv1(seed3 ^ round, mix3[word_idx]), m, d) as usize;
-            let parent0 = &cache[p0];
-            let parent1 = &cache[p1];
-            let parent2 = &cache[p2];
-            let parent3 = &cache[p3];
+            let parent0 = &cache[p0].0;
+            let parent1 = &cache[p1].0;
+            let parent2 = &cache[p2].0;
+            let parent3 = &cache[p3].0;
             for w in 0..16 {
                 mix0[w] = fnv1(mix0[w], parent0[w]);
                 mix1[w] = fnv1(mix1[w], parent1[w]);
@@ -351,17 +353,118 @@ impl EpochContext {
             }
         }
 
-        let i0 = words_from_64(&keccak512_64(&bytes_from_16_words(&mix0)));
-        let i1 = words_from_64(&keccak512_64(&bytes_from_16_words(&mix1)));
-        let i2 = words_from_64(&keccak512_64(&bytes_from_16_words(&mix2)));
-        let i3 = words_from_64(&keccak512_64(&bytes_from_16_words(&mix3)));
+        let mut mixes = [mix0, mix1, mix2, mix3];
+        keccak512_words16_x4(&mut mixes);
 
         let mut out = [0u32; 64];
-        out[0..16].copy_from_slice(&i0);
-        out[16..32].copy_from_slice(&i1);
-        out[32..48].copy_from_slice(&i2);
-        out[48..64].copy_from_slice(&i3);
+        out[0..16].copy_from_slice(&mixes[0]);
+        out[16..32].copy_from_slice(&mixes[1]);
+        out[32..48].copy_from_slice(&mixes[2]);
+        out[48..64].copy_from_slice(&mixes[3]);
         out
+    }
+}
+
+/// 2-slot LRU cache of [`EpochContext`]s that avoids thrashing across epoch
+/// boundaries and reorgs while evicting the older slot before allocating a new
+/// epoch so peak memory never holds three light caches simultaneously.
+#[derive(Default, Clone)]
+pub struct EpochCache {
+    slots: [Option<Arc<EpochContext>>; 2],
+}
+
+impl EpochCache {
+    /// Creates an empty 2-slot [`EpochCache`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            slots: [None, None],
+        }
+    }
+
+    /// Returns `true` if `epoch` is already present in either LRU slot.
+    #[inline]
+    pub fn contains(&self, epoch: u32) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|c| c.epoch() == epoch))
+    }
+
+    /// Returns a cached [`EpochContext`] for `epoch` without building on a miss.
+    pub fn get_cached(&mut self, epoch: u32) -> Option<Arc<EpochContext>> {
+        if let Some(ctx) = &self.slots[0]
+            && ctx.epoch() == epoch
+        {
+            return Some(Arc::clone(ctx));
+        }
+        if let Some(ctx) = &self.slots[1]
+            && ctx.epoch() == epoch
+        {
+            self.slots.swap(0, 1);
+            return self.slots[0].as_ref().map(Arc::clone);
+        }
+        None
+    }
+
+    /// Inserts a prebuilt [`EpochContext`] into slot 0, evicting the oldest slot first.
+    pub fn insert(&mut self, ctx: Arc<EpochContext>) {
+        let epoch = ctx.epoch();
+        if let Some(cur) = &self.slots[0]
+            && cur.epoch() == epoch
+        {
+            return;
+        }
+        if let Some(old) = &self.slots[1]
+            && old.epoch() == epoch
+        {
+            self.slots.swap(0, 1);
+            return;
+        }
+        self.slots[1] = None;
+        self.slots[1] = self.slots[0].take();
+        self.slots[0] = Some(ctx);
+    }
+
+    /// Drops the secondary LRU slot (retaining only the most recent active epoch) to
+    /// reduce steady-state resident memory.
+    #[inline]
+    pub fn shrink_to_one(&mut self) {
+        self.slots[1] = None;
+    }
+
+    /// Total approximate heap footprint in bytes of all cached [`EpochContext`] slots.
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        self.slots.iter().flatten().map(|c| c.memory_bytes()).sum()
+    }
+
+    /// Returns the [`EpochContext`] for `epoch`, validating against
+    /// [`MAX_SUPPORTED_EPOCH`] and building/caching on a miss.
+    pub fn try_get_or_build(&mut self, epoch: u32) -> Result<Arc<EpochContext>, PowError> {
+        if let Some(ctx) = self.get_cached(epoch) {
+            return Ok(ctx);
+        }
+        if epoch > MAX_SUPPORTED_EPOCH {
+            return Err(PowError::EpochOutOfRange(epoch));
+        }
+        // Evict the oldest slot BEFORE allocating so peak memory never holds three epochs.
+        self.slots[1] = None;
+        let built = Arc::new(EpochContext::new(epoch));
+        self.slots[1] = self.slots[0].take();
+        self.slots[0] = Some(Arc::clone(&built));
+        Ok(built)
+    }
+
+    /// Returns the [`EpochContext`] for `epoch`, building and caching it on a miss.
+    pub fn get_or_build(&mut self, epoch: u32) -> Arc<EpochContext> {
+        if let Some(ctx) = self.get_cached(epoch) {
+            return ctx;
+        }
+        self.slots[1] = None;
+        let built = Arc::new(EpochContext::new(epoch));
+        self.slots[1] = self.slots[0].take();
+        self.slots[0] = Some(Arc::clone(&built));
+        built
     }
 }
 
@@ -403,5 +506,28 @@ mod tests {
                 assert_eq!(fastmod_u32(n, m, d), n % d, "mismatch for {n} % {d}");
             }
         }
+    }
+
+    #[test]
+    fn epoch_cache_lru_insert_promote_and_shrink() {
+        let mut cache = EpochCache::new();
+        assert_eq!(cache.memory_bytes(), 0);
+        assert!(!cache.contains(0));
+
+        // Build epoch 0 once and verify cache hit, memory_bytes, and shrink_to_one.
+        let ctx0 = cache.try_get_or_build(0).unwrap();
+        assert!(cache.contains(0));
+        assert!(ctx0.memory_bytes() > 16 * 1024 * 1024);
+        assert_eq!(cache.memory_bytes(), ctx0.memory_bytes());
+        assert!(Arc::ptr_eq(&ctx0, &cache.get_cached(0).unwrap()));
+
+        // Re-inserting epoch 0 is a no-op; out-of-range epoch is rejected without evicting.
+        cache.insert(Arc::clone(&ctx0));
+        assert!(cache.try_get_or_build(MAX_SUPPORTED_EPOCH + 1).is_err());
+        assert!(cache.contains(0));
+
+        cache.shrink_to_one();
+        assert!(cache.contains(0));
+        assert_eq!(cache.memory_bytes(), ctx0.memory_bytes());
     }
 }
