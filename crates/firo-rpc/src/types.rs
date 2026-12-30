@@ -223,16 +223,20 @@ pub struct TxOutInfo {
 }
 
 /// Response from `getsparkbalance` and `getsparkaddressbalance` (amounts in satoshis).
+///
+/// Accepts both `getsparkbalance` keys (`"availableBalance"`, etc.) and
+/// `getsparkaddressbalance`'s `firod v0.14.18.2` keys with trailing `": "`
+/// (`"availableBalance: "`, `"unconfirmedBalance: "`, `"fullBalance: "`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparkBalance {
     /// Confirmed, spendable Spark balance in satoshis.
-    #[serde(rename = "availableBalance")]
+    #[serde(rename = "availableBalance", alias = "availableBalance: ")]
     pub available_balance: u64,
     /// Unconfirmed Spark balance in satoshis.
-    #[serde(rename = "unconfirmedBalance")]
+    #[serde(rename = "unconfirmedBalance", alias = "unconfirmedBalance: ")]
     pub unconfirmed_balance: u64,
     /// Total (confirmed + unconfirmed) Spark balance in satoshis.
-    #[serde(rename = "fullBalance")]
+    #[serde(rename = "fullBalance", alias = "fullBalance: ")]
     pub full_balance: u64,
 }
 
@@ -241,6 +245,21 @@ pub struct SparkBalance {
 pub struct SparkNameData {
     /// Spark address bound to the name (empty if unregistered or expired).
     #[serde(default)]
+    pub address: String,
+    /// Block height until which the Spark Name remains valid.
+    #[serde(default, rename = "validUntil")]
+    pub valid_until: u64,
+    /// Optional additional metadata string registered with the name.
+    #[serde(default, rename = "additionalInfo")]
+    pub additional_info: String,
+}
+
+/// Single entry returned by `getsparknames` in `firod v0.14.18.2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SparkNameEntry {
+    /// Registered Spark name.
+    pub name: String,
+    /// Spark address bound to `name`.
     pub address: String,
     /// Block height until which the Spark Name remains valid.
     #[serde(default, rename = "validUntil")]
@@ -260,9 +279,11 @@ pub struct SparkSpendRecipient {
     /// Optional Spark encrypted memo string.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memo: Option<String>,
-    /// Whether to deduct the transaction fee from this recipient's amount.
+    /// Whether to deduct the transaction fee from this recipient's amount
+    /// (serialized as `firod`'s mandatory `"subtractFee"` field, defaulting to `false`).
     #[serde(
-        rename = "subtractFeeFromAmount",
+        rename = "subtractFee",
+        alias = "subtractFeeFromAmount",
         skip_serializing_if = "Option::is_none"
     )]
     pub subtract_fee_from_amount: Option<bool>,

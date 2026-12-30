@@ -1,11 +1,11 @@
 //! Async JSON-RPC client for `firod`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use firo_hashes::{BlockHash, Txid, Uint256};
-use firo_primitives::encoding::{EncodeError, deserialize, serialize};
+use firo_primitives::encoding::{EncodeError, deserialize, try_serialize};
 use firo_primitives::{Block, BlockHeader, Network, Transaction};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ use crate::auth::RpcAuth;
 use crate::error::RpcError;
 use crate::types::{
     BlockHeaderInfo, BlockchainInfo, MempoolInfo, MiningInfo, NetworkInfo, PeerInfo, SparkBalance,
-    SparkNameData, SparkSpendRecipient, TxOutInfo,
+    SparkNameData, SparkNameEntry, SparkSpendRecipient, TxOutInfo,
 };
 
 #[derive(Serialize)]
@@ -32,19 +32,46 @@ struct JsonRpcErrorObj {
     message: String,
 }
 
-fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+fn option_none<T>() -> Option<T> {
+    None
+}
+
+fn deserialize_present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
 where
+    T: Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
-struct JsonRpcResponse {
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct JsonRpcResponse<T = Value> {
     id: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_present_value")]
-    result: Option<Value>,
+    #[serde(default = "option_none", deserialize_with = "deserialize_present")]
+    result: Option<T>,
     error: Option<JsonRpcErrorObj>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrSingleArray {
+    Single(String),
+    Array(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SparkAddressList {
+    Map(BTreeMap<String, String>),
+    Array(Vec<String>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SparkNamesList {
+    Entries(Vec<SparkNameEntry>),
+    Strings(Vec<String>),
 }
 
 /// Maximum HTTP response body size buffered by [`FiroRpcClient`] (128 MiB, sufficient
@@ -81,12 +108,12 @@ async fn read_bounded_text(mut resp: reqwest::Response, limit: usize) -> Result<
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-fn attach_auth_header(
+async fn attach_auth_header(
     req: reqwest::RequestBuilder,
     auth: &RpcAuth,
 ) -> Result<reqwest::RequestBuilder, RpcError> {
     use zeroize::Zeroize;
-    if let Some(mut auth_hdr) = auth.authorization_header()? {
+    if let Some(mut auth_hdr) = auth.authorization_header_async().await? {
         let res = reqwest::header::HeaderValue::from_str(&auth_hdr).map_err(|_| {
             RpcError::InvalidParameter("invalid Authorization header value".to_string())
         });
@@ -160,6 +187,16 @@ impl FiroRpcClient {
 
     /// Invokes an arbitrary `firod` RPC method and returns the raw JSON `result` value.
     pub async fn call_raw(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
+        self.call(method, params).await
+    }
+
+    /// Invokes a `firod` RPC method and deserializes the JSON `result` directly into `T`
+    /// without constructing an intermediate `serde_json::Value` DOM.
+    pub async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &[Value],
+    ) -> Result<T, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = JsonRpcRequest {
             jsonrpc: "1.0",
@@ -168,58 +205,66 @@ impl FiroRpcClient {
             params,
         };
 
-        let req = attach_auth_header(self.http.post(&self.url).json(&body), &self.auth)?;
+        let req = attach_auth_header(self.http.post(&self.url).json(&body), &self.auth).await?;
 
         let resp = req.send().await?;
         let status = resp.status();
         let text = read_bounded_text(resp, MAX_RPC_RESPONSE_BYTES).await?;
 
         // Bitcoin/Firo Core returns HTTP 500 with a JSON-RPC error payload on RPC errors;
-        // try decoding JSON first so structured error codes/messages are preserved.
-        match serde_json::from_str::<JsonRpcResponse>(&text) {
-            Ok(parsed) => {
-                if let Some(err) = parsed.error {
-                    return Err(RpcError::Rpc {
-                        code: err.code,
-                        message: err.message,
+        // try decoding typed JSON first, falling back to untyped error extraction on failure
+        // so structured JSON-RPC errors (where `result: null` may not deserialize as `T`)
+        // are always preserved.
+        if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse<T>>(&text) {
+            if let Some(err) = parsed.error {
+                return Err(RpcError::Rpc {
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+            if status.is_success() {
+                if parsed.id != Some(id) {
+                    return Err(RpcError::ResponseIdMismatch {
+                        expected: id,
+                        got: parsed.id,
                     });
                 }
-                if status.is_success() {
-                    if parsed.id != Some(id) {
-                        return Err(RpcError::ResponseIdMismatch {
-                            expected: id,
-                            got: parsed.id,
-                        });
-                    }
-                    parsed.result.ok_or(RpcError::MissingResult)
-                } else {
-                    Err(RpcError::HttpStatus {
-                        status: status.as_u16(),
-                        body: truncate_error_body(&text),
-                    })
-                }
+                return parsed.result.ok_or(RpcError::MissingResult);
             }
-            Err(e) => {
-                if status.is_success() {
-                    Err(e.into())
-                } else {
-                    Err(RpcError::HttpStatus {
-                        status: status.as_u16(),
-                        body: truncate_error_body(&text),
-                    })
-                }
+            return Err(RpcError::HttpStatus {
+                status: status.as_u16(),
+                body: truncate_error_body(&text),
+            });
+        }
+
+        // If `result` is `null` alongside a JSON-RPC `error` object, decode the error cleanly.
+        if let Ok(parsed) = serde_json::from_str::<JsonRpcResponse<Value>>(&text) {
+            if let Some(err) = parsed.error {
+                return Err(RpcError::Rpc {
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+            if !status.is_success() {
+                return Err(RpcError::HttpStatus {
+                    status: status.as_u16(),
+                    body: truncate_error_body(&text),
+                });
             }
         }
-    }
 
-    /// Invokes a `firod` RPC method and deserializes the JSON `result` into `T`.
-    pub async fn call<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: &[Value],
-    ) -> Result<T, RpcError> {
-        let value = self.call_raw(method, params).await?;
-        Ok(serde_json::from_value(value)?)
+        if status.is_success() {
+            // Re-run typed deserialize to surface the exact serde_json error for `T`.
+            Err(serde_json::from_str::<JsonRpcResponse<T>>(&text)
+                .err()
+                .expect("typed parse failed above")
+                .into())
+        } else {
+            Err(RpcError::HttpStatus {
+                status: status.as_u16(),
+                body: truncate_error_body(&text),
+            })
+        }
     }
 
     /// Sends a JSON-RPC batch request and returns results ordered to match `requests`.
@@ -246,7 +291,8 @@ impl FiroRpcClient {
             })
             .collect();
 
-        let req = attach_auth_header(self.http.post(&self.url).json(&wire_reqs), &self.auth)?;
+        let req =
+            attach_auth_header(self.http.post(&self.url).json(&wire_reqs), &self.auth).await?;
 
         let resp = req.send().await?;
         let status = resp.status();
@@ -489,7 +535,7 @@ impl FiroRpcClient {
         tx: &Transaction,
         allow_high_fees: bool,
     ) -> Result<Txid, RpcError> {
-        let tx_hex = encode_hex(&serialize(tx));
+        let tx_hex = encode_hex(&try_serialize(tx)?);
         self.send_raw_transaction_hex(&tx_hex, allow_high_fees)
             .await
     }
@@ -522,7 +568,8 @@ impl FiroRpcClient {
     ///
     /// Returns `Ok(None)` on acceptance or `Ok(Some(reason))` if rejected by `firod`.
     pub async fn submit_block(&self, block: &Block) -> Result<Option<String>, RpcError> {
-        let hex_str = encode_hex(&serialize(block));
+        let raw = try_serialize(block)?;
+        let hex_str = encode_hex(&raw);
         let val = self.call_raw("submitblock", &[json!(hex_str)]).await?;
         if val.is_null() {
             Ok(None)
@@ -630,9 +677,14 @@ impl FiroRpcClient {
         .await
     }
 
-    /// Calls `spork show`.
+    /// Calls `spork list` (Firo Core `src/rpc/rpcevo.cpp:1283` subcommand for active sporks).
+    pub async fn spork_list(&self) -> Result<Value, RpcError> {
+        self.call_raw("spork", &[json!("list")]).await
+    }
+
+    /// Alias for [`Self::spork_list`] calling `spork list` (matching `firod v0.14.18.2`).
     pub async fn spork_show(&self) -> Result<Value, RpcError> {
-        self.call_raw("spork", &[json!("show")]).await
+        self.spork_list().await
     }
 
     /// Calls `znode count`.
@@ -644,19 +696,60 @@ impl FiroRpcClient {
     // Spark & Spark Names RPCs
     // -------------------------------------------------------------------------
 
-    /// Calls `getnewsparkaddress`.
+    /// Calls `getnewsparkaddress` (`firod` returns a 1-element JSON array `["sm1..."]`).
     pub async fn get_new_spark_address(&self) -> Result<String, RpcError> {
-        self.call("getnewsparkaddress", &[]).await
+        match self
+            .call::<StringOrSingleArray>("getnewsparkaddress", &[])
+            .await?
+        {
+            StringOrSingleArray::Single(s) => Ok(s),
+            StringOrSingleArray::Array(mut arr) if arr.len() == 1 => Ok(arr.remove(0)),
+            StringOrSingleArray::Array(_) => Err(RpcError::MissingResult),
+        }
     }
 
-    /// Calls `getsparkdefaultaddress`.
+    /// Calls `getsparkdefaultaddress` (`firod` returns a 1-element JSON array `["sm1..."]`).
     pub async fn get_spark_default_address(&self) -> Result<String, RpcError> {
-        self.call("getsparkdefaultaddress", &[]).await
+        match self
+            .call::<StringOrSingleArray>("getsparkdefaultaddress", &[])
+            .await?
+        {
+            StringOrSingleArray::Single(s) => Ok(s),
+            StringOrSingleArray::Array(mut arr) if arr.len() == 1 => Ok(arr.remove(0)),
+            StringOrSingleArray::Array(_) => Err(RpcError::MissingResult),
+        }
     }
 
-    /// Calls `getallsparkaddresses`.
+    /// Calls `getallsparkaddresses`, returning addresses ordered by numeric diversifier
+    /// (`firod` returns a JSON object `{"0": "sm1...", "1": "sm1..."}`).
     pub async fn get_all_spark_addresses(&self) -> Result<Vec<String>, RpcError> {
-        self.call("getallsparkaddresses", &[]).await
+        match self
+            .call::<SparkAddressList>("getallsparkaddresses", &[])
+            .await?
+        {
+            SparkAddressList::Array(v) => Ok(v),
+            SparkAddressList::Map(m) => {
+                let mut pairs: Vec<(i64, String, String)> = m
+                    .into_iter()
+                    .map(|(k, v)| (k.parse::<i64>().unwrap_or(i64::MAX), k, v))
+                    .collect();
+                pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                Ok(pairs.into_iter().map(|(_, _, addr)| addr).collect())
+            }
+        }
+    }
+
+    /// Calls `getallsparkaddresses` and returns the `(diversifier -> address)` map directly.
+    pub async fn get_all_spark_addresses_map(&self) -> Result<BTreeMap<i32, String>, RpcError> {
+        let raw: BTreeMap<String, String> = self.call("getallsparkaddresses", &[]).await?;
+        let mut out = BTreeMap::new();
+        for (k, v) in raw {
+            let div = k.parse::<i32>().map_err(|_| {
+                RpcError::InvalidParameter(format!("invalid diversifier key in RPC response: {k}"))
+            })?;
+            out.insert(div, v);
+        }
+        Ok(out)
     }
 
     /// Calls `getsparkbalance`.
@@ -669,16 +762,31 @@ impl FiroRpcClient {
         self.call("getsparkaddressbalance", &[json!(address)]).await
     }
 
-    /// Calls `mintspark` with a map of `{ spark_address: amount_firo }`.
+    /// Calls `mintspark` with `{"address": {"amount": n, "memo": ""}}` (matching `firod v0.14.18.2`).
     pub async fn mint_spark(&self, outputs: &[(&str, f64)]) -> Result<Value, RpcError> {
+        let with_memos: Vec<(&str, f64, &str)> =
+            outputs.iter().map(|&(addr, amt)| (addr, amt, "")).collect();
+        self.mint_spark_with_memos(&with_memos).await
+    }
+
+    /// Calls `mintspark` with `{"address": {"amount": n, "memo": "..."}}` entries.
+    pub async fn mint_spark_with_memos(
+        &self,
+        outputs: &[(&str, f64, &str)],
+    ) -> Result<Value, RpcError> {
         let mut map = serde_json::Map::with_capacity(outputs.len());
-        for &(addr, amount) in outputs {
+        for &(addr, amount, memo) in outputs {
             if !amount.is_finite() || amount <= 0.0 {
                 return Err(RpcError::InvalidParameter(format!(
                     "mint_spark amount for {addr} must be finite and positive, got {amount}"
                 )));
             }
-            if map.insert(addr.to_string(), json!(amount)).is_some() {
+            let mut entry = serde_json::Map::new();
+            entry.insert("amount".to_string(), json!(amount));
+            if !memo.is_empty() {
+                entry.insert("memo".to_string(), json!(memo));
+            }
+            if map.insert(addr.to_string(), Value::Object(entry)).is_some() {
                 return Err(RpcError::InvalidParameter(format!(
                     "duplicate destination address in mint_spark: {addr}"
                 )));
@@ -687,8 +795,8 @@ impl FiroRpcClient {
         self.call_raw("mintspark", &[Value::Object(map)]).await
     }
 
-    /// Calls `spendspark` with recipient objects (`address`, `amount`, optional `memo`,
-    /// optional `subtractFeeFromAmount`).
+    /// Calls `spendspark` with recipient objects (`amount`, optional `memo`, mandatory
+    /// `subtractFee` boolean matching `firod v0.14.18.2`).
     pub async fn spend_spark(&self, recipients: &[SparkSpendRecipient]) -> Result<Value, RpcError> {
         let mut map = serde_json::Map::with_capacity(recipients.len());
         for r in recipients {
@@ -703,9 +811,10 @@ impl FiroRpcClient {
             if let Some(memo) = &r.memo {
                 entry.insert("memo".to_string(), json!(memo));
             }
-            if let Some(sub) = r.subtract_fee_from_amount {
-                entry.insert("subtractFeeFromAmount".to_string(), json!(sub));
-            }
+            entry.insert(
+                "subtractFee".to_string(),
+                json!(r.subtract_fee_from_amount.unwrap_or(false)),
+            );
             if map
                 .insert(r.address.clone(), Value::Object(entry))
                 .is_some()
@@ -764,16 +873,11 @@ impl FiroRpcClient {
         self.call("getsparklatestcoinid", &[]).await
     }
 
-    /// Calls `getusedcoinstags [start_block_hash]`.
-    pub async fn get_used_coin_tags(
-        &self,
-        start_block_hash: Option<&BlockHash>,
-    ) -> Result<Value, RpcError> {
-        let params = match start_block_hash {
-            Some(hash) => vec![json!(hash.to_string())],
-            None => Vec::new(),
-        };
-        self.call_raw("getusedcoinstags", &params).await
+    /// Calls `getusedcoinstags "<start_number>"` (`firod` `src/rpc/misc.cpp:1352` requires
+    /// a single decimal string specifying how many tags the caller already has).
+    pub async fn get_used_coin_tags(&self, start_number: u64) -> Result<Value, RpcError> {
+        self.call_raw("getusedcoinstags", &[json!(start_number.to_string())])
+            .await
     }
 
     /// Calls `getsparknamedata <name>`.
@@ -781,9 +885,21 @@ impl FiroRpcClient {
         self.call("getsparknamedata", &[json!(name)]).await
     }
 
-    /// Calls `getsparknames`.
+    /// Calls `getsparknames`, returning the list of registered Spark name strings
+    /// (parsing `firod`'s array of `{name, address, validUntil, additionalInfo}` objects).
     pub async fn get_spark_names(&self) -> Result<Vec<String>, RpcError> {
-        self.call("getsparknames", &[]).await
+        match self.call::<SparkNamesList>("getsparknames", &[]).await? {
+            SparkNamesList::Entries(entries) => Ok(entries.into_iter().map(|e| e.name).collect()),
+            SparkNamesList::Strings(names) => Ok(names),
+        }
+    }
+
+    /// Calls `getsparknames` and returns full [`SparkNameEntry`] metadata records.
+    pub async fn get_spark_name_entries(
+        &self,
+        only_own: bool,
+    ) -> Result<Vec<SparkNameEntry>, RpcError> {
+        self.call("getsparknames", &[json!(only_own)]).await
     }
 
     /// Calls `registersparkname <name> <spark_address> <valid_years> [additional_info]`.

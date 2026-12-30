@@ -26,7 +26,7 @@ pub use client::FiroRpcClient;
 pub use error::RpcError;
 pub use types::{
     BlockHeaderInfo, BlockchainInfo, MempoolInfo, MiningInfo, NetworkInfo, PeerInfo, SparkBalance,
-    SparkNameData, SparkSpendRecipient, TxOutInfo, TxOutScriptPubKey,
+    SparkNameData, SparkNameEntry, SparkSpendRecipient, TxOutInfo, TxOutScriptPubKey,
 };
 
 #[cfg(test)]
@@ -493,5 +493,166 @@ mod tests {
         assert_eq!(res.len(), 2);
         assert!(matches!(res[0], Err(RpcError::Rpc { code: -5, .. })));
         assert!(matches!(res[1], Err(RpcError::Rpc { code: -5, .. })));
+    }
+
+    #[tokio::test]
+    async fn firod_v0_14_18_2_spark_and_spork_rpc_schemas() {
+        let auth = RpcAuth::user_pass("firouser", "firopass");
+        let expected_hdr = auth.authorization_header().unwrap().unwrap();
+        let expected_hdr_static: &'static str = Box::leak(expected_hdr.into_boxed_str());
+
+        let url = spawn_mock_server(expected_hdr_static, move |req| {
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let params = req["params"].as_array().unwrap();
+            match method {
+                "spork" => {
+                    assert_eq!(params, &[json!("list")]);
+                    (
+                        200,
+                        json!({"id": id, "result": {"SPORK_SPARK": 1}, "error": null}),
+                    )
+                }
+                "getnewsparkaddress" => (
+                    200,
+                    json!({"id": id, "result": ["sm1newaddr"], "error": null}),
+                ),
+                "getsparkdefaultaddress" => (
+                    200,
+                    json!({"id": id, "result": ["sm1defaultaddr"], "error": null}),
+                ),
+                "getallsparkaddresses" => (
+                    200,
+                    json!({
+                        "id": id,
+                        "result": {"2": "sm1addr2", "0": "sm1addr0", "1": "sm1addr1"},
+                        "error": null
+                    }),
+                ),
+                "getsparkbalance" | "getsparkaddressbalance" => (
+                    200,
+                    json!({
+                        "id": id,
+                        "result": {
+                            "availableBalance: ": 1000u64,
+                            "unconfirmedBalance: ": 250u64,
+                            "fullBalance: ": 1250u64
+                        },
+                        "error": null
+                    }),
+                ),
+                "mintspark" => {
+                    let obj = params[0].as_object().unwrap();
+                    let entry = obj["sm1mint"].as_object().unwrap();
+                    assert_eq!(entry["amount"].as_f64(), Some(2.5));
+                    if let Some(m) = entry.get("memo") {
+                        assert_eq!(m.as_str(), Some("hello"));
+                    }
+                    (200, json!({"id": id, "result": ["txid1"], "error": null}))
+                }
+                "spendspark" => {
+                    let obj = params[0].as_object().unwrap();
+                    let entry = obj["sm1dest"].as_object().unwrap();
+                    assert_eq!(entry["amount"].as_f64(), Some(1.25));
+                    assert_eq!(entry["subtractFee"].as_bool(), Some(false));
+                    assert!(entry.get("subtractFeeFromAmount").is_none());
+                    (200, json!({"id": id, "result": "spendtxid", "error": null}))
+                }
+                "getusedcoinstags" => {
+                    assert_eq!(params, &[json!("42")]);
+                    (200, json!({"id": id, "result": ["taghex"], "error": null}))
+                }
+                "getsparknames" => (
+                    200,
+                    json!({
+                        "id": id,
+                        "result": [{
+                            "name": "alice",
+                            "address": "sm1alice",
+                            "validUntil": 1_500_000u64,
+                            "additionalInfo": "bio"
+                        }],
+                        "error": null
+                    }),
+                ),
+                "submitblock" => {
+                    assert_ne!(params[0].as_str().unwrap(), "");
+                    (200, json!({"id": id, "result": null, "error": null}))
+                }
+                _ => (
+                    500,
+                    json!({"id": id, "result": null, "error": {"code": -32601, "message": "unexpected"}}),
+                ),
+            }
+        })
+        .await;
+
+        let client = FiroRpcClient::new(url, auth).unwrap();
+
+        assert_eq!(client.spork_list().await.unwrap()["SPORK_SPARK"], 1);
+        assert_eq!(client.spork_show().await.unwrap()["SPORK_SPARK"], 1);
+        assert_eq!(client.get_new_spark_address().await.unwrap(), "sm1newaddr");
+        assert_eq!(
+            client.get_spark_default_address().await.unwrap(),
+            "sm1defaultaddr"
+        );
+        assert_eq!(
+            client.get_all_spark_addresses().await.unwrap(),
+            vec!["sm1addr0", "sm1addr1", "sm1addr2"]
+        );
+        let addr_map = client.get_all_spark_addresses_map().await.unwrap();
+        assert_eq!(addr_map.get(&0).map(String::as_str), Some("sm1addr0"));
+        assert_eq!(addr_map.get(&2).map(String::as_str), Some("sm1addr2"));
+
+        let bal = client.get_spark_balance().await.unwrap();
+        assert_eq!(bal.available_balance, 1000);
+        assert_eq!(bal.unconfirmed_balance, 250);
+        assert_eq!(bal.full_balance, 1250);
+        let addr_bal = client.get_spark_address_balance("sm1addr0").await.unwrap();
+        assert_eq!(addr_bal, bal);
+
+        client.mint_spark(&[("sm1mint", 2.5)]).await.unwrap();
+        client
+            .mint_spark_with_memos(&[("sm1mint", 2.5, "hello")])
+            .await
+            .unwrap();
+        client
+            .spend_spark(&[SparkSpendRecipient {
+                address: "sm1dest".to_string(),
+                amount: 1.25,
+                memo: Some("memo".to_string()),
+                subtract_fee_from_amount: None,
+            }])
+            .await
+            .unwrap();
+        let tags = client.get_used_coin_tags(42).await.unwrap();
+        assert_eq!(tags, json!(["taghex"]));
+
+        assert_eq!(client.get_spark_names().await.unwrap(), vec!["alice"]);
+        let entries = client.get_spark_name_entries(false).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "alice");
+        assert_eq!(entries[0].valid_until, 1_500_000);
+
+        let genesis = Block::genesis(Network::Mainnet);
+        assert_eq!(client.submit_block(&genesis).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn cookie_file_auth_async_matches_sync() {
+        let dir =
+            std::env::temp_dir().join(format!("firo-rpc-async-cookie-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cookie_path = default_cookie_path(&dir, Network::Mainnet);
+        std::fs::write(&cookie_path, "__cookie__:async_token_456\n").unwrap();
+
+        let auth = RpcAuth::cookie_file(&cookie_path);
+        assert_eq!(
+            auth.authorization_header_async().await.unwrap(),
+            auth.authorization_header().unwrap()
+        );
+
+        let _ = std::fs::remove_file(&cookie_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -785,12 +785,8 @@ impl HeadersMessage {
         let mut headers = Vec::with_capacity(count.min(bytes.len()).min(1024));
         for _ in 0..count {
             let header = BlockHeader::decode_for_network(&mut bytes, network, false)?;
-            let tx_count = CompactSize::consensus_decode(&mut bytes)?;
-            if tx_count.0 != 0 {
-                return Err(EncodeError::InvalidData(
-                    "non-zero tx_count in headers message",
-                ));
-            }
+            // Match Firo Core `net_processing.cpp:2774`: consume and ignore `tx_count`.
+            let _tx_count = CompactSize::consensus_decode(&mut bytes)?;
             headers.push(header);
         }
         if !bytes.is_empty() {
@@ -1084,7 +1080,7 @@ impl NetworkMessage {
         Ok(RawMessage::new(network.magic(), self.command(), payload))
     }
 
-    fn decode_known_command(
+    pub(crate) fn decode_known_command(
         command: &str,
         p: &[u8],
         network: Network,

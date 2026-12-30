@@ -93,6 +93,30 @@ impl RpcAuth {
             }
         }
     }
+
+    /// Async counterpart to [`Self::authorization_header`] that uses `tokio::fs` for
+    /// [`Self::CookieFile`] so async RPC calls never block Tokio worker threads.
+    pub async fn authorization_header_async(&self) -> Result<Option<String>, RpcError> {
+        match self {
+            Self::None | Self::UserPass { .. } => self.authorization_header(),
+            Self::CookieFile(path) => {
+                let mut contents = tokio::fs::read_to_string(path)
+                    .await
+                    .map_err(RpcError::CookieIo)?;
+                let trimmed = contents.trim();
+                let res = if trimmed.contains(':') {
+                    let mut encoded = STANDARD.encode(trimmed.as_bytes());
+                    let header = format!("Basic {encoded}");
+                    encoded.zeroize();
+                    Ok(Some(header))
+                } else {
+                    Err(RpcError::InvalidCookieFormat)
+                };
+                contents.zeroize();
+                res
+            }
+        }
+    }
 }
 
 /// Computes the conventional `firod` `.cookie` file path inside `data_dir` for `network`.

@@ -193,6 +193,12 @@ async fn mainnet_p2p_crawl_headers_blocks_mnlist_and_mempool() {
         }
     }
     println!("[ping] pong ok");
+    if peer.peer_version().is_some_and(|v| v.version >= 90030) {
+        assert!(
+            peer.peer_supports_addrv2(),
+            "expected BIP155 sendaddrv2 negotiation with Firo v0.14.18+ peer"
+        );
+    }
 
     // 4. `getheaders` from mainnet genesis.
     let genesis_hash = Network::Mainnet.params().genesis_hash;

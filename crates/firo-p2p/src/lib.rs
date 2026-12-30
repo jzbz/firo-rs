@@ -347,9 +347,9 @@ mod tests {
             .unwrap();
             peer.send(&NetworkMessage::Verack).await.unwrap();
 
-            // Expect client's sendaddrv2 then verack.
-            assert_eq!(peer.recv().await.unwrap(), NetworkMessage::SendAddrV2);
+            // Expect client's verack then sendaddrv2 (matching firod v0.14.18.2 ordering).
             assert_eq!(peer.recv().await.unwrap(), NetworkMessage::Verack);
+            assert_eq!(peer.recv().await.unwrap(), NetworkMessage::SendAddrV2);
         });
 
         let mut cli_cfg = PeerConfig::new(Network::Mainnet);

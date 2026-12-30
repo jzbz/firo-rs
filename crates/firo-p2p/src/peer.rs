@@ -11,9 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 use crate::error::P2pError;
-use crate::frame::{
-    MAX_MESSAGE_PAYLOAD, MESSAGE_HEADER_SIZE, MessageHeader, RawMessage, payload_checksum,
-};
+use crate::frame::{MAX_MESSAGE_PAYLOAD, MESSAGE_HEADER_SIZE, MessageHeader, payload_checksum};
 use crate::messages::{
     BlockLocatorMessage, DEFAULT_USER_AGENT, Inventory, MIN_PEER_PROTO_VERSION, NetworkMessage,
     PROTOCOL_VERSION, ServiceFlags, TimestampedNetAddr, VersionMessage,
@@ -127,6 +125,9 @@ pub struct PeerConnection {
     read_buf: Vec<u8>,
     read_pos: usize,
 }
+
+/// Maximum frame payload size accepted prior to completing the `version`/`verack` handshake (256 KiB).
+const MAX_PRE_HANDSHAKE_FRAME_PAYLOAD: usize = 256 * 1024;
 
 impl PeerConnection {
     /// Connects to `addr` over TCP and performs the Firo `version`/`verack` handshake.
@@ -243,10 +244,12 @@ impl PeerConnection {
         Ok(self.stream.read_buf(&mut self.read_buf).await?)
     }
 
-    /// Cancel-safe frame reader backed by `self.read_buf` + `self.read_pos` so
-    /// `timeout`/`select!` cancellation never discards already-read bytes or
-    /// desynchronizes the TCP stream.
-    async fn read_raw_cancel_safe(&mut self) -> Result<RawMessage, P2pError> {
+    /// Reads the next framed [`NetworkMessage`] directly from `self.read_buf` without copying
+    /// payloads of known commands into an intermediate `Vec<u8>`, enforcing `max_payload`.
+    async fn recv_wire_raw_with_limit(
+        &mut self,
+        max_payload: usize,
+    ) -> Result<(NetworkMessage, usize), P2pError> {
         let expected_magic = self.network.magic();
         while self.unread_len() < MESSAGE_HEADER_SIZE {
             let n = self.read_more_bounded(MESSAGE_HEADER_SIZE).await?;
@@ -278,11 +281,11 @@ impl PeerConnection {
             }
         };
         let payload_len = header.length as usize;
-        if payload_len > MAX_MESSAGE_PAYLOAD {
+        if payload_len > max_payload {
             self.consume_read_buf(MESSAGE_HEADER_SIZE);
             return Err(P2pError::PayloadTooLarge {
                 size: payload_len,
-                max: MAX_MESSAGE_PAYLOAD,
+                max: max_payload,
             });
         }
 
@@ -308,23 +311,40 @@ impl PeerConnection {
             });
         }
 
-        let payload = self.read_buf[payload_start..payload_end].to_vec();
-        self.consume_read_buf(total_len);
+        let decoded = NetworkMessage::decode_known_command(
+            &command,
+            &self.read_buf[payload_start..payload_end],
+            self.network,
+        );
+        let msg = match decoded {
+            Ok(Some(m)) => {
+                self.consume_read_buf(total_len);
+                m
+            }
+            Ok(None) => {
+                let payload = self.read_buf[payload_start..payload_end].to_vec();
+                self.consume_read_buf(total_len);
+                NetworkMessage::Unknown { command, payload }
+            }
+            Err(e) => {
+                self.consume_read_buf(total_len);
+                return Err(e);
+            }
+        };
 
-        Ok(RawMessage {
-            magic: header.magic,
-            command,
-            payload,
-        })
+        // Track BIP155 `sendaddrv2` negotiation whether it arrives before or after `verack`
+        // (`firod v0.14.18.2` transmits `sendaddrv2` immediately after `verack`).
+        if matches!(msg, NetworkMessage::SendAddrV2) && self.peer_version.is_some() {
+            self.peer_supports_addrv2 = true;
+        }
+
+        Ok((msg, payload_len))
     }
 
     /// Reads the next [`NetworkMessage`] directly from the wire without applying an outer timeout
     /// (callers bound it with `tokio::time::timeout`).
     async fn recv_wire_raw(&mut self) -> Result<(NetworkMessage, usize), P2pError> {
-        let raw = self.read_raw_cancel_safe().await?;
-        let payload_len = raw.payload.len();
-        let msg = NetworkMessage::from_raw_owned(raw, self.network)?;
-        Ok((msg, payload_len))
+        self.recv_wire_raw_with_limit(MAX_MESSAGE_PAYLOAD).await
     }
 
     /// Reads the next [`NetworkMessage`] directly from the wire, bypassing `self.buffered`.
@@ -391,7 +411,9 @@ impl PeerConnection {
                 }
                 frames += 1;
 
-                let (msg, payload_len) = self.recv_wire_raw().await?;
+                let (msg, payload_len) = self
+                    .recv_wire_raw_with_limit(MAX_PRE_HANDSHAKE_FRAME_PAYLOAD)
+                    .await?;
                 match msg {
                     NetworkMessage::Version(v) => {
                         if peer_version.is_some() {
@@ -411,10 +433,13 @@ impl PeerConnection {
                             ));
                         }
                         peer_version = Some(v);
+                        // Send `verack` BEFORE `sendaddrv2` to match `firod v0.14.18.2`
+                        // (`net_processing.cpp:1516,1678`, which penalizes pre-verack messages
+                        // with `Misbehaving(+1)` and drops pre-verack `sendaddrv2`).
+                        self.send_unbounded(&NetworkMessage::Verack).await?;
                         if config.send_addrv2 {
                             self.send_unbounded(&NetworkMessage::SendAddrV2).await?;
                         }
-                        self.send_unbounded(&NetworkMessage::Verack).await?;
                     }
                     NetworkMessage::Verack => {
                         if peer_version.is_none() {
@@ -482,7 +507,9 @@ impl PeerConnection {
         let remote = self.stream.peer_addr()?;
         let deadline = self.timeout;
         tokio::time::timeout(deadline, async {
-            let (first, _) = self.recv_wire_raw().await?;
+            let (first, _) = self
+                .recv_wire_raw_with_limit(MAX_PRE_HANDSHAKE_FRAME_PAYLOAD)
+                .await?;
             let peer_v = match first {
                 NetworkMessage::Version(v) => v,
                 NetworkMessage::Reject(r) => {
@@ -513,10 +540,11 @@ impl PeerConnection {
             let our_version = config.build_version(remote);
             self.send_unbounded(&NetworkMessage::Version(our_version))
                 .await?;
+            // Match `firod v0.14.18.2` ordering: `verack` before `sendaddrv2`.
+            self.send_unbounded(&NetworkMessage::Verack).await?;
             if config.send_addrv2 {
                 self.send_unbounded(&NetworkMessage::SendAddrV2).await?;
             }
-            self.send_unbounded(&NetworkMessage::Verack).await?;
 
             let mut frames = 1usize;
             let mut buffered_bytes = 0usize;
@@ -528,7 +556,9 @@ impl PeerConnection {
                 }
                 frames += 1;
 
-                let (msg, payload_len) = self.recv_wire_raw().await?;
+                let (msg, payload_len) = self
+                    .recv_wire_raw_with_limit(MAX_PRE_HANDSHAKE_FRAME_PAYLOAD)
+                    .await?;
                 match msg {
                     NetworkMessage::Verack => break,
                     NetworkMessage::Version(_) => {
@@ -575,10 +605,12 @@ impl PeerConnection {
     }
 
     /// Sends a `ping` message and waits until the matching `pong` is returned within a total
-    /// `self.timeout` deadline, skipping up to `1024` unrelated announcements.
+    /// `self.timeout` deadline, re-buffering unrelated inbound messages so callers receive them
+    /// in order on subsequent [`Self::recv`] calls.
     pub async fn ping(&mut self, nonce: u64) -> Result<(), P2pError> {
         let deadline = self.timeout;
-        tokio::time::timeout(deadline, async {
+        let mut stashed = VecDeque::new();
+        let res = tokio::time::timeout(deadline, async {
             self.send_unbounded(&NetworkMessage::Ping(nonce)).await?;
             for _ in 0..MAX_PING_FRAMES {
                 let msg = if let Some(m) = self.buffered.pop_front() {
@@ -591,13 +623,23 @@ impl PeerConnection {
                     NetworkMessage::Ping(other) => {
                         self.send_unbounded(&NetworkMessage::Pong(other)).await?;
                     }
-                    _ => {}
+                    other => {
+                        if stashed.len() < 64 {
+                            stashed.push_back(other);
+                        }
+                    }
                 }
             }
             Err(P2pError::Timeout)
         })
         .await
-        .map_err(|_| P2pError::Timeout)?
+        .map_err(|_| P2pError::Timeout);
+
+        // Preserve original message order by placing stashed messages ahead of remaining buffered ones.
+        while let Some(msg) = stashed.pop_back() {
+            self.buffered.push_front(msg);
+        }
+        res?
     }
 
     /// Sends a `getheaders` request starting from `locator_hashes` up to `stop_hash`.
