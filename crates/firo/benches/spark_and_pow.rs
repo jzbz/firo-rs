@@ -16,7 +16,7 @@ use firo::hashes::Uint256;
 use firo::pow::{EpochContext, clamped_epoch_number, firopow_hash, reverse_32, verify_header};
 use firo::primitives::{Block, HeaderPow, Network};
 use firo::spark::{
-    CoverSetData, InputCoinData, MintTransaction, MintedCoinData, OutputCoinData, Params,
+    CoverSetData, InputCoinData, MintTransaction, MintedCoinData, OutputCoinData, PreparedParams,
     SparkAddress, SparkScalar, SpendKey, SpendTransaction, SpendTransactionVersion,
 };
 use getrandom::SysRng;
@@ -89,15 +89,16 @@ fn bench_firopow(c: &mut Criterion) {
 
 fn bench_spark_v2(c: &mut Criterion) {
     // Full deployed Firo parameters: n = 8, m = 5 Grootle + 64-bit Bulletproofs+.
-    let params = Params::default_params();
+    let prepared = PreparedParams::default_cached();
+    let params = prepared.params();
     let alice_sk = SpendKey::from_r(SparkScalar::from_u64(0x1111_2222)).unwrap();
-    let alice_fvk = alice_sk.full_view_key(&params);
-    let alice_ivk = alice_sk.incoming_view_key(&params);
-    let alice_addr = SparkAddress::from_incoming_view_key(&alice_ivk, 0, &params);
+    let alice_fvk = alice_sk.full_view_key(params);
+    let alice_ivk = alice_sk.incoming_view_key(params);
+    let alice_addr = SparkAddress::from_incoming_view_key(&alice_ivk, 0, params);
 
     let bob_sk = SpendKey::from_r(SparkScalar::from_u64(0x3333_4444)).unwrap();
-    let bob_ivk = bob_sk.incoming_view_key(&params);
-    let bob_addr = SparkAddress::from_incoming_view_key(&bob_ivk, 0, &params);
+    let bob_ivk = bob_sk.incoming_view_key(params);
+    let bob_addr = SparkAddress::from_incoming_view_key(&bob_ivk, 0, params);
 
     let serial_context = b"firo-rs-bench-ctx";
     let mint_outputs = vec![MintedCoinData {
@@ -106,11 +107,12 @@ fn bench_spark_v2(c: &mut Criterion) {
         memo: "bench-mint".to_string(),
     }];
 
-    // Pre-build a 16-coin cover set and a valid deployed-size Spark V2 SpendTransaction.
-    let mut cover_coins = Vec::with_capacity(16);
+    // Pre-build a 16-coin cover set and a larger 1,024-coin cover set to measure
+    // both small-set overhead and realistic cover-set MSM scaling under n = 8, m = 5.
+    let mut cover_coins_16 = Vec::with_capacity(16);
     for i in 0..16u8 {
         let m = MintTransaction::new(
-            &params,
+            params,
             &[MintedCoinData {
                 address: alice_addr,
                 v: 500_000_000,
@@ -120,28 +122,42 @@ fn bench_spark_v2(c: &mut Criterion) {
             &mut UnwrapErr(SysRng),
         )
         .unwrap();
-        cover_coins.push(m.coins.into_iter().next().unwrap());
+        cover_coins_16.push(m.coins.into_iter().next().unwrap());
     }
+    let cover_coins_1024: Vec<_> = (0..1024)
+        .map(|i| cover_coins_16[i % cover_coins_16.len()].clone())
+        .collect();
     let mint_tx = MintTransaction::new(
-        &params,
+        params,
         &mint_outputs,
         serial_context,
         &mut UnwrapErr(SysRng),
     )
     .unwrap();
-    let target_coin = &cover_coins[5];
-    let identified = target_coin.identify(&params, &alice_ivk).unwrap();
+    let target_coin = &cover_coins_16[5];
+    let identified = target_coin.identify(params, &alice_ivk).unwrap();
     let recovered = target_coin
-        .recover(&params, &alice_fvk, &identified)
+        .recover(params, &alice_fvk, &identified)
         .unwrap();
 
-    let mut cover_sets = BTreeMap::new();
-    cover_sets.insert(1u64, cover_coins.clone());
-    let mut cover_set_data = BTreeMap::new();
-    cover_set_data.insert(
+    let mut cover_sets_16 = BTreeMap::new();
+    cover_sets_16.insert(1u64, cover_coins_16.clone());
+    let mut cover_set_data_16 = BTreeMap::new();
+    cover_set_data_16.insert(
         1u64,
         CoverSetData {
-            cover_set_size: cover_coins.len(),
+            cover_set_size: cover_coins_16.len(),
+            cover_set_representation: vec![0xab; 32],
+        },
+    );
+
+    let mut cover_sets_1024 = BTreeMap::new();
+    cover_sets_1024.insert(1u64, cover_coins_1024);
+    let mut cover_set_data_1024 = BTreeMap::new();
+    cover_set_data_1024.insert(
+        1u64,
+        CoverSetData {
+            cover_set_size: 1024,
             cover_set_representation: vec![0xab; 32],
         },
     );
@@ -171,13 +187,13 @@ fn bench_spark_v2(c: &mut Criterion) {
     let fee = 100_000u64;
     let ext_commit = Uint256::from_bytes([0xef; 32]);
 
-    let spend_tx = SpendTransaction::prove(
-        &params,
+    let spend_tx_16 = SpendTransaction::prove_prepared(
+        prepared,
         &alice_fvk,
         &alice_sk,
         &inputs,
-        &cover_set_data,
-        &cover_sets,
+        &cover_set_data_16,
+        &cover_sets_16,
         fee,
         0,
         &outputs,
@@ -187,13 +203,40 @@ fn bench_spark_v2(c: &mut Criterion) {
         &mut UnwrapErr(SysRng),
     )
     .unwrap();
-
-    let spend_batch = [spend_tx];
+    let spend_batch_16 = [spend_tx_16];
     assert!(
-        SpendTransaction::verify_batch(
-            &params,
-            &spend_batch,
-            &cover_sets,
+        SpendTransaction::verify_batch_prepared(
+            prepared,
+            &spend_batch_16,
+            &cover_sets_16,
+            false,
+            &mut UnwrapErr(SysRng)
+        )
+        .unwrap()
+    );
+
+    let spend_tx_1024 = SpendTransaction::prove_prepared(
+        prepared,
+        &alice_fvk,
+        &alice_sk,
+        &inputs,
+        &cover_set_data_1024,
+        &cover_sets_1024,
+        fee,
+        0,
+        &outputs,
+        SpendTransactionVersion::V2,
+        ext_commit,
+        block_hashes.clone(),
+        &mut UnwrapErr(SysRng),
+    )
+    .unwrap();
+    let spend_batch_1024 = [spend_tx_1024];
+    assert!(
+        SpendTransaction::verify_batch_prepared(
+            prepared,
+            &spend_batch_1024,
+            &cover_sets_1024,
             false,
             &mut UnwrapErr(SysRng)
         )
@@ -207,7 +250,7 @@ fn bench_spark_v2(c: &mut Criterion) {
     group.bench_function("coin_identify_match", |b| {
         b.iter(|| {
             let id = target_coin
-                .identify(black_box(&params), black_box(&alice_ivk))
+                .identify(black_box(params), black_box(&alice_ivk))
                 .unwrap();
             black_box(id)
         });
@@ -216,20 +259,20 @@ fn bench_spark_v2(c: &mut Criterion) {
     group.bench_function("coin_identify_miss", |b| {
         b.iter(|| {
             let err = target_coin
-                .identify(black_box(&params), black_box(&bob_ivk))
+                .identify(black_box(params), black_box(&bob_ivk))
                 .unwrap_err();
             black_box(err)
         });
     });
 
     let scan_batch: Vec<_> = (0..256)
-        .map(|i| cover_coins[i % cover_coins.len()].clone())
+        .map(|i| cover_coins_16[i % cover_coins_16.len()].clone())
         .collect();
     group.bench_function("coin_identify_batch_256", |b| {
         b.iter(|| {
             let found = firo::spark::Coin::identify_batch(
                 black_box(&scan_batch),
-                black_box(&params),
+                black_box(params),
                 black_box(&bob_ivk),
             );
             black_box(found)
@@ -239,7 +282,7 @@ fn bench_spark_v2(c: &mut Criterion) {
     group.bench_function("mint_prove_1_coin", |b| {
         b.iter(|| {
             let tx = MintTransaction::new(
-                black_box(&params),
+                black_box(params),
                 black_box(&mint_outputs),
                 black_box(serial_context),
                 &mut UnwrapErr(SysRng),
@@ -251,22 +294,22 @@ fn bench_spark_v2(c: &mut Criterion) {
 
     group.bench_function("mint_verify_1_coin", |b| {
         b.iter(|| {
-            let ok = mint_tx.verify(black_box(&params)).unwrap();
+            let ok = mint_tx.verify(black_box(params)).unwrap();
             assert!(ok);
             black_box(ok)
         });
     });
 
     group.sample_size(10);
-    group.bench_function("spend_prove_1in_2out_n8_m5", |b| {
+    group.bench_function("spend_prove_1in_2out_n8_m5_set16", |b| {
         b.iter(|| {
-            let tx = SpendTransaction::prove(
-                black_box(&params),
+            let tx = SpendTransaction::prove_prepared(
+                black_box(prepared),
                 black_box(&alice_fvk),
                 black_box(&alice_sk),
                 black_box(&inputs),
-                black_box(&cover_set_data),
-                black_box(&cover_sets),
+                black_box(&cover_set_data_16),
+                black_box(&cover_sets_16),
                 fee,
                 0,
                 black_box(&outputs),
@@ -280,12 +323,49 @@ fn bench_spark_v2(c: &mut Criterion) {
         });
     });
 
-    group.bench_function("spend_verify_1in_2out_n8_m5", |b| {
+    group.bench_function("spend_verify_1in_2out_n8_m5_set16", |b| {
         b.iter(|| {
-            let ok = SpendTransaction::verify_batch(
-                black_box(&params),
-                black_box(&spend_batch),
-                black_box(&cover_sets),
+            let ok = SpendTransaction::verify_batch_prepared(
+                black_box(prepared),
+                black_box(&spend_batch_16),
+                black_box(&cover_sets_16),
+                false,
+                &mut UnwrapErr(SysRng),
+            )
+            .unwrap();
+            assert!(ok);
+            black_box(ok)
+        });
+    });
+
+    group.bench_function("spend_prove_1in_2out_n8_m5_set1024", |b| {
+        b.iter(|| {
+            let tx = SpendTransaction::prove_prepared(
+                black_box(prepared),
+                black_box(&alice_fvk),
+                black_box(&alice_sk),
+                black_box(&inputs),
+                black_box(&cover_set_data_1024),
+                black_box(&cover_sets_1024),
+                fee,
+                0,
+                black_box(&outputs),
+                SpendTransactionVersion::V2,
+                ext_commit,
+                block_hashes.clone(),
+                &mut UnwrapErr(SysRng),
+            )
+            .unwrap();
+            black_box(tx)
+        });
+    });
+
+    group.bench_function("spend_verify_1in_2out_n8_m5_set1024", |b| {
+        b.iter(|| {
+            let ok = SpendTransaction::verify_batch_prepared(
+                black_box(prepared),
+                black_box(&spend_batch_1024),
+                black_box(&cover_sets_1024),
                 false,
                 &mut UnwrapErr(SysRng),
             )

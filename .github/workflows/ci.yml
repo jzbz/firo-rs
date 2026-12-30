@@ -21,8 +21,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo test --workspace --release --all-features
       - run: cargo run -p firo --features wallet --example wallet_spark_flow --release
-      - run: cargo check -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
-      - run: cargo check -p firo --no-default-features --features crypto,pow,spark,evo
+      - run: cargo check -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-airgap -p firo-evo -p firo --no-default-features
+      - run: cargo check -p firo --no-default-features --features crypto,pow,spark,airgap,evo
       - run: cargo check -p firo-rpc --no-default-features
 
   # `rust-version` is a promise to every downstream consumer, so verify it
@@ -43,10 +43,10 @@ jobs:
         with:
           targets: thumbv7em-none-eabihf
       - run: cargo check --locked --workspace --all-targets --all-features
-      - run: cargo check --locked -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
+      - run: cargo check --locked -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-airgap -p firo-evo -p firo --no-default-features
       - run: cargo check --locked -p firo-rpc --no-default-features
-      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
-      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo --no-default-features --features crypto,pow,spark,evo
+      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-airgap -p firo-evo -p firo --no-default-features
+      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo --no-default-features --features crypto,pow,spark,airgap,evo
 
   lint:
     runs-on: ubuntu-latest
@@ -76,7 +76,7 @@ jobs:
           components: clippy
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-  # Prove the core, crypto, PoW, Spark, and Evolution crates really build
+  # Prove the core, crypto, PoW, Spark, Airgap, and Evolution crates really build
   # without std by cross-checking a bare-metal target where no std exists.
   no-std:
     runs-on: ubuntu-latest
@@ -87,8 +87,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: thumbv7em-none-eabihf
-      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
-      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo --no-default-features --features crypto,pow,spark,evo
+      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-airgap -p firo-evo -p firo --no-default-features
+      - run: cargo check --locked --target thumbv7em-none-eabihf -p firo --no-default-features --features crypto,pow,spark,airgap,evo
 
   # Catch packaging issues across the entire workspace before publishing.
   package:
@@ -112,8 +112,8 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100
       - run: cargo doc --locked --workspace --no-deps --all-features
-      - run: cargo doc --locked -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-deps --no-default-features
-      - run: cargo doc --locked -p firo --no-deps --no-default-features --features crypto,pow,spark,evo
+      - run: cargo doc --locked -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-airgap -p firo-evo -p firo --no-deps --no-default-features
+      - run: cargo doc --locked -p firo --no-deps --no-default-features --features crypto,pow,spark,airgap,evo
 
   # Check Cargo.lock against the RustSec advisory database.
   audit:

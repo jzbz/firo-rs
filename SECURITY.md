@@ -42,11 +42,13 @@ that pin an affected version in `Cargo.lock`.
 
 `SecretKey`, `ExtendedPrivKey`, `SpendKey`, `FullViewKey`, `IncomingViewKey`,
 `BlsSecretKey`, `IdentifiedCoinData`, `RecoveredCoinData`, `InputCoinData`,
-`SparkCoinRecord`, and intermediate BIP39/Spark/Base58Check derivation and
-decode buffers implement `Zeroize` / `ZeroizeOnDrop`, and `sha2`, `aes`, and
-`chacha20poly1305` are compiled with their `zeroize` features enabled so digest
-and cipher states wipe on drop. Every secret-bearing type redacts secret fields
-(including decrypted coin memos in `IdentifiedCoinData`) in `Debug` output.
+`SparkCoinRecord`, `SparkSpendOutputMeta`, and intermediate BIP39/Spark/Base58Check/`firoview1`
+derivation and decode buffers implement `Zeroize` / `ZeroizeOnDrop`, and `sha2`,
+`aes`, and `chacha20poly1305` are compiled with their `zeroize` features enabled
+so digest and cipher states wipe on drop. Every secret-bearing type redacts
+secret fields (including decrypted coin memos in `IdentifiedCoinData`, output
+blinding nonces in `SparkSpendOutputMeta`, and `firoview1` bundles in
+`AccountExportItem`/`AccountQrPayload`) in `Debug` output.
 
 This shrinks the exposure window; it does not close it:
 
@@ -88,21 +90,22 @@ written to be constant-time.
 
 ### Exchange-address guardrail
 
-`firo-wallet` refuses to build a Spark spend with any transparent output
-targeting an Exchange address (`EXX`/`EXT`/`EXD`/`EXR`), returning
-`WalletError::ExchangeAddressForbidden`. Callers constructing raw
-`SpendTransaction` payloads directly via `firo-spark` bypass `firo-wallet` and
-must enforce this rule themselves.
+`firo-wallet` and `firo-airgap` refuse to build or sign a Spark Mint or Spark
+Spend with any transparent output targeting an Exchange address
+(`EXX`/`EXT`/`EXD`/`EXR` or any `OP_EXCHANGEADDR`-prefixed script), returning
+`WalletError::ExchangeAddressForbidden` / `AirgapError::ExchangeAddressForbidden`.
+Callers constructing raw `SpendTransaction` payloads directly via `firo-spark`
+bypass these layers and must enforce this rule themselves.
 
 ### Live `firod` interoperability
 
-The opt-in integration suite `crates/firo/tests/regtest_interop.rs` verifies
-live P2P handshake/`getheaders`, `.cookie` JSON-RPC, and `firod` mempool/block
+The opt-in integration suites `crates/firo/tests/regtest_interop.rs` and
+`crates/firo/tests/mainnet_p2p_smoke.rs` verify live P2P handshake/`getheaders`/
+block downloads/DIP4 `mnlistdiff`, `.cookie` JSON-RPC, and `firod` mempool/block
 acceptance of `firo-wallet`-constructed transparent P2PKH, Spark Mint, and
-deployed-size Spark V2 Spend transactions against `firod v0.14.18.2` on
-regtest. Live mainnet broadcasts and live LLMQ masternode P2P flows
-(`mnlistdiff`, `clsig`, `islock`) have not yet been exercised against a running
-masternode network.
+deployed-size Spark V2 Spend transactions against `firod v0.14.18.2`. Live
+mainnet broadcasts and live LLMQ `clsig`/`islock` signature verification against
+a running masternode network have not yet been exercised.
 
 ### Overflow checks are the application's call
 

@@ -5,14 +5,15 @@
 Pure-Rust library suite for the **Firo** cryptocurrency: consensus primitives,
 addresses (P2PKH, P2SH, Exchange, and Bech32m Spark), BIP32/39/44 HD keys,
 low-S ECDSA, Dash/Firo BLS12-381, FiroPoW verification, the **Spark** privacy
-protocol (`V1` & `V2`), Evolution special transactions and LLMQ/ChainLock
-verification, P2P wire networking, a typed `firod` JSON-RPC client, and a
-unified transparent + Spark HD wallet.
+protocol (`V1` & `V2`), air-gapped hardware-wallet interchange (`firo-airgap`),
+Evolution special transactions and LLMQ/ChainLock verification, P2P wire
+networking, a typed `firod` JSON-RPC client, and a unified transparent + Spark
+HD wallet.
 
 Built from scratch against [`firoorg/firo`](https://github.com/firoorg/firo)
 as the specification, with `#![forbid(unsafe_code)]` across every crate and
 `no_std + alloc` support across all core consensus, cryptography, PoW, Spark,
-and Evolution crates. MIT licensed.
+air-gap, and Evolution crates. MIT licensed.
 
 > **Not audited.** `firo-rs` has not undergone an independent security audit.
 > Wire formats and cryptographic primitives are pinned against `firoorg/firo`
@@ -29,6 +30,7 @@ and Evolution crates. MIT licensed.
 | [`firo-crypto`](crates/firo-crypto) | Yes | secp256k1 keys & WIF, RFC 6979 low-S ECDSA, BIP32/39/44 (`136'`), `"Zcoin Signed Message:\n"`, legacy/v3/SegWit-v0 sighash, and Dash/Firo BLS12-381 (`Legacy` & IETF `Basic` with threshold Lagrange recovery) |
 | [`firo-pow`](crates/firo-pow) | Yes | FiroPoW (ProgPoW 0.9.4) Keccak-f[800], Ethash light-cache/dataset item generation, per-network epoch clamping, and header verifier |
 | [`firo-spark`](crates/firo-spark) | Yes | Pure-Rust `libspark`: 34-byte `SparkPoint` + Pippenger MSM, `SparkHash`/`SparkKdf`, `F4Grumble`, key-committing ChaCha20-Poly1305 AEAD, `SpendKey`/`FullViewKey`/`IncomingViewKey`, Bech32m `SparkAddress`, `OwnershipProof`, `Coin`, `MintTransaction`, Schnorr / Chaum (`V1` & `V2`) / Grootle / Bulletproofs+, `SpendTransaction` (`V1` & `V2`), and `SparkNameTxData` (`TRANSACTION_ALIAS`) |
+| [`firo-airgap`](crates/firo-airgap) | Yes | Air-gapped hardware-wallet interchange protocol: KeyOS `GetAppSeed` derivation, depth-4 watch-only `firoview1...` bundles, CBOR/UR 2.0 envelopes, trustless Transparent / Spark Mint / split Spark V2 Spend review & signing, and Transparent / Exchange / Spark message signing |
 | [`firo-evo`](crates/firo-evo) | Yes | DIP2/DIP3 special transactions (`ProRegTx`, `ProUpServTx`, `ProUpRegTx`, `ProUpRevTx`, `CbTx` v1/v2, `SporkTx`), `ServiceAddr` (`CService`) & canonical `DynBitSet`, Deterministic Masternode Lists (`SimplifiedMnList`, `MnListDiff`), LLMQ `FinalCommitment`, `ChainLockSig` (`CLSIG`), and `InstantSendLock` (`ISLOCK`) |
 | [`firo-p2p`](crates/firo-p2p) | `std` | 24-byte `CMessageHeader` wire framing, Firo protocol messages (`PROTOCOL_VERSION = 90031`, `mnauth` challenge, Dandelion++, `getmnlistd`/`mnlistdiff`, `qfcommit`, `clsig`, `islock`), and async `tokio` TCP `PeerConnection` |
 | [`firo-rpc`](crates/firo-rpc) | `std` | Async `firod` JSON-RPC client with HTTP Basic and `.cookie` authentication, request batching, raw block/tx decoding, and typed methods for blockchain, mining, Evo/LLMQ, Spark, and Spark Names |
@@ -276,6 +278,7 @@ async fn query_node() -> Result<(), Box<dyn std::error::Error>> {
 | `crypto` | yes | Re-exports `firo-crypto` as `firo::crypto` |
 | `pow` | yes | Re-exports `firo-pow` as `firo::pow` |
 | `spark` | yes | Re-exports `firo-spark` as `firo::spark` |
+| `airgap` | no | Enables `crypto`, `spark`, and re-exports `firo-airgap` as `firo::airgap` |
 | `evo` | yes | Re-exports `firo-evo` as `firo::evo` |
 | `p2p` | no | Enables `std` and re-exports `firo-p2p` as `firo::p2p` |
 | `rpc` | no | Enables `std` and re-exports `firo-rpc` as `firo::rpc` |
@@ -285,8 +288,8 @@ async fn query_node() -> Result<(), Box<dyn std::error::Error>> {
 | `full` | no | Enables all features above |
 
 With `default-features = false`, `firo`, `firo-hashes`, `firo-primitives`,
-`firo-crypto`, `firo-pow`, `firo-spark`, and `firo-evo` compile as
-`#![no_std]` requiring only `alloc`.
+`firo-crypto`, `firo-pow`, `firo-spark`, `firo-airgap`, and `firo-evo` compile
+as `#![no_std]` requiring only `alloc`.
 
 In `firo-rpc`, `rustls-tls` is enabled by default for HTTPS endpoints without
 system OpenSSL dependencies; disabling default features builds an HTTP-only
@@ -343,14 +346,21 @@ integration tests:
     `ChaumProofV2` + Schnorr + 64-bit Bulletproofs+), chained spend-of-a-spend
     (`OP_SPARKSMINT` recovery & re-spend), Exchange-address guardrail, and live
     `invalidateblock` reorg rollback (`Wallet::revert_to_height`).
+- **Opt-in live Mainnet P2P smoke test** ([mainnet_p2p_smoke.rs](crates/firo/tests/mainnet_p2p_smoke.rs)):
+  - Exercises DNS seed resolution, outbound `version`/`verack`/`sendaddrv2`
+    handshake, `getaddr`, `getheaders` (2,000 headers from genesis), `getdata`
+    across Legacy/MTP/FiroPoW blocks, DIP4 `getmnlistd`/`mnlistdiff` verified
+    against `CbTx.merkle_root_mn_list`, and BIP35 `mempool` streaming against
+    live mainnet peers.
 - **Property-based fuzz/round-trip tests** ([proptests.rs](crates/firo/tests/proptests.rs)):
   - `proptest` panic-freedom suites over arbitrary byte slices and strings for
-    every consensus, address, Spark, Evolution, and P2P decoder, plus round-trip
-    properties for `CompactSize`, `Amount`, `TransparentAddress`, `F4Grumble`,
-    `DynBitSet`, and `RawMessage`.
+    every consensus, address, Spark, air-gap, Evolution, and P2P decoder, plus
+    round-trip properties for `CompactSize`, `Amount`, `FeeRate`,
+    `TransparentAddress`, `F4Grumble`, `DynBitSet`, and `RawMessage`.
 
-**What has not yet been tested:** Live mainnet/testnet P2P sync and live LLMQ
-ChainLock / InstantSend / `mnlistdiff` sessions against a masternode network.
+**What has not yet been tested:** Live mainnet transaction broadcasts, full
+mainnet IBD sync, and live LLMQ ChainLock / InstantSend signature validation
+against a running masternode network.
 
 ## Security Notes
 
@@ -385,7 +395,7 @@ release notes.
 
 ```bash
 cargo test --workspace --release --all-features
-cargo check -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-evo -p firo --no-default-features
+cargo check -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-airgap -p firo-evo -p firo --no-default-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 

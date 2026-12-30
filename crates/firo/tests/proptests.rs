@@ -1,6 +1,11 @@
 //! Property-based panic-freedom and wire round-trip tests covering every consensus,
 //! Spark, Evolution, and P2P parser in the workspace.
 
+use firo::airgap::{
+    AccountQrPayload, SignMessageRequest, SignMessageResponse, UR_TYPE_SIGN_REQUEST,
+    UrFrameCollector, decode_firoview_bundle, decode_sign_request, decode_signed_tx,
+    decode_single_ur, parse_balance_text, parse_op_return_script, try_parse_rosen_payload,
+};
 use firo::evo::{
     CbTx, ChainLockSig, DynBitSet, InstantSendLock, MnListDiff, ProRegTx, QuorumCommitmentTx,
     ServiceAddr,
@@ -14,7 +19,7 @@ use firo::spark::{
     Coin, F4GRUMBLE_MAX_SIZE, F4Grumble, GROUP_ELEMENT_LEN, Params, SparkAddress, SparkPoint,
     SpendTransaction, SpendTransactionVersion,
 };
-use firo::{Amount, Block, BlockHeader, Network, Transaction, TransparentAddress};
+use firo::{Amount, Block, BlockHeader, FeeRate, Network, Transaction, TransparentAddress};
 use proptest::prelude::*;
 
 fn arb_network() -> impl Strategy<Value = Network> {
@@ -235,5 +240,40 @@ proptest! {
         let (decoded, consumed) = RawMessage::decode(&wire, network.magic()).unwrap();
         prop_assert_eq!(consumed, wire.len());
         prop_assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn airgap_decoders_never_panic_on_arbitrary_bytes_and_strings(
+        bytes in prop::collection::vec(any::<u8>(), 0..512),
+        s in ".*",
+    ) {
+        let minimal = Params::minimal();
+        let _ = decode_sign_request(&bytes);
+        let _ = decode_signed_tx(&bytes);
+        let _ = SignMessageRequest::decode_cbor(&bytes);
+        let _ = SignMessageResponse::decode_cbor(&bytes);
+        let _ = AccountQrPayload::decode_cbor(&bytes);
+        let _ = parse_op_return_script(&bytes);
+        let _ = try_parse_rosen_payload(&bytes);
+
+        let _ = decode_firoview_bundle(&s, &minimal);
+        let _ = parse_balance_text(&s, "QR");
+        let _ = decode_single_ur(&s, UR_TYPE_SIGN_REQUEST);
+        let mut collector = UrFrameCollector::new(UR_TYPE_SIGN_REQUEST);
+        let _ = collector.feed(&s);
+    }
+
+    #[test]
+    fn fee_rate_is_monotonic_and_positive_for_nonzero_rate_and_size(
+        sat_per_kb in 1u64..100_000,
+        small_bytes in 1usize..10_000,
+        extra_bytes in 0usize..10_000,
+    ) {
+        let rate = FeeRate::from_sat_per_kb(sat_per_kb);
+        let fee_small = rate.fee_for_bytes(small_bytes);
+        let fee_large = rate.fee_for_bytes(small_bytes + extra_bytes);
+        prop_assert!(fee_small.to_sat() >= 1);
+        prop_assert!(fee_large >= fee_small);
+        prop_assert_eq!(rate.fee_for_bytes(0), Amount::ZERO);
     }
 }
