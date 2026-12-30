@@ -11,10 +11,14 @@ use firo_primitives::Network;
 use serde::{Deserialize, Serialize};
 
 use crate::keys::{format_fingerprint, parse_fingerprint};
-use crate::{AirgapError, MAX_BALANCE_BYTES, network_wire_name, parse_network_wire_name, sanitize_text};
+use crate::{
+    AirgapError, MAX_BALANCE_BYTES, network_wire_name, parse_network_wire_name, sanitize_text,
+};
 
 const HARDENED_BIT: u32 = 0x8000_0000;
-const MAX_FIRO_SUPPLY: f64 = 21_400_000.0;
+const MAX_SPARK_INDEX: u64 = i32::MAX as u64;
+const BALANCE_FORMAT_VERSION: u8 = 1;
+const MAX_FIRO_SUPPLY: f64 = 21_000_000.0;
 
 /// Sanitized companion-reported balance (passive display only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +82,19 @@ pub fn parse_balance_text(text: &str, default_via: &str) -> Result<BalancePayloa
     for line in text.lines().take(32) {
         if let Some((k, v)) = line.split_once('=') {
             match k.trim().to_ascii_lowercase().as_str() {
+                "version" => {
+                    let v_trimmed = v.trim();
+                    if !v_trimmed.is_empty() {
+                        let ver = v_trimmed.parse::<u8>().map_err(|_| {
+                            AirgapError::InvalidRequest(
+                                "Invalid balance payload version".to_string(),
+                            )
+                        })?;
+                        if ver != BALANCE_FORMAT_VERSION {
+                            return Err(AirgapError::UnsupportedVersion(ver));
+                        }
+                    }
+                }
                 "firo" => firo = v.trim().to_string(),
                 "spark" => spark = v.trim().to_string(),
                 "transparent" | "trans" => transparent = v.trim().to_string(),
@@ -95,7 +112,8 @@ pub fn parse_balance_text(text: &str, default_via: &str) -> Result<BalancePayloa
                     if !v_trimmed.is_empty() {
                         let parsed = parse_network_wire_name(v_trimmed).ok_or_else(|| {
                             AirgapError::InvalidRequest(format!(
-                                "Unsupported balance network \"{v_trimmed}\""
+                                "Unsupported balance network \"{}\"",
+                                sanitize_text(v_trimmed, 24)
                             ))
                         })?;
                         network = Some(network_wire_name(parsed).to_string());
@@ -140,11 +158,15 @@ pub fn parse_balance_text(text: &str, default_via: &str) -> Result<BalancePayloa
                                 "Invalid balance next_spark_index".to_string(),
                             ));
                         }
-                        let idx = v_trimmed.parse::<u64>().map_err(|_| {
-                            AirgapError::InvalidRequest(
-                                "Invalid balance next_spark_index".to_string(),
-                            )
-                        })?;
+                        let idx = v_trimmed
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&i| i <= MAX_SPARK_INDEX)
+                            .ok_or_else(|| {
+                                AirgapError::InvalidRequest(
+                                    "Invalid balance next_spark_index".to_string(),
+                                )
+                            })?;
                         next_spark_index = Some(idx);
                     }
                 }
@@ -153,8 +175,9 @@ pub fn parse_balance_text(text: &str, default_via: &str) -> Result<BalancePayloa
         }
     }
 
-    let firo_val = parse_firo_float(&firo)
-        .ok_or_else(|| AirgapError::InvalidRequest("Balance payload missing valid firo amount".to_string()))?;
+    let firo_val = parse_firo_float(&firo).ok_or_else(|| {
+        AirgapError::InvalidRequest("Balance payload missing valid firo amount".to_string())
+    })?;
     let firo_display = format_firo_float(firo_val);
 
     let spark_display = if spark.is_empty() {

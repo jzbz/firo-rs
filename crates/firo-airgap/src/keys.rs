@@ -12,7 +12,6 @@ use firo_crypto::bip32::{ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedP
 use firo_crypto::keys::{PublicKey, SecretKey};
 use firo_crypto::mnemonic::Mnemonic;
 use firo_hashes::Sha256dEngine;
-use firo_primitives::address::{base58check_decode, base58check_encode};
 use firo_primitives::{BIP44_COIN_TYPE, Network, TransparentAddress};
 use firo_spark::{
     FULL_VIEW_KEY_LEN, FullViewKey, INCOMING_VIEW_KEY_LEN, IncomingViewKey, Params, SparkAddress,
@@ -25,7 +24,8 @@ use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    AirgapError, network_from_wire_id, network_to_wire_id, network_wire_name, sanitize_text,
+    AirgapError, network_from_wire_id, network_to_wire_id, network_wire_name,
+    parse_network_wire_name, sanitize_text,
 };
 
 /// Permanent 16-byte KeyOS `app-id` (`"Firo Passport\0\0\0"`).
@@ -118,8 +118,9 @@ pub fn derive_passport_app_seed(master_entropy: &[u8]) -> [u8; 32] {
 pub fn derive_passport_recovery_phrase(
     passport_master_phrase: &str,
 ) -> Result<Zeroizing<String>, AirgapError> {
-    let master_mnemonic = Mnemonic::parse(passport_master_phrase)
-        .map_err(|_| AirgapError::InvalidRequest("Invalid Passport master BIP-39 phrase".to_string()))?;
+    let master_mnemonic = Mnemonic::parse(passport_master_phrase).map_err(|_| {
+        AirgapError::InvalidRequest("Invalid Passport master BIP-39 phrase".to_string())
+    })?;
     let mut entropy = Zeroizing::new(master_mnemonic.to_entropy());
     let mut app_seed = Zeroizing::new(derive_passport_app_seed(&entropy));
     entropy.zeroize();
@@ -364,8 +365,7 @@ impl FiroAccountKeys {
         let network = master.network();
         let coin_type = bip44_coin_type(network);
         let path = DerivationPath::from_slice(&[
-            ChildNumber::hardened(BIP44_PURPOSE)
-                .map_err(|e| AirgapError::Crypto(e.to_string()))?,
+            ChildNumber::hardened(BIP44_PURPOSE).map_err(|e| AirgapError::Crypto(e.to_string()))?,
             ChildNumber::hardened(coin_type).map_err(|e| AirgapError::Crypto(e.to_string()))?,
             ChildNumber::hardened(account)
                 .map_err(|e| AirgapError::InvalidRequest(format!("invalid account index: {e}")))?,
@@ -472,24 +472,32 @@ impl FiroAccountKeys {
         )
     }
 
+    /// Derives the depth-4 transparent chain [`ExtendedPrivKey`] (`m/44'/<coin>'/<account>'/<branch>`).
+    pub(crate) fn derive_transparent_branch_xprv(
+        &self,
+        branch: u32,
+    ) -> Result<ExtendedPrivKey, AirgapError> {
+        if branch != BIP44_EXTERNAL_CHAIN && branch != BIP44_INTERNAL_CHAIN {
+            return Err(AirgapError::InvalidRequest(format!(
+                "unsupported transparent branch {branch}"
+            )));
+        }
+        self.account_xprv
+            .derive_child(
+                ChildNumber::normal(branch)
+                    .map_err(|e| AirgapError::InvalidRequest(e.to_string()))?,
+            )
+            .map_err(|e| AirgapError::Crypto(format!("branch derivation failed: {e}")))
+    }
+
     /// Derives the transparent [`SecretKey`], [`PublicKey`], and P2PKH address at `<branch>/<index>`.
     pub fn derive_transparent_key(
         &self,
         branch: u32,
         index: u32,
     ) -> Result<(SecretKey, PublicKey, TransparentAddress), AirgapError> {
-        if branch != BIP44_EXTERNAL_CHAIN && branch != BIP44_INTERNAL_CHAIN {
-            return Err(AirgapError::InvalidRequest(format!(
-                "unsupported transparent branch {branch}"
-            )));
-        }
         let child = self
-            .account_xprv
-            .derive_child(
-                ChildNumber::normal(branch)
-                    .map_err(|e| AirgapError::InvalidRequest(e.to_string()))?,
-            )
-            .map_err(|e| AirgapError::Crypto(format!("branch derivation failed: {e}")))?
+            .derive_transparent_branch_xprv(branch)?
             .derive_child(
                 ChildNumber::normal(index)
                     .map_err(|e| AirgapError::InvalidRequest(e.to_string()))?,
@@ -528,7 +536,8 @@ fn validate_depth4_xpubs(
     }
     if external_xpub.parent_fingerprint() != internal_xpub.parent_fingerprint() {
         return Err(AirgapError::InvalidRequest(
-            "external and internal xpubs must share the same account parent fingerprint".to_string(),
+            "external and internal xpubs must share the same account parent fingerprint"
+                .to_string(),
         ));
     }
     Ok(())
@@ -544,34 +553,56 @@ pub fn encode_firoview_bundle(
     spark_view: &SparkViewMaterial,
 ) -> Result<String, AirgapError> {
     validate_depth4_xpubs(network, external_xpub, internal_xpub)?;
-    let ext_raw = base58check_decode(&external_xpub.encode())
-        .map_err(|e| AirgapError::Encode(format!("external xpub bytes: {e}")))?;
-    let int_raw = base58check_decode(&internal_xpub.encode())
-        .map_err(|e| AirgapError::Encode(format!("internal xpub bytes: {e}")))?;
-    if ext_raw.len() != 78 || int_raw.len() != 78 {
-        return Err(AirgapError::Encode("unexpected xpub payload length".to_string()));
-    }
+    let ext_raw = Zeroizing::new(external_xpub.to_bytes());
+    let int_raw = Zeroizing::new(internal_xpub.to_bytes());
 
-    let mut payload = Vec::with_capacity(2 + 4 + 78 + 78 + 1 + FULL_VIEW_KEY_LEN);
+    let mut payload = Zeroizing::new(Vec::with_capacity(2 + 4 + 78 + 78 + 1 + FULL_VIEW_KEY_LEN));
     payload.push(VIEW_BUNDLE_VERSION);
     payload.push(network_to_wire_id(network));
     payload.extend_from_slice(&birthday_height.to_le_bytes());
-    payload.extend_from_slice(&ext_raw);
-    payload.extend_from_slice(&int_raw);
+    payload.extend_from_slice(ext_raw.as_slice());
+    payload.extend_from_slice(int_raw.as_slice());
     match spark_view {
         SparkViewMaterial::Full(fvk) => {
             payload.push(1);
-            payload.extend_from_slice(&fvk.to_bytes());
+            let fvk_bytes = Zeroizing::new(fvk.to_bytes());
+            payload.extend_from_slice(fvk_bytes.as_slice());
         }
         SparkViewMaterial::Incoming(ivk) => {
             payload.push(0);
-            payload.extend_from_slice(&ivk.to_bytes());
+            let ivk_bytes = Zeroizing::new(ivk.to_bytes());
+            payload.extend_from_slice(ivk_bytes.as_slice());
         }
     }
     let hrp = Hrp::parse(VIEW_BUNDLE_HRP)
         .map_err(|_| AirgapError::Encode("invalid firoview HRP".to_string()))?;
     bech32::encode::<Bech32m>(hrp, &payload)
         .map_err(|e| AirgapError::Encode(format!("Bech32m encode failed: {e}")))
+}
+
+/// Validates canonical zero-padding on 5-bit Bech32m field elements before 8-bit conversion.
+fn validate_bech32m_padding(checked: &CheckedHrpstring<'_>) -> Result<(), AirgapError> {
+    let mut count = 0usize;
+    let mut last_fe: u8 = 0;
+    for fe in checked.fe32_iter() {
+        last_fe = fe.to_u8();
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let pad_bits = (count * 5) % 8;
+    if pad_bits > 4 {
+        return Err(AirgapError::Decode(
+            "invalid Bech32m firoview1 padding length".to_string(),
+        ));
+    }
+    if pad_bits > 0 && (last_fe & ((1u8 << pad_bits) - 1)) != 0 {
+        return Err(AirgapError::Decode(
+            "non-zero Bech32m firoview1 padding bits".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Decoded `firoview1...` watch-only bundle.
@@ -601,9 +632,12 @@ pub fn decode_firoview_bundle(s: &str, params: &Params) -> Result<DecodedFiroVie
             "unexpected HRP (expected firoview1...)".to_string(),
         ));
     }
-    let payload: Vec<u8> = checked.byte_iter().collect();
+    validate_bech32m_padding(&checked)?;
+    let payload = Zeroizing::new(checked.byte_iter().collect::<Vec<u8>>());
     if payload.len() < 163 {
-        return Err(AirgapError::Decode("truncated firoview1 bundle".to_string()));
+        return Err(AirgapError::Decode(
+            "truncated firoview1 bundle".to_string(),
+        ));
     }
     if payload[0] != VIEW_BUNDLE_VERSION {
         return Err(AirgapError::UnsupportedVersion(payload[0]));
@@ -615,11 +649,15 @@ pub fn decode_firoview_bundle(s: &str, params: &Params) -> Result<DecodedFiroVie
             .try_into()
             .map_err(|_| AirgapError::Decode("bad birthday bytes".to_string()))?,
     );
-    let ext_s = base58check_encode(&payload[6..84]);
-    let int_s = base58check_encode(&payload[84..162]);
-    let external_xpub = ExtendedPubKey::decode_for_network(&ext_s, network)
+    let ext_arr: &[u8; 78] = payload[6..84]
+        .try_into()
+        .map_err(|_| AirgapError::Decode("bad external xpub bytes".to_string()))?;
+    let int_arr: &[u8; 78] = payload[84..162]
+        .try_into()
+        .map_err(|_| AirgapError::Decode("bad internal xpub bytes".to_string()))?;
+    let external_xpub = ExtendedPubKey::from_bytes_for_network(ext_arr, network)
         .map_err(|e| AirgapError::Decode(format!("bad external xpub: {e}")))?;
-    let internal_xpub = ExtendedPubKey::decode_for_network(&int_s, network)
+    let internal_xpub = ExtendedPubKey::from_bytes_for_network(int_arr, network)
         .map_err(|e| AirgapError::Decode(format!("bad internal xpub: {e}")))?;
     let rest = &payload[163..];
     let spark_view = match payload[162] {
@@ -658,7 +696,9 @@ pub fn decode_firoview_bundle(s: &str, params: &Params) -> Result<DecodedFiroVie
 // ---------------------------------------------------------------------------
 
 /// One exported watch-only account item inside a `.firoacct` JSON file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `firoview` in [`fmt::Debug`] so viewing keys do not leak into debug logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountExportItem {
     /// BIP-44 account index.
     pub index: u32,
@@ -675,6 +715,20 @@ pub struct AccountExportItem {
     /// Default Spark receiving address (`sm1...` / `st1...`, diversifier 0) for quick verification.
     #[serde(default)]
     pub spark_address: String,
+}
+
+impl fmt::Debug for AccountExportItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountExportItem")
+            .field("index", &self.index)
+            .field("name", &self.name)
+            .field("path", &self.path)
+            .field("firoview", &"[REDACTED]")
+            .field("full_view", &self.full_view)
+            .field("fingerprint", &self.fingerprint)
+            .field("spark_address", &self.spark_address)
+            .finish()
+    }
 }
 
 /// JSON file written to Airlock/USB (`passport-firo-<net>.firoacct`) and imported
@@ -727,7 +781,9 @@ impl AccountExportPackage {
 }
 
 /// Compact CBOR v1 payload wrapped in `UR:FIRO-ACCOUNT/...` for QR pairing.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+///
+/// Redacts `firoview` in [`fmt::Debug`] so viewing keys do not leak into debug logs.
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
 pub struct AccountQrPayload {
     /// Payload schema version (`1`).
     #[n(0)]
@@ -756,6 +812,22 @@ pub struct AccountQrPayload {
     /// `true` when `firoview` carries a Spark `FullViewKey`; `false` for `IncomingViewKey`.
     #[n(8)]
     pub full_view: bool,
+}
+
+impl fmt::Debug for AccountQrPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountQrPayload")
+            .field("version", &self.version)
+            .field("network", &self.network)
+            .field("account", &self.account)
+            .field("name", &self.name)
+            .field("firoview", &"[REDACTED]")
+            .field("fingerprint", &format_fingerprint(self.fingerprint))
+            .field("passphrase_active", &self.passphrase_active)
+            .field("device", &self.device)
+            .field("full_view", &self.full_view)
+            .finish()
+    }
 }
 
 impl AccountQrPayload {
@@ -806,6 +878,27 @@ impl AccountQrPayload {
         }
         if payload.version != ACCOUNT_FORMAT_VERSION {
             return Err(AirgapError::UnsupportedVersion(payload.version));
+        }
+        if parse_network_wire_name(&payload.network).is_none() {
+            return Err(AirgapError::InvalidRequest(
+                "unsupported network in account QR payload".to_string(),
+            ));
+        }
+        if payload.account >= 0x8000_0000 {
+            return Err(AirgapError::InvalidRequest(
+                "hardened account index in account QR payload".to_string(),
+            ));
+        }
+        let fv = payload.firoview.trim();
+        if fv.is_empty() || fv.len() > 1024 {
+            return Err(AirgapError::InvalidRequest(
+                "invalid firoview1 length in account QR payload".to_string(),
+            ));
+        }
+        if payload.name.len() > 128 || payload.device.len() > 128 {
+            return Err(AirgapError::InvalidRequest(
+                "oversized metadata field in account QR payload".to_string(),
+            ));
         }
         Ok(payload)
     }

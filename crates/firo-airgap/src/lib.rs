@@ -70,12 +70,16 @@ pub use tx::{
     RecipientDisplayKind, RecipientView, SparkMintOutputMeta, SparkSpendInputMeta,
     SparkSpendOutputMeta, SparkSpendSignRequest, SparkSpendSignature, SparkTransparentOutputMeta,
     TX_FORMAT_VERSION, TransparentInputMeta, TransparentOutputMeta, TransparentSignRequest,
-    TxKindDisplay, TxReviewSummary, decode_sign_request, decode_signed_tx, encode_sign_request,
-    encode_signed_tx, fee_is_worrying, locktime_warning, mint_serial_context,
-    parse_op_return_script, review_sign_request, sign_request, verify_wire_network,
+    TxKindDisplay, TxReviewSummary, VerifiedSignRequest, decode_sign_request, decode_signed_tx,
+    encode_sign_request, encode_signed_tx, fee_is_worrying, locktime_warning, mint_serial_context,
+    parse_op_return_script, review_sign_request, review_sign_request_verified, sign_request,
+    sign_verified_request, verify_wire_network,
 };
 #[cfg(feature = "std")]
-pub use ur::{UrFrameCollector, UrFrameStream, decode_single_ur, encode_single_ur, encode_ur_frames};
+pub use ur::{
+    MAX_UR_MESSAGE_BYTES, MAX_UR_SEQUENCE_COUNT, UrFrameCollector, UrFrameStream, decode_single_ur,
+    encode_single_ur, encode_ur_frames,
+};
 
 /// Blockchain Commons UR type for watch-only account export (`UR:FIRO-ACCOUNT/...`).
 pub const UR_TYPE_ACCOUNT: &str = "firo-account";
@@ -138,7 +142,9 @@ impl fmt::Display for AirgapError {
                 f.write_str("This request belongs to a different wallet, account, or passphrase.")
             }
             Self::ScriptMismatch(msg) => write!(f, "Script/address verification failed: {msg}"),
-            Self::FundingMismatch(msg) => write!(f, "Funding transaction verification failed: {msg}"),
+            Self::FundingMismatch(msg) => {
+                write!(f, "Funding transaction verification failed: {msg}")
+            }
             Self::ExchangeAddressForbidden(addr) => write!(
                 f,
                 "Spark spends cannot pay Exchange address {addr} (use a standard transparent address first)."
@@ -223,17 +229,28 @@ pub fn format_firo_sats(sats: u64) -> String {
 }
 
 /// True for Unicode BiDi override/isolate controls, zero-width/invisible format
-/// characters, and Unicode line/paragraph separators that can spoof display text.
+/// characters, Unicode Tags, variation selectors, Hangul/Braille fillers, and
+/// Unicode line/paragraph separators that can spoof display text.
 #[must_use]
 pub const fn is_bidi_or_invisible_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
+            | '\u{034F}'
             | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 

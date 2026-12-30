@@ -13,7 +13,12 @@ use firo_spark::{
 use getrandom::SysRng;
 use rand_core::UnwrapErr;
 
-fn make_keys(entropy_byte: u8, passphrase: &str, network: Network, account: u32) -> FiroAccountKeys {
+fn make_keys(
+    entropy_byte: u8,
+    passphrase: &str,
+    network: Network,
+    account: u32,
+) -> FiroAccountKeys {
     let app_seed = derive_passport_app_seed(&[entropy_byte; 32]);
     let master = master_xprv_from_app_seed(&app_seed, passphrase, network).unwrap();
     FiroAccountKeys::derive(&master, account).unwrap()
@@ -23,9 +28,12 @@ fn make_keys(entropy_byte: u8, passphrase: &str, network: Network, account: u32)
 fn passport_app_seed_is_deterministic_and_pinned() {
     // 12-word "abandon ... about" entropy = 16 zero bytes.
     let app_seed = derive_passport_app_seed(&[0u8; 16]);
-    // Verify HMAC-SHA256(key = b"Firo Passport\0\0\0", msg = [0u8; 16]) is stable & non-zero.
+    // Pinned known-answer vector: HMAC-SHA256(key = b"Firo Passport\0\0\0", msg = [0u8; 16]).
     let expected_hex = encode_hex_lower(&app_seed);
-    assert_eq!(expected_hex.len(), 64);
+    assert_eq!(
+        expected_hex,
+        "76ab866563a57950c3f9015bd20d99cded70055b9f8fc01bc7a645e716141bca"
+    );
     assert_eq!(app_seed, derive_passport_app_seed(&[0u8; 16]));
     assert_ne!(app_seed, derive_passport_app_seed(&[1u8; 16]));
 
@@ -45,9 +53,13 @@ fn passport_app_seed_is_deterministic_and_pinned() {
     assert!(spark0.starts_with("sm1"));
 
     // Passphrase opens a completely distinct wallet.
-    let master_hidden = master_xprv_from_app_seed(&app_seed, "hidden-vault", Network::Mainnet).unwrap();
+    let master_hidden =
+        master_xprv_from_app_seed(&app_seed, "hidden-vault", Network::Mainnet).unwrap();
     let keys_hidden = FiroAccountKeys::derive(&master_hidden, 0).unwrap();
-    assert_ne!(keys_main.account_fingerprint(), keys_hidden.account_fingerprint());
+    assert_ne!(
+        keys_main.account_fingerprint(),
+        keys_hidden.account_fingerprint()
+    );
 }
 
 #[test]
@@ -108,8 +120,14 @@ fn transparent_and_spark_mint_trustless_review_and_sign() {
     let funding = Transaction {
         version: 2,
         tx_type: TxType::Normal,
-        inputs: vec![TxIn::new(OutPoint::new(firo_hashes::Txid::from_bytes([0x11; 32]), 0), ScriptBuf::new())],
-        outputs: vec![TxOut::new(Amount::from_sat(200_000_000), in_addr.script_pubkey())],
+        inputs: vec![TxIn::new(
+            OutPoint::new(firo_hashes::Txid::from_bytes([0x11; 32]), 0),
+            ScriptBuf::new(),
+        )],
+        outputs: vec![TxOut::new(
+            Amount::from_sat(200_000_000),
+            in_addr.script_pubkey(),
+        )],
         lock_time: 0,
         extra_payload: Vec::new(),
     };
@@ -177,7 +195,11 @@ fn transparent_and_spark_mint_trustless_review_and_sign() {
     assert_eq!(review.send_total_sat, 120_000_000);
     assert_eq!(review.change_total_sat, 79_990_000);
     assert_eq!(review.data_outputs.len(), 1);
-    assert!(review.data_outputs[0].header.contains("ROSEN BRIDGE -> ETHEREUM"));
+    assert!(
+        review.data_outputs[0]
+            .header
+            .contains("ROSEN BRIDGE -> ETHEREUM")
+    );
 
     let signed = sign_request(&decoded_req, &keys, &params, &mut UnwrapErr(SysRng)).unwrap();
     let FiroSignedTx::FullTransaction(raw_tx) = signed else {
@@ -223,7 +245,10 @@ fn transparent_and_spark_mint_trustless_review_and_sign() {
     });
     let mint_review = review_sign_request(&mint_req, &view, &params).unwrap();
     assert_eq!(mint_review.tx_kind, TxKindDisplay::SparkMint);
-    assert_eq!(mint_review.recipients[0].kind, RecipientDisplayKind::OwnSpark);
+    assert_eq!(
+        mint_review.recipients[0].kind,
+        RecipientDisplayKind::OwnSpark
+    );
     assert_eq!(mint_review.fee_sat, 10_000);
 
     let signed_mint = sign_request(&mint_req, &keys, &params, &mut UnwrapErr(SysRng)).unwrap();
@@ -241,9 +266,12 @@ fn transparent_and_spark_mint_trustless_review_and_sign() {
 #[test]
 fn split_spark_v2_spend_end_to_end_and_exchange_guardrail() {
     // Companion uses full test_params (proves Grootle + BP+); hardware signer
-    // uses lightweight Params::minimal() (zero 2,128-point table!).
+    // uses lightweight Params::minimal() (zero 2,128-point table!) matched to
+    // the active network's Grootle dimensions.
     let companion_params = Params::test_params();
-    let hw_params = Params::minimal();
+    let mut hw_params = Params::minimal();
+    hw_params.n_grootle = companion_params.n_grootle;
+    hw_params.m_grootle = companion_params.m_grootle;
     let mut rng = UnwrapErr(SysRng);
 
     let alice_keys = make_keys(0x77, "", Network::Mainnet, 0);
@@ -262,7 +290,11 @@ fn split_spark_v2_spend_end_to_end_and_exchange_guardrail() {
     // Create a cover set of 6 Spark coins; Alice owns index 3 (5.0 FIRO).
     let mut cover_coins = Vec::new();
     for i in 0..6u64 {
-        let addr = if i == 3 { alice_spark_addr } else { bob_spark_addr };
+        let addr = if i == 3 {
+            alice_spark_addr
+        } else {
+            bob_spark_addr
+        };
         let val = if i == 3 { 500_000_000 } else { 100_000_000 };
         let mint = MintTransaction::new(
             &companion_params,
@@ -442,19 +474,82 @@ fn split_spark_v2_spend_end_to_end_and_exchange_guardrail() {
     let mut bad_ex = spend_req.clone();
     bad_ex.transparent_outputs[0].script_pubkey = bob_exchange_addr.script_pubkey().into_bytes();
     assert!(matches!(
-        review_sign_request(&FiroSignRequest::SparkSpendV2(bad_ex), &alice_view, &hw_params),
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(bad_ex),
+            &alice_view,
+            &hw_params
+        ),
         Err(AirgapError::ExchangeAddressForbidden(_))
     ));
 
     // Adversarial check 2: Non-zero extension_commitment MUST be refused!
     let mut bad_ext = spend_req.clone();
     bad_ext.extension_commitment[0] = 1;
-    assert!(review_sign_request(&FiroSignRequest::SparkSpendV2(bad_ext), &alice_view, &hw_params).is_err());
+    assert!(
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(bad_ext),
+            &alice_view,
+            &hw_params
+        )
+        .is_err()
+    );
 
     // Adversarial check 3: Fee lie / balance mismatch MUST be refused!
-    let mut bad_fee = spend_req;
+    let mut bad_fee = spend_req.clone();
     bad_fee.fee_sat += 1;
-    assert!(review_sign_request(&FiroSignRequest::SparkSpendV2(bad_fee), &alice_view, &hw_params).is_err());
+    assert!(
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(bad_fee),
+            &alice_view,
+            &hw_params
+        )
+        .is_err()
+    );
+
+    // Adversarial check 4: OP_RETURN inside Spark V2 spend MUST be refused!
+    let mut bad_opret = spend_req.clone();
+    bad_opret
+        .transparent_outputs
+        .push(SparkTransparentOutputMeta {
+            value_sat: 0,
+            script_pubkey: ScriptBuf::new_op_return(b"test").into_bytes(),
+            is_own_transparent: false,
+            branch: None,
+            index: None,
+        });
+    assert!(
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(bad_opret),
+            &alice_view,
+            &hw_params
+        )
+        .is_err()
+    );
+
+    // Adversarial check 5: Mismatched Grootle dimensions (mainnet minimal vs test_params proof) MUST be refused!
+    let mainnet_minimal = Params::minimal();
+    assert!(
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(spend_req.clone()),
+            &alice_view,
+            &mainnet_minimal
+        )
+        .is_err()
+    );
+
+    // Verified-request shortcut signs identically and rejects wrong keys!
+    let verified = review_sign_request_verified(
+        FiroSignRequest::SparkSpendV2(spend_req),
+        &alice_view,
+        &hw_params,
+    )
+    .unwrap();
+    assert!(sign_verified_request(&verified, &bob_keys, &hw_params, &mut rng).is_err());
+    let fast_signed = sign_verified_request(&verified, &alice_keys, &hw_params, &mut rng).unwrap();
+    let FiroSignedTx::SparkSpendSignature(fast_sig) = fast_signed else {
+        panic!("expected SparkSpendSignature");
+    };
+    assert_eq!(fast_sig.tx_sig_hash, tx_sig_hash);
 }
 
 #[test]
@@ -510,11 +605,25 @@ fn transparent_exchange_and_spark_message_signing_roundtrip() {
             let resp_back = SignMessageResponse::decode_cbor(&resp_cbor).unwrap();
             assert_eq!(resp_back, resp);
 
-            verify_firo_message_signature(net, kind, &expected_addr, &req.message, &resp.signature, &params)
-                .unwrap();
+            verify_firo_message_signature(
+                net,
+                kind,
+                &expected_addr,
+                &req.message,
+                &resp.signature,
+                &params,
+            )
+            .unwrap();
             assert!(
-                verify_firo_message_signature(net, kind, &expected_addr, "Tampered", &resp.signature, &params)
-                    .is_err()
+                verify_firo_message_signature(
+                    net,
+                    kind,
+                    &expected_addr,
+                    "Tampered",
+                    &resp.signature,
+                    &params
+                )
+                .is_err()
             );
         }
     }
@@ -559,4 +668,229 @@ fn balance_and_ur_fountain_stream_roundtrip() {
         }
     }
     assert_eq!(recovered.as_deref(), Some(payload.as_slice()));
+
+    // Adversarial balance checks: unsupported version & out-of-range Spark index refused.
+    assert!(parse_balance_text("version=2\nfiro=1.0\n", "QR").is_err());
+    assert!(
+        parse_balance_text("version=1\nfiro=1.0\nnext_spark_index=4294967296\n", "QR").is_err()
+    );
+
+    // Adversarial UR collector checks: oversized sequence_count & slice-bounds mismatch refused without panic.
+    let mut bad_col = UrFrameCollector::new(UR_TYPE_SIGN_REQUEST);
+    let huge_seq = format!(
+        "UR:{}/1-4294967295/aaaa",
+        UR_TYPE_SIGN_REQUEST.to_ascii_uppercase()
+    );
+    assert!(bad_col.feed(&huge_seq).is_err());
+    let mut cbor_bad_part = Vec::new();
+    minicbor::Encoder::new(&mut cbor_bad_part)
+        .array(5)
+        .unwrap()
+        .u32(1)
+        .unwrap()
+        .u32(1)
+        .unwrap()
+        .u32(1000)
+        .unwrap()
+        .u32(0)
+        .unwrap()
+        .bytes(&[0x42])
+        .unwrap();
+    let bw =
+        foundation_ur::bytewords::encode(&cbor_bad_part, foundation_ur::bytewords::Style::Minimal);
+    let bad_slice_frame = format!(
+        "UR:{}/1-1/{}",
+        UR_TYPE_SIGN_REQUEST.to_ascii_uppercase(),
+        bw.to_ascii_uppercase()
+    );
+    assert!(bad_col.feed(&bad_slice_frame).is_err());
+}
+
+#[test]
+fn security_hardening_regression_checks() {
+    let params = Params::minimal();
+    let keys = make_keys(0x33, "", Network::Mainnet, 0);
+    let view = keys.to_account_view(&params).unwrap();
+
+    // 1. fee_is_worrying warns on 0-send consolidation paying > 0.01 FIRO.
+    assert!(fee_is_worrying(2_000_000, 0));
+    assert!(!fee_is_worrying(500_000, 0));
+
+    // 2. review_sign_message flags CRLF, Unicode Tags, and never truncates raw hex past 256 B.
+    let long_msg = format!("hello\r\n{}\u{E0041}", "a".repeat(300));
+    let msg_req = SignMessageRequest {
+        version: MESSAGE_FORMAT_VERSION,
+        network: "mainnet".to_string(),
+        kind: MessageKeyKind::TransparentP2pkh,
+        account: 0,
+        branch: 0,
+        index: 0,
+        account_fp: Some(view.account_fp),
+        message: long_msg.clone(),
+        expected_address: None,
+    };
+    let msg_rev = review_sign_message(&view, &msg_req, &params).unwrap();
+    assert!(msg_rev.has_control_chars);
+    assert!(msg_rev.has_bidi_or_invisible);
+    assert_eq!(msg_rev.message_hex.len(), long_msg.len() * 2);
+
+    // 3. decode_firoview_bundle rejects depth-3 xpub bundles.
+    let app_seed = derive_passport_app_seed(&[0x33; 32]);
+    let master = master_xprv_from_app_seed(&app_seed, "", Network::Mainnet).unwrap();
+    let depth3 = master
+        .derive_path(&"m/44'/136'/0'".parse().unwrap())
+        .unwrap()
+        .to_xpub();
+    assert_eq!(depth3.depth(), 3);
+    let mut bad_payload = Vec::new();
+    bad_payload.push(VIEW_BUNDLE_VERSION);
+    bad_payload.push(network_to_wire_id(Network::Mainnet));
+    bad_payload.extend_from_slice(&0u32.to_le_bytes());
+    bad_payload.extend_from_slice(&depth3.to_bytes());
+    bad_payload.extend_from_slice(&depth3.to_bytes());
+    bad_payload.push(1u8);
+    bad_payload.extend_from_slice(&keys.spark_full_view_key(&params).to_bytes());
+    let hrp = bech32::Hrp::parse(VIEW_BUNDLE_HRP).unwrap();
+    let bad_firoview = bech32::encode::<bech32::Bech32m>(hrp, &bad_payload).unwrap();
+    assert!(decode_firoview_bundle(&bad_firoview, &params).is_err());
+
+    // 4. Bounded CBOR decode rejects > MAX_DEVICE_INPUTS before constructing TransparentSignRequest.
+    let mut crafted = Vec::new();
+    {
+        let mut enc = minicbor::Encoder::new(&mut crafted);
+        enc.array(2).unwrap().u32(0).unwrap(); // TransparentOrMint variant
+        enc.array(9)
+            .unwrap()
+            .u8(TX_FORMAT_VERSION)
+            .unwrap()
+            .u8(0)
+            .unwrap()
+            .u32(0)
+            .unwrap()
+            .null()
+            .unwrap()
+            .i16(2)
+            .unwrap()
+            .u32(0)
+            .unwrap()
+            .array((MAX_DEVICE_INPUTS + 1) as u64)
+            .unwrap();
+    }
+    assert!(decode_sign_request(&crafted).is_err());
+
+    // 5. Balance supply cap matches Firo consensus MAX_MONEY (21_000_000 FIRO).
+    assert!(parse_balance_text("firo=21000000.0000\n", "QR").is_ok());
+    assert!(parse_balance_text("firo=21000000.0001\n", "QR").is_err());
+
+    // 6. Debug redaction on AccountExportItem, AccountExportPackage, AccountQrPayload, SparkSpendOutputMeta.
+    let firoview = view.encode_firoview(0, false).unwrap();
+    let item = AccountExportItem {
+        index: 0,
+        name: "Primary".to_string(),
+        path: "m/44'/136'/0'".to_string(),
+        firoview: firoview.clone(),
+        full_view: true,
+        fingerprint: format_fingerprint(view.account_fp),
+        spark_address: view.derive_spark_address_string(0, &params),
+    };
+    assert!(!format!("{item:?}").contains(&firoview));
+    assert!(format!("{item:?}").contains("[REDACTED]"));
+    let pkg = AccountExportPackage::new(Network::Mainnet, false, vec![item]);
+    assert!(!format!("{pkg:?}").contains(&firoview));
+    let qr_payload = AccountQrPayload::from_view(&view, "Primary", false, false).unwrap();
+    assert!(!format!("{qr_payload:?}").contains(&firoview));
+    let out_meta = SparkSpendOutputMeta {
+        spark_address: view.derive_spark_address_string(0, &params),
+        value_sat: 1000,
+        memo: "secret-memo".to_string(),
+        nonce_k: [0xde; 32],
+        is_change: false,
+        change_diversifier: None,
+    };
+    let out_meta_dbg = format!("{out_meta:?}");
+    assert!(out_meta_dbg.contains("[REDACTED]"));
+    assert!(!out_meta_dbg.contains("222"));
+    assert!(!out_meta_dbg.contains("secret-memo"));
+
+    // 7. UR single-part size cap, newline-separated feed, and UrFrameStream encoder parity.
+    let oversized_ur = format!(
+        "UR:FIRO-ACCOUNT/{}",
+        "a".repeat(MAX_UR_MESSAGE_BYTES * 2 + 512)
+    );
+    assert!(decode_single_ur(&oversized_ur, UR_TYPE_ACCOUNT).is_err());
+
+    let payload: Vec<u8> = (0..900).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let ref_frames = encode_ur_frames(UR_TYPE_SIGN_REQUEST, &payload, 150);
+    let mut stream = UrFrameStream::new(UR_TYPE_SIGN_REQUEST, &payload, 150);
+    let mut streamed = Vec::new();
+    for expected in &ref_frames {
+        let (got, _, _) = stream.next_frame(&payload).unwrap();
+        assert_eq!(
+            &got, expected,
+            "UrFrameStream must match foundation_ur::Encoder"
+        );
+        streamed.push(got);
+    }
+    let joined = streamed.join("\n");
+    let mut batch_col = UrFrameCollector::new(UR_TYPE_SIGN_REQUEST);
+    assert_eq!(
+        batch_col.feed(&joined).unwrap().as_deref(),
+        Some(payload.as_slice())
+    );
+
+    // 8. SparkMint rejects Exchange (OP_EXCHANGEADDR) outputs and raw OP_SPARKMINT in outputs.
+    let (_, in_addr) = view.derive_transparent_pubkey(0, 0).unwrap();
+    let ex_addr = view.derive_exchange_address(0, 0).unwrap();
+    let funding = Transaction {
+        version: 2,
+        tx_type: TxType::Normal,
+        inputs: vec![TxIn::new(
+            OutPoint::new(firo_hashes::Txid::from_bytes([0x22; 32]), 0),
+            ScriptBuf::new(),
+        )],
+        outputs: vec![TxOut::new(
+            Amount::from_sat(200_000_000),
+            in_addr.script_pubkey(),
+        )],
+        lock_time: 0,
+        extra_payload: Vec::new(),
+    };
+    let prev_tx = serialize(&funding);
+    let prev_txid = *funding.txid().as_bytes();
+    let bad_mint_ex = FiroSignRequest::TransparentOrMint(TransparentSignRequest {
+        version: TX_FORMAT_VERSION,
+        network: network_to_wire_id(Network::Mainnet),
+        account: 0,
+        account_fp: Some(view.account_fp),
+        tx_version: 2,
+        lock_time: 0,
+        inputs: vec![TransparentInputMeta {
+            prev_txid,
+            prev_vout: 0,
+            sequence: u32::MAX - 1,
+            value_sat: 200_000_000,
+            branch: 0,
+            index: 0,
+            prev_script: in_addr.script_pubkey().into_bytes(),
+            prev_tx: prev_tx.clone(),
+        }],
+        outputs: vec![TransparentOutputMeta {
+            value_sat: 99_990_000,
+            script_pubkey: ex_addr.script_pubkey().into_bytes(),
+            is_change: false,
+            branch: None,
+            index: None,
+        }],
+        spark_mints: vec![SparkMintOutputMeta {
+            spark_address: view.derive_spark_address_string(0, &params),
+            value_sat: 100_000_000,
+            memo: String::new(),
+            is_own_spark: true,
+            own_diversifier: Some(0),
+        }],
+    });
+    assert!(matches!(
+        review_sign_request(&bad_mint_ex, &view, &params),
+        Err(AirgapError::ExchangeAddressForbidden(_))
+    ));
 }

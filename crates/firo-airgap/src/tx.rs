@@ -24,8 +24,11 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
-use firo_crypto::sighash::{SighashType, legacy_sighash};
+use firo_crypto::bip32::{ChildNumber, ExtendedPrivKey};
+use firo_crypto::keys::{PublicKey, SecretKey};
+use firo_crypto::sighash::{LegacySighashAllPrecomp, SighashType, legacy_sighash};
 use firo_hashes::{Txid, Uint256};
 use firo_primitives::encoding::{Decodable, Encodable, encode_vec, serialize};
 use firo_primitives::{
@@ -40,14 +43,15 @@ use firo_spark::{
 };
 use minicbor::{Decode, Encode};
 use rand_core::CryptoRng;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::keys::{
     BIP44_EXTERNAL_CHAIN, BIP44_INTERNAL_CHAIN, FiroAccountKeys, FiroAccountView,
+    SPARK_CHANGE_DIVERSIFIER,
 };
 use crate::{
-    AirgapError, encode_hex_lower, format_firo_sats, network_display_name, network_from_wire_id,
-    network_to_wire_id, try_parse_rosen_payload,
+    AirgapError, encode_hex_lower, format_firo_sats, is_bidi_or_invisible_char,
+    network_display_name, network_from_wire_id, network_to_wire_id, try_parse_rosen_payload,
 };
 
 /// Current CBOR wire format version for [`FiroSignRequest`] and [`FiroSignedTx`].
@@ -66,10 +70,171 @@ pub const MAX_DEVICE_OUTPUTS: usize = 64;
 /// payload size and ARMv7 RAM).
 pub const MAX_DEVICE_SPARK_INPUTS: usize = 16;
 
-/// Largest legal Firo amount (`MAX_MONEY = 21,400,000 FIRO`).
+/// Largest legal Firo amount (`MAX_MONEY = 21,000,000 FIRO`).
 const MAX_FIRO_SAT: u64 = MAX_MONEY;
 /// Hardened BIP-32 boundary (`2^31`).
 const HARDENED_BIT: u32 = 0x8000_0000;
+/// Maximum Firo Core `coinGroupId` (`int` > 0 -> `1..=i32::MAX`).
+const MAX_COVER_SET_ID: u64 = i32::MAX as u64;
+/// Warning threshold for unusually high change derivation indices.
+const CHANGE_INDEX_WARN_THRESHOLD: u32 = 10_000;
+const SPARK_CHANGE_DIV_WARN_THRESHOLD: u64 = 10_000;
+
+// ---------------------------------------------------------------------------
+// Bounded & compact CBOR helpers (enforces MAX_DEVICE_* before allocation)
+// ---------------------------------------------------------------------------
+
+mod bounded_cbor {
+    use alloc::vec::Vec;
+    use minicbor::decode::{Decoder, Error as DecErr};
+    use minicbor::encode::{Encoder, Error as EncErr, Write};
+    use minicbor::{Decode, Encode};
+
+    pub fn encode_vec<T, C, W>(
+        v: &[T],
+        e: &mut Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), EncErr<W::Error>>
+    where
+        T: Encode<C>,
+        W: Write,
+    {
+        e.array(v.len() as u64)?;
+        for item in v {
+            item.encode(e, ctx)?;
+        }
+        Ok(())
+    }
+
+    pub fn decode_bounded_vec<'b, T, C, const MAX: usize>(
+        d: &mut Decoder<'b>,
+        ctx: &mut C,
+    ) -> Result<Vec<T>, DecErr>
+    where
+        T: Decode<'b, C>,
+    {
+        if let Some(len) = d.array()? {
+            let len_usize =
+                usize::try_from(len).map_err(|_| DecErr::message("CBOR array too large"))?;
+            if len_usize > MAX {
+                return Err(DecErr::message("CBOR array exceeds device limit"));
+            }
+            let mut out = Vec::with_capacity(len_usize);
+            for _ in 0..len_usize {
+                out.push(T::decode(d, ctx)?);
+            }
+            Ok(out)
+        } else {
+            let mut out = Vec::new();
+            while d.datatype()? != minicbor::data::Type::Break {
+                if out.len() >= MAX {
+                    return Err(DecErr::message(
+                        "indefinite CBOR array exceeds device limit",
+                    ));
+                }
+                out.push(T::decode(d, ctx)?);
+            }
+            d.skip()?;
+            Ok(out)
+        }
+    }
+
+    pub fn encode_byte_vecs<C, W>(
+        v: &[Vec<u8>],
+        e: &mut Encoder<W>,
+        _ctx: &mut C,
+    ) -> Result<(), EncErr<W::Error>>
+    where
+        W: Write,
+    {
+        e.array(v.len() as u64)?;
+        for item in v {
+            e.bytes(item)?;
+        }
+        Ok(())
+    }
+
+    pub fn decode_bounded_byte_vecs<C, const MAX: usize>(
+        d: &mut Decoder<'_>,
+        _ctx: &mut C,
+    ) -> Result<Vec<Vec<u8>>, DecErr> {
+        if let Some(len) = d.array()? {
+            let len_usize =
+                usize::try_from(len).map_err(|_| DecErr::message("CBOR array too large"))?;
+            if len_usize > MAX {
+                return Err(DecErr::message("CBOR byte-vec array exceeds device limit"));
+            }
+            let mut out = Vec::with_capacity(len_usize);
+            for _ in 0..len_usize {
+                out.push(d.bytes()?.to_vec());
+            }
+            Ok(out)
+        } else {
+            let mut out = Vec::new();
+            while d.datatype()? != minicbor::data::Type::Break {
+                if out.len() >= MAX {
+                    return Err(DecErr::message(
+                        "indefinite CBOR byte-vec array exceeds device limit",
+                    ));
+                }
+                out.push(d.bytes()?.to_vec());
+            }
+            d.skip()?;
+            Ok(out)
+        }
+    }
+}
+
+macro_rules! bounded_vec_mod {
+    ($mod_name:ident, $limit:expr) => {
+        mod $mod_name {
+            use alloc::vec::Vec;
+            use minicbor::decode::{Decoder, Error as DecErr};
+            use minicbor::encode::{Encoder, Error as EncErr, Write};
+            use minicbor::{Decode, Encode};
+
+            pub fn encode<T: Encode<C>, C, W: Write>(
+                v: &[T],
+                e: &mut Encoder<W>,
+                ctx: &mut C,
+            ) -> Result<(), EncErr<W::Error>> {
+                super::bounded_cbor::encode_vec(v, e, ctx)
+            }
+
+            pub fn decode<'b, T: Decode<'b, C>, C>(
+                d: &mut Decoder<'b>,
+                ctx: &mut C,
+            ) -> Result<Vec<T>, DecErr> {
+                super::bounded_cbor::decode_bounded_vec::<T, C, $limit>(d, ctx)
+            }
+        }
+    };
+}
+
+bounded_vec_mod!(cbor_inputs, { super::MAX_DEVICE_INPUTS });
+bounded_vec_mod!(cbor_outputs, { super::MAX_DEVICE_OUTPUTS });
+bounded_vec_mod!(cbor_spark_inputs, { super::MAX_DEVICE_SPARK_INPUTS });
+bounded_vec_mod!(cbor_spark_outputs, { super::MAX_SPARK_V2_OUTPUTS });
+
+mod cbor_spark_byte_vecs {
+    use alloc::vec::Vec;
+    use minicbor::decode::{Decoder, Error as DecErr};
+    use minicbor::encode::{Encoder, Error as EncErr, Write};
+
+    pub fn encode<C, W: Write>(
+        v: &[Vec<u8>],
+        e: &mut Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), EncErr<W::Error>> {
+        super::bounded_cbor::encode_byte_vecs(v, e, ctx)
+    }
+
+    pub fn decode<C>(d: &mut Decoder<'_>, ctx: &mut C) -> Result<Vec<Vec<u8>>, DecErr> {
+        super::bounded_cbor::decode_bounded_byte_vecs::<C, { super::MAX_DEVICE_SPARK_INPUTS }>(
+            d, ctx,
+        )
+    }
+}
 
 // ---------------------------------------------------------------------------
 // CBOR wire types
@@ -169,13 +334,13 @@ pub struct TransparentSignRequest {
     #[n(5)]
     pub lock_time: u32,
     /// Transparent inputs to verify and sign.
-    #[n(6)]
+    #[cbor(n(6), with = "cbor_inputs")]
     pub inputs: Vec<TransparentInputMeta>,
     /// Transparent outputs (recipients, change, `OP_RETURN`, etc.).
-    #[n(7)]
+    #[cbor(n(7), with = "cbor_outputs")]
     pub outputs: Vec<TransparentOutputMeta>,
     /// Optional Spark Mint (`OP_SPARKMINT`) outputs constructed on-device.
-    #[n(8)]
+    #[cbor(n(8), with = "cbor_outputs")]
     pub spark_mints: Vec<SparkMintOutputMeta>,
 }
 
@@ -229,7 +394,9 @@ pub struct SparkTransparentOutputMeta {
 }
 
 /// One private Spark output inside a [`SparkSpendSignRequest`].
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+///
+/// Redacts `nonce_k` in [`fmt::Debug`] and zeroizes `nonce_k` and `memo` on drop.
+#[derive(Clone, PartialEq, Eq, Encode, Decode)]
 pub struct SparkSpendOutputMeta {
     /// Destination Bech32m Spark address (`sm1...` / `st1...`).
     #[n(0)]
@@ -250,6 +417,26 @@ pub struct SparkSpendOutputMeta {
     /// Required iff `is_change == true`: Spark diversifier index (typically `0x270F = 9999`).
     #[n(5)]
     pub change_diversifier: Option<u64>,
+}
+
+impl Drop for SparkSpendOutputMeta {
+    fn drop(&mut self) {
+        self.nonce_k.zeroize();
+        self.memo.zeroize();
+    }
+}
+
+impl fmt::Debug for SparkSpendOutputMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SparkSpendOutputMeta")
+            .field("spark_address", &self.spark_address)
+            .field("value_sat", &self.value_sat)
+            .field("memo_len", &self.memo.len())
+            .field("nonce_k", &"[REDACTED]")
+            .field("is_change", &self.is_change)
+            .field("change_diversifier", &self.change_diversifier)
+            .finish()
+    }
 }
 
 /// Split Spark V2 spend signing request (`TRANSACTION_SPARK_V2`).
@@ -279,19 +466,19 @@ pub struct SparkSpendSignRequest {
     #[n(5)]
     pub fee_sat: u64,
     /// Spent Spark coins (decrypted & verified on-device via `ivk`/`fvk`).
-    #[n(6)]
+    #[cbor(n(6), with = "cbor_spark_inputs")]
     pub inputs: Vec<SparkSpendInputMeta>,
     /// Cover-set `(set_hash, block_hash)` anchors for every referenced `cover_set_id`.
-    #[n(7)]
+    #[cbor(n(7), with = "cbor_spark_inputs")]
     pub cover_set_anchors: Vec<CoverSetAnchor>,
     /// Optional transparent outputs (Exchange addresses strictly forbidden).
-    #[n(8)]
+    #[cbor(n(8), with = "cbor_outputs")]
     pub transparent_outputs: Vec<SparkTransparentOutputMeta>,
     /// Private Spark outputs (`1..=16`, including Spark change).
-    #[n(9)]
+    #[cbor(n(9), with = "cbor_spark_outputs")]
     pub spark_outputs: Vec<SparkSpendOutputMeta>,
-    /// Companion-generated Grootle membership proofs (consensus-encoded, one per input).
-    #[n(10)]
+    /// Companion-generated Grootle membership proofs (consensus-encoded byte strings, one per input).
+    #[cbor(n(10), with = "cbor_spark_byte_vecs")]
     pub grootle_proofs_bytes: Vec<Vec<u8>>,
     /// Companion-generated Schnorr balance proof (consensus-encoded; verified on-device!).
     #[cbor(n(11), with = "minicbor::bytes")]
@@ -359,8 +546,8 @@ pub struct SparkSpendSignature {
     /// Consensus-encoded [`ChaumProofV2`].
     #[cbor(n(3), with = "minicbor::bytes")]
     pub chaum_proof_v2_bytes: Vec<u8>,
-    /// Linking tags (`34` bytes each) bound by `chaum_proof_v2_bytes`.
-    #[n(4)]
+    /// Linking tags (`34` bytes each, CBOR byte strings) bound by `chaum_proof_v2_bytes`.
+    #[cbor(n(4), with = "cbor_spark_byte_vecs")]
     pub tags_bytes: Vec<Vec<u8>>,
     /// Pre-proof transparent shell `txid` (`32` bytes) bound into `cover_set_representations`.
     #[cbor(n(5), with = "minicbor::bytes")]
@@ -555,10 +742,14 @@ pub struct TxReviewSummary {
     pub input_count: usize,
     /// Total number of outputs (including change and data outputs).
     pub output_count: usize,
+    /// Estimated serialized transaction size in bytes (accurate for Transparent and Spark Mint).
+    pub estimated_tx_bytes: usize,
     /// Transaction `nLockTime`.
     pub lock_time: u32,
     /// True when any transparent input has a non-final sequence (`< u32::MAX`) or Spark spend has `lock_time != 0`.
     pub has_nonfinal_sequence: bool,
+    /// Explicit security warnings (unusual change index, escaped memo control/BiDi chars, etc.).
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -567,8 +758,9 @@ pub struct TxReviewSummary {
 
 /// Verifies wire network byte against the active device network.
 pub fn verify_wire_network(wire_id: u8, active: Network) -> Result<Network, AirgapError> {
-    let net = network_from_wire_id(wire_id)
-        .ok_or_else(|| AirgapError::InvalidRequest(format!("Unsupported Firo network ID {wire_id}")))?;
+    let net = network_from_wire_id(wire_id).ok_or_else(|| {
+        AirgapError::InvalidRequest(format!("Unsupported Firo network ID {wire_id}"))
+    })?;
     if net != active {
         return Err(AirgapError::NetworkMismatch {
             expected: network_display_name(active),
@@ -644,7 +836,10 @@ pub fn parse_op_return_script(script: &[u8]) -> Option<Vec<u8>> {
     Some(payload.to_vec())
 }
 
-fn classify_op_return_or_nonstandard(value_sat: u64, script: &[u8]) -> Result<OpReturnView, AirgapError> {
+fn classify_op_return_or_nonstandard(
+    value_sat: u64,
+    script: &[u8],
+) -> Result<OpReturnView, AirgapError> {
     if script.first().copied() == Some(Opcode::OP_RETURN.to_u8()) {
         if value_sat > 0 {
             return Err(AirgapError::InvalidRequest(format!(
@@ -712,7 +907,7 @@ fn classify_op_return_or_nonstandard(value_sat: u64, script: &[u8]) -> Result<Op
 }
 
 /// High-fee warning threshold: `> 0.1 FIRO` absolute, or `> 5%` of sent amount
-/// when fee exceeds `0.01 FIRO`.
+/// (or any fee `> 0.01 FIRO` when `send_total_sat == 0`, e.g. self-consolidation or `OP_RETURN`-only).
 #[must_use]
 pub fn fee_is_worrying(fee_sat: u64, send_total_sat: u64) -> bool {
     const ABS_THRESHOLD: u64 = 10_000_000; // 0.1 FIRO
@@ -720,9 +915,10 @@ pub fn fee_is_worrying(fee_sat: u64, send_total_sat: u64) -> bool {
     if fee_sat > ABS_THRESHOLD {
         return true;
     }
-    fee_sat > MIN_FOR_PCT
-        && send_total_sat > 0
-        && u128::from(fee_sat) * 20 > u128::from(send_total_sat)
+    if fee_sat <= MIN_FOR_PCT {
+        return false;
+    }
+    send_total_sat == 0 || u128::from(fee_sat) * 20 > u128::from(send_total_sat)
 }
 
 /// Summarizes non-default `nLockTime` for the review screen.
@@ -740,6 +936,34 @@ pub fn locktime_warning(summary: &TxReviewSummary) -> Option<String> {
     }
 }
 
+/// Formats a Spark memo for safe on-screen display without silently dropping
+/// control, BiDi, or invisible characters — escaping them visibly so the user
+/// sees exact character anomalies before approving the encrypted memo bytes.
+fn format_spark_memo_for_display(raw: &str) -> (String, bool) {
+    use core::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    let mut flagged = false;
+    for c in raw.chars() {
+        if is_bidi_or_invisible_char(c) {
+            flagged = true;
+            let _ = write!(out, "\\u{{{:04X}}}", c as u32);
+        } else if c.is_control() {
+            flagged = true;
+            match c {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                _ => {
+                    let _ = write!(out, "\\x{:02X}", c as u32);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    (out, flagged)
+}
+
 fn check_sat_range(v: u64, label: &str) -> Result<(), AirgapError> {
     if v > MAX_FIRO_SAT {
         return Err(AirgapError::InvalidRequest(format!(
@@ -755,7 +979,7 @@ fn check_sat_range(v: u64, label: &str) -> Result<(), AirgapError> {
 
 fn verify_funding_txs(inputs: &[TransparentInputMeta]) -> Result<(), AirgapError> {
     let mut seen_outpoints: BTreeSet<([u8; 32], u32)> = BTreeSet::new();
-    let mut verified_txs: BTreeMap<[u8; 32], Transaction> = BTreeMap::new();
+    let mut inputs_by_txid: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
 
     for (idx, inp) in inputs.iter().enumerate() {
         if !seen_outpoints.insert((inp.prev_txid, inp.prev_vout)) {
@@ -763,56 +987,72 @@ fn verify_funding_txs(inputs: &[TransparentInputMeta]) -> Result<(), AirgapError
                 "Duplicate input outpoint at index {idx}"
             )));
         }
-        if inp.prev_tx.is_empty() {
+        inputs_by_txid.entry(inp.prev_txid).or_default().push(idx);
+    }
+
+    // Decode each unique funding transaction once, verify all inputs referencing it,
+    // and drop the decoded Transaction immediately so ARMv7 RAM never retains all
+    // funding transaction ASTs simultaneously.
+    for (prev_txid, idxs) in inputs_by_txid {
+        let primary_idx = idxs[0];
+        let primary = &inputs[primary_idx];
+        if primary.prev_tx.is_empty() {
             return Err(AirgapError::FundingMismatch(format!(
-                "Input #{idx} missing funding transaction bytes"
+                "Input #{primary_idx} missing funding transaction bytes"
             )));
         }
-
-        let funding_tx = if let Some(cached) = verified_txs.get(&inp.prev_txid) {
-            cached
-        } else {
-            let mut cursor = inp.prev_tx.as_slice();
-            let parsed = Transaction::decode_with_witness(&mut cursor, true).map_err(|e| {
-                AirgapError::FundingMismatch(format!("Input #{idx} funding tx decode failed: {e}"))
-            })?;
-            if !cursor.is_empty() {
-                return Err(AirgapError::FundingMismatch(format!(
-                    "Input #{idx} funding tx has trailing bytes"
-                )));
-            }
-            let computed_txid = parsed.txid();
-            if *computed_txid.as_bytes() != inp.prev_txid {
-                return Err(AirgapError::FundingMismatch(format!(
-                    "Input #{idx} funding txid mismatch"
-                )));
-            }
-            verified_txs.entry(inp.prev_txid).or_insert(parsed)
-        };
-
-        let out_idx = usize::try_from(inp.prev_vout)
-            .map_err(|_| AirgapError::FundingMismatch(format!("Input #{idx} vout overflow")))?;
-        let prev_out = funding_tx.outputs.get(out_idx).ok_or_else(|| {
+        let mut cursor = primary.prev_tx.as_slice();
+        let funding_tx = Transaction::decode_with_witness(&mut cursor, true).map_err(|e| {
             AirgapError::FundingMismatch(format!(
-                "Input #{idx} vout {} out of range ({} outputs)",
-                inp.prev_vout,
-                funding_tx.outputs.len()
+                "Input #{primary_idx} funding tx decode failed: {e}"
             ))
         })?;
-        if prev_out.value.to_sat() != inp.value_sat {
+        if !cursor.is_empty() {
             return Err(AirgapError::FundingMismatch(format!(
-                "Input #{idx} value mismatch (claimed {}, funding tx has {})",
-                inp.value_sat,
-                prev_out.value.to_sat()
+                "Input #{primary_idx} funding tx has trailing bytes"
             )));
         }
-        if prev_out.script_pubkey.as_bytes() != inp.prev_script.as_slice() {
+        let computed_txid = funding_tx.txid();
+        if *computed_txid.as_bytes() != prev_txid {
             return Err(AirgapError::FundingMismatch(format!(
-                "Input #{idx} script_pubkey does not match funding transaction"
+                "Input #{primary_idx} funding txid mismatch"
             )));
+        }
+
+        for idx in idxs {
+            let inp = &inputs[idx];
+            let out_idx = usize::try_from(inp.prev_vout)
+                .map_err(|_| AirgapError::FundingMismatch(format!("Input #{idx} vout overflow")))?;
+            let prev_out = funding_tx.outputs.get(out_idx).ok_or_else(|| {
+                AirgapError::FundingMismatch(format!(
+                    "Input #{idx} vout {} out of range ({} outputs)",
+                    inp.prev_vout,
+                    funding_tx.outputs.len()
+                ))
+            })?;
+            if prev_out.value.to_sat() != inp.value_sat {
+                return Err(AirgapError::FundingMismatch(format!(
+                    "Input #{idx} value mismatch (claimed {}, funding tx has {})",
+                    inp.value_sat,
+                    prev_out.value.to_sat()
+                )));
+            }
+            if prev_out.script_pubkey.as_bytes() != inp.prev_script.as_slice() {
+                return Err(AirgapError::FundingMismatch(format!(
+                    "Input #{idx} script_pubkey does not match funding transaction"
+                )));
+            }
         }
     }
     Ok(())
+}
+
+const fn is_private_mint_opcode(op: u8) -> bool {
+    op == Opcode::OP_SPARKMINT.to_u8()
+        || op == Opcode::OP_SPARKSMINT.to_u8()
+        || op == Opcode::OP_LELANTUSMINT.to_u8()
+        || op == Opcode::OP_LELANTUSJMINT.to_u8()
+        || op == Opcode::OP_SIGMAMINT.to_u8()
 }
 
 fn review_transparent_or_mint(
@@ -875,8 +1115,7 @@ fn review_transparent_or_mint(
         }
         let (pk, p2pkh_addr) = view.derive_transparent_pubkey(inp.branch, inp.index)?;
         let expected_p2pkh = p2pkh_addr.script_pubkey();
-        let expected_exchange =
-            TransparentAddress::exchange(pk.pubkey_hash(), net).script_pubkey();
+        let expected_exchange = TransparentAddress::exchange(pk.pubkey_hash(), net).script_pubkey();
         if inp.prev_script != expected_p2pkh.as_bytes()
             && inp.prev_script != expected_exchange.as_bytes()
         {
@@ -897,8 +1136,11 @@ fn review_transparent_or_mint(
     // 3. Classify every Spark Mint output and transparent output exhaustively.
     let mut recipients = Vec::new();
     let mut data_outputs = Vec::new();
+    let mut warnings = Vec::new();
     let mut send_total_sat: u64 = 0;
     let mut change_total_sat: u64 = 0;
+    // Base tx header (version 4 + in/out varints 2 + locktime 4) + ~148 B per P2PKH/Exchange input.
+    let mut estimated_tx_bytes: usize = 10 + 148 * req.inputs.len();
 
     for (idx, mint) in req.spark_mints.iter().enumerate() {
         if mint.value_sat == 0 {
@@ -942,21 +1184,43 @@ fn review_transparent_or_mint(
         send_total_sat = send_total_sat
             .checked_add(mint.value_sat)
             .ok_or_else(|| AirgapError::InvalidRequest("Output total overflow".to_string()))?;
+        // Each OP_SPARKMINT TxOut is 8 B value + 3 B varint + 1 B opcode + ~270 B serialized Coin.
+        estimated_tx_bytes = estimated_tx_bytes.saturating_add(282);
+        let (memo_disp, memo_flagged) = format_spark_memo_for_display(&mint.memo);
+        if memo_flagged {
+            warnings.push(format!(
+                "Spark mint #{idx} memo contains escaped control/BiDi characters"
+            ));
+        }
         recipients.push(RecipientView {
             kind,
             address: decoded_addr.encode(net),
             amount_sat: mint.value_sat,
-            memo: crate::sanitize_text(&mint.memo, params.memo_bytes),
+            memo: memo_disp,
         });
     }
 
     for (idx, out) in req.outputs.iter().enumerate() {
         check_sat_range(out.value_sat, "Output amount")?;
+        if let Some(&first_op) = out.script_pubkey.first() {
+            if is_private_mint_opcode(first_op) {
+                return Err(AirgapError::InvalidRequest(format!(
+                    "Transparent output #{idx} cannot contain a raw privacy mint opcode (use spark_mints)"
+                )));
+            }
+            if !req.spark_mints.is_empty() && first_op == Opcode::OP_EXCHANGEADDR.to_u8() {
+                let script = ScriptBuf::from_bytes(out.script_pubkey.clone());
+                let addr_s = TransparentAddress::from_script(&script, net)
+                    .map_or_else(|| "EXX...".to_string(), |a| a.encode());
+                return Err(AirgapError::ExchangeAddressForbidden(addr_s));
+            }
+        }
+        estimated_tx_bytes = estimated_tx_bytes.saturating_add(9 + out.script_pubkey.len());
         match (out.is_change, out.branch, out.index) {
             (true, Some(branch), Some(index)) => {
-                if branch != BIP44_EXTERNAL_CHAIN && branch != BIP44_INTERNAL_CHAIN {
+                if branch != BIP44_INTERNAL_CHAIN {
                     return Err(AirgapError::InvalidRequest(format!(
-                        "Change output #{idx} has unsupported branch {branch}"
+                        "Change output #{idx} must use internal change branch 1 (got {branch})"
                     )));
                 }
                 if index >= HARDENED_BIT {
@@ -970,9 +1234,15 @@ fn review_transparent_or_mint(
                         "Change output #{idx} script does not match device key at {branch}/{index}"
                     )));
                 }
-                change_total_sat = change_total_sat.checked_add(out.value_sat).ok_or_else(|| {
-                    AirgapError::InvalidRequest("Change total overflow".to_string())
-                })?;
+                if index > CHANGE_INDEX_WARN_THRESHOLD {
+                    warnings.push(format!(
+                        "Unusually high transparent change index ({branch}/{index})"
+                    ));
+                }
+                change_total_sat =
+                    change_total_sat.checked_add(out.value_sat).ok_or_else(|| {
+                        AirgapError::InvalidRequest("Change total overflow".to_string())
+                    })?;
                 continue;
             }
             (true, _, _) => {
@@ -994,6 +1264,11 @@ fn review_transparent_or_mint(
 
         let script = ScriptBuf::from_bytes(out.script_pubkey.clone());
         if let Some(addr) = TransparentAddress::from_script(&script, net) {
+            if out.value_sat == 0 {
+                return Err(AirgapError::InvalidRequest(format!(
+                    "Transparent output #{idx} has zero amount"
+                )));
+            }
             let kind = if addr.is_exchange() {
                 RecipientDisplayKind::Exchange
             } else {
@@ -1043,19 +1318,19 @@ fn review_transparent_or_mint(
         fee_sat,
         input_count: req.inputs.len(),
         output_count: total_outs,
+        estimated_tx_bytes,
         lock_time: req.lock_time,
         has_nonfinal_sequence,
+        warnings,
     })
 }
 
-fn sign_transparent_or_mint(
+fn sign_transparent_or_mint_verified(
     req: &TransparentSignRequest,
     keys: &FiroAccountKeys,
     params: &Params,
     rng: &mut impl CryptoRng,
 ) -> Result<FiroSignedTx, AirgapError> {
-    let view = keys.to_account_view(params)?;
-    let _summary = review_transparent_or_mint(req, &view, params)?;
     let net = keys.network();
 
     let inputs: Vec<TxIn> = req
@@ -1122,11 +1397,52 @@ fn sign_transparent_or_mint(
         extra_payload: Vec::new(),
     };
 
+    let mut external_branch: Option<ExtendedPrivKey> = None;
+    let mut internal_branch: Option<ExtendedPrivKey> = None;
+    let mut key_cache: BTreeMap<(u32, u32), (SecretKey, PublicKey)> = BTreeMap::new();
+    let mut precomp = (req.inputs.len() >= 2).then(|| LegacySighashAllPrecomp::new(&tx));
     let mut script_sigs = Vec::with_capacity(req.inputs.len());
+
     for (idx, inp) in req.inputs.iter().enumerate() {
-        let (sk, pk, _) = keys.derive_transparent_key(inp.branch, inp.index)?;
+        let (sk, pk) = match key_cache.entry((inp.branch, inp.index)) {
+            alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(entry) => {
+                let branch = match inp.branch {
+                    BIP44_INTERNAL_CHAIN => match &internal_branch {
+                        Some(b) => b,
+                        None => internal_branch
+                            .insert(keys.derive_transparent_branch_xprv(BIP44_INTERNAL_CHAIN)?),
+                    },
+                    BIP44_EXTERNAL_CHAIN => match &external_branch {
+                        Some(b) => b,
+                        None => external_branch
+                            .insert(keys.derive_transparent_branch_xprv(BIP44_EXTERNAL_CHAIN)?),
+                    },
+                    other => {
+                        return Err(AirgapError::InvalidRequest(format!(
+                            "unsupported transparent branch {other}"
+                        )));
+                    }
+                };
+                let child = branch
+                    .derive_child(
+                        ChildNumber::normal(inp.index)
+                            .map_err(|e| AirgapError::InvalidRequest(e.to_string()))?,
+                    )
+                    .map_err(|e| {
+                        AirgapError::Crypto(format!("child key derivation failed: {e}"))
+                    })?;
+                let sk = child.secret_key().clone();
+                let pk = sk.public_key();
+                entry.insert((sk, pk))
+            }
+        };
         let prev_script = ScriptBuf::from_bytes(inp.prev_script.clone());
-        let sighash = legacy_sighash(&tx, idx, &prev_script, SighashType::ALL);
+        let sighash = if let Some(ref mut p) = precomp {
+            p.sighash_all(idx, &prev_script)
+        } else {
+            legacy_sighash(&tx, idx, &prev_script, SighashType::ALL)
+        };
         let sig = sk.sign_digest(sighash.as_bytes());
         if pk.verify_digest(sighash.as_bytes(), &sig).is_err() {
             return Err(AirgapError::Crypto(format!(
@@ -1140,6 +1456,7 @@ fn sign_transparent_or_mint(
         script_sig.push_slice(&pk.to_compressed_bytes());
         script_sigs.push(script_sig);
     }
+    drop(precomp);
 
     for (tx_in, sig_script) in tx.inputs.iter_mut().zip(script_sigs) {
         tx_in.script_sig = sig_script;
@@ -1149,6 +1466,17 @@ fn sign_transparent_or_mint(
     tx.encode_with_witness(&mut raw, true)
         .map_err(|e| AirgapError::Encode(format!("consensus tx encode failed: {e}")))?;
     Ok(FiroSignedTx::FullTransaction(raw))
+}
+
+fn sign_transparent_or_mint(
+    req: &TransparentSignRequest,
+    keys: &FiroAccountKeys,
+    params: &Params,
+    rng: &mut impl CryptoRng,
+) -> Result<FiroSignedTx, AirgapError> {
+    let view = keys.to_account_view(params)?;
+    let _summary = review_transparent_or_mint(req, &view, params)?;
+    sign_transparent_or_mint_verified(req, keys, params, rng)
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,61 +1557,72 @@ fn verify_spark_spend_v2(
     // 1. Validate transparent outputs and enforce the HARD Exchange-address guardrail!
     let mut tx_outputs = Vec::with_capacity(req.transparent_outputs.len());
     let mut recipients = Vec::new();
-    let mut data_outputs = Vec::new();
+    let data_outputs = Vec::new();
+    let mut warnings = Vec::new();
     let mut transparent_total_sat: u64 = 0;
 
     for (idx, tout) in req.transparent_outputs.iter().enumerate() {
         check_sat_range(tout.value_sat, "Transparent output amount")?;
         let script = ScriptBuf::from_bytes(tout.script_pubkey.clone());
-        if script.is_exchange_p2pkh() {
+        if script.as_bytes().first() == Some(&Opcode::OP_EXCHANGEADDR.to_u8())
+            || script.is_exchange_p2pkh()
+        {
             let addr_s = TransparentAddress::from_script(&script, net)
                 .map_or_else(|| "EXX...".to_string(), |a| a.encode());
             return Err(AirgapError::ExchangeAddressForbidden(addr_s));
         }
 
-        if let Some(addr) = TransparentAddress::from_script(&script, net) {
-            if addr.is_exchange() {
-                return Err(AirgapError::ExchangeAddressForbidden(addr.encode()));
+        let addr = TransparentAddress::from_script(&script, net).ok_or_else(|| {
+            AirgapError::InvalidRequest(format!(
+                "Spark V2 spend transparent output #{idx} must be a standard P2PKH/P2SH address (OP_RETURN/non-standard scripts are not allowed in Spark spends)"
+            ))
+        })?;
+        if addr.is_exchange() {
+            return Err(AirgapError::ExchangeAddressForbidden(addr.encode()));
+        }
+        let kind = match (tout.is_own_transparent, tout.branch, tout.index) {
+            (true, Some(branch), Some(index)) => {
+                if index >= HARDENED_BIT {
+                    return Err(AirgapError::InvalidRequest(format!(
+                        "Own transparent output #{idx} has hardened index"
+                    )));
+                }
+                let (_, derived) = view.derive_transparent_pubkey(branch, index)?;
+                if derived != addr {
+                    return Err(AirgapError::ScriptMismatch(format!(
+                        "Unshield output #{idx} does not match device transparent key at {branch}/{index}"
+                    )));
+                }
+                if index > CHANGE_INDEX_WARN_THRESHOLD {
+                    warnings.push(format!(
+                        "Unusually high transparent unshield index ({branch}/{index})"
+                    ));
+                }
+                RecipientDisplayKind::OwnTransparent
             }
-            let kind = match (tout.is_own_transparent, tout.branch, tout.index) {
-                (true, Some(branch), Some(index)) => {
-                    let (_, derived) = view.derive_transparent_pubkey(branch, index)?;
-                    if derived != addr {
-                        return Err(AirgapError::ScriptMismatch(format!(
-                            "Unshield output #{idx} does not match device transparent key at {branch}/{index}"
-                        )));
-                    }
-                    RecipientDisplayKind::OwnTransparent
-                }
-                (true, _, _) => {
-                    return Err(AirgapError::InvalidRequest(format!(
-                        "Own transparent output #{idx} missing branch/index"
-                    )));
-                }
-                (false, Some(_), _) | (false, _, Some(_)) => {
-                    return Err(AirgapError::InvalidRequest(format!(
-                        "External transparent output #{idx} must not carry derivation path"
-                    )));
-                }
-                (false, None, None) => RecipientDisplayKind::Transparent,
-            };
-            if tout.value_sat == 0 {
+            (true, _, _) => {
                 return Err(AirgapError::InvalidRequest(format!(
-                    "Transparent output #{idx} has zero value"
+                    "Own transparent output #{idx} missing branch/index"
                 )));
             }
-            recipients.push(RecipientView {
-                kind,
-                address: addr.encode(),
-                amount_sat: tout.value_sat,
-                memo: String::new(),
-            });
-        } else {
-            data_outputs.push(classify_op_return_or_nonstandard(
-                tout.value_sat,
-                &tout.script_pubkey,
-            )?);
+            (false, Some(_), _) | (false, _, Some(_)) => {
+                return Err(AirgapError::InvalidRequest(format!(
+                    "External transparent output #{idx} must not carry derivation path"
+                )));
+            }
+            (false, None, None) => RecipientDisplayKind::Transparent,
+        };
+        if tout.value_sat == 0 {
+            return Err(AirgapError::InvalidRequest(format!(
+                "Transparent output #{idx} has zero value"
+            )));
         }
+        recipients.push(RecipientView {
+            kind,
+            address: addr.encode(),
+            amount_sat: tout.value_sat,
+            memo: String::new(),
+        });
 
         transparent_total_sat = transparent_total_sat
             .checked_add(tout.value_sat)
@@ -1314,15 +1653,22 @@ fn verify_spark_spend_v2(
     let mut input_total_sat: u64 = 0;
 
     for (u, inp) in req.inputs.iter().enumerate() {
+        if inp.cover_set_id == 0 || inp.cover_set_id > MAX_COVER_SET_ID {
+            return Err(AirgapError::InvalidRequest(format!(
+                "Spark input #{u} cover_set_id {} out of range (1..={MAX_COVER_SET_ID})",
+                inp.cover_set_id
+            )));
+        }
         if inp.serial_context.len() > 16 * 1024 {
             return Err(AirgapError::InvalidRequest(format!(
                 "Spark input coin #{u} serial_context too large"
             )));
         }
         let mut cursor = inp.coin_bytes.as_slice();
-        let mut coin = Coin::decode_with_memo_bytes(&mut cursor, params.memo_bytes).map_err(|e| {
-            AirgapError::Decode(format!("Spark input coin #{u} decode failed: {e}"))
-        })?;
+        let mut coin =
+            Coin::decode_with_memo_bytes(&mut cursor, params.memo_bytes).map_err(|e| {
+                AirgapError::Decode(format!("Spark input coin #{u} decode failed: {e}"))
+            })?;
         if !cursor.is_empty() {
             return Err(AirgapError::Decode(format!(
                 "Spark input coin #{u} has trailing bytes"
@@ -1397,6 +1743,8 @@ fn verify_spark_spend_v2(
     let _ = encode_vec(&tags, &mut serial_context);
 
     let mut out_coins = Vec::with_capacity(t);
+    let mut seen_out_serials: BTreeSet<[u8; 34]> = BTreeSet::new();
+    let mut seen_nonce_k: BTreeSet<[u8; 32]> = BTreeSet::new();
     let mut spark_send_total_sat: u64 = 0;
     let mut change_total_sat: u64 = 0;
 
@@ -1419,6 +1767,11 @@ fn verify_spark_spend_v2(
                 "Spark output #{j} blinding scalar k cannot be zero"
             )));
         }
+        if !seen_nonce_k.insert(sout.nonce_k) {
+            return Err(AirgapError::InvalidRequest(format!(
+                "Duplicate Spark output blinding scalar nonce_k at index #{j}"
+            )));
+        }
         let coin = Coin::new(
             params,
             CoinType::Spend,
@@ -1429,6 +1782,11 @@ fn verify_spark_spend_v2(
             serial_context.clone(),
         )
         .map_err(|e| AirgapError::Crypto(format!("Spark output #{j} coin build failed: {e}")))?;
+        if coin.s.is_identity() || !seen_out_serials.insert(coin.s.to_bytes()) {
+            return Err(AirgapError::InvalidRequest(format!(
+                "Duplicate or invalid Spark output serial commitment at index #{j}"
+            )));
+        }
         out_coins.push(coin);
 
         match (sout.is_change, sout.change_diversifier) {
@@ -1439,9 +1797,15 @@ fn verify_spark_spend_v2(
                         "Spark change output #{j} does not match own Spark address at d={d}"
                     )));
                 }
-                change_total_sat = change_total_sat.checked_add(sout.value_sat).ok_or_else(|| {
-                    AirgapError::InvalidRequest("Spark change total overflow".to_string())
-                })?;
+                if d != SPARK_CHANGE_DIVERSIFIER && d > SPARK_CHANGE_DIV_WARN_THRESHOLD {
+                    warnings.push(format!("Unusually high Spark change diversifier (d={d})"));
+                }
+                change_total_sat =
+                    change_total_sat
+                        .checked_add(sout.value_sat)
+                        .ok_or_else(|| {
+                            AirgapError::InvalidRequest("Spark change total overflow".to_string())
+                        })?;
             }
             (true, None) => {
                 return Err(AirgapError::InvalidRequest(format!(
@@ -1464,11 +1828,17 @@ fn verify_spark_spend_v2(
                     .ok_or_else(|| {
                         AirgapError::InvalidRequest("Spark recipient total overflow".to_string())
                     })?;
+                let (memo_disp, memo_flagged) = format_spark_memo_for_display(&sout.memo);
+                if memo_flagged {
+                    warnings.push(format!(
+                        "Spark output #{j} memo contains escaped control/BiDi characters"
+                    ));
+                }
                 recipients.push(RecipientView {
                     kind: RecipientDisplayKind::Spark,
                     address: addr.encode(net),
                     amount_sat: sout.value_sat,
-                    memo: crate::sanitize_text(&sout.memo, params.memo_bytes),
+                    memo: memo_disp,
                 });
             }
         }
@@ -1488,16 +1858,30 @@ fn verify_spark_spend_v2(
         )));
     }
 
-    // 7. Decode companion proofs strictly (zero trailing bytes) and verify Schnorr balance proof!
+    // 7. Decode companion proofs strictly (zero trailing bytes, non-identity points,
+    //    exact Spark V2 dimensions) and verify Schnorr balance proof!
+    let expected_m = params.m_grootle;
+    let expected_f = expected_m.saturating_mul(params.n_grootle.saturating_sub(1));
     let mut grootle_proofs = Vec::with_capacity(w);
     for (u, raw) in req.grootle_proofs_bytes.iter().enumerate() {
         let mut cursor = raw.as_slice();
-        let gp = GrootleProof::consensus_decode(&mut cursor).map_err(|e| {
-            AirgapError::Decode(format!("Grootle proof #{u} decode failed: {e}"))
-        })?;
+        let gp = GrootleProof::consensus_decode(&mut cursor)
+            .map_err(|e| AirgapError::Decode(format!("Grootle proof #{u} decode failed: {e}")))?;
         if !cursor.is_empty() {
             return Err(AirgapError::Decode(format!(
                 "Grootle proof #{u} has trailing bytes"
+            )));
+        }
+        if gp.a.is_identity()
+            || gp.b.is_identity()
+            || gp.x.len() != expected_m
+            || gp.x1.len() != expected_m
+            || gp.f.len() != expected_f
+            || gp.x.iter().any(SparkPoint::is_identity)
+            || gp.x1.iter().any(SparkPoint::is_identity)
+        {
+            return Err(AirgapError::InvalidRequest(format!(
+                "Grootle proof #{u} violates strict Spark V2 point/dimension rules"
             )));
         }
         grootle_proofs.push(gp);
@@ -1512,9 +1896,16 @@ fn verify_spark_spend_v2(
                 "Balance proof has trailing bytes".to_string(),
             ));
         }
+        if bp.a.is_identity() {
+            return Err(AirgapError::InvalidRequest(
+                "Balance proof commitment point cannot be identity".to_string(),
+            ));
+        }
         bp
     };
 
+    let expected_bp_rounds =
+        (64usize.saturating_mul(t.next_power_of_two())).trailing_zeros() as usize;
     let range_proof = {
         let mut cursor = req.range_proof_bytes.as_slice();
         let rp = BpPlusProof::consensus_decode(&mut cursor)
@@ -1522,6 +1913,18 @@ fn verify_spark_spend_v2(
         if !cursor.is_empty() {
             return Err(AirgapError::Decode(
                 "Range proof has trailing bytes".to_string(),
+            ));
+        }
+        if rp.a.is_identity()
+            || rp.a1.is_identity()
+            || rp.b.is_identity()
+            || rp.l.len() != expected_bp_rounds
+            || rp.r.len() != expected_bp_rounds
+            || rp.l.iter().any(SparkPoint::is_identity)
+            || rp.r.iter().any(SparkPoint::is_identity)
+        {
+            return Err(AirgapError::InvalidRequest(
+                "Range proof violates strict Spark V2 point/round rules".to_string(),
             ));
         }
         rp
@@ -1584,8 +1987,10 @@ fn verify_spark_spend_v2(
         fee_sat: req.fee_sat,
         input_count: w,
         output_count: req.transparent_outputs.len() + t,
+        estimated_tx_bytes: 0,
         lock_time: req.lock_time,
         has_nonfinal_sequence: req.lock_time != 0,
+        warnings,
     };
 
     Ok(VerifiedSparkSpendState {
@@ -1600,15 +2005,12 @@ fn verify_spark_spend_v2(
     })
 }
 
-fn sign_spark_spend_v2(
-    req: &SparkSpendSignRequest,
+fn sign_spark_spend_v2_verified(
+    verified: &VerifiedSparkSpendState,
     keys: &FiroAccountKeys,
     params: &Params,
     rng: &mut impl CryptoRng,
 ) -> Result<FiroSignedTx, AirgapError> {
-    let view = keys.to_account_view(params)?;
-    let verified = verify_spark_spend_v2(req, &view, params)?;
-
     let w = verified.s1.len();
     let chaum_y = Zeroizing::new(vec![keys.spark_spend_key().r(); w]);
     let chaum = Chaum::new(params.f, params.g, params.h, params.u);
@@ -1626,14 +2028,24 @@ fn sign_spark_spend_v2(
         .map_err(|e| AirgapError::Crypto(format!("ChaumProofV2 proving failed: {e}")))?;
 
     // Self-verify before returning so a corrupted proof never leaves the device.
-    if !chaum.verify_v2(verified.mu, &verified.ctx, &verified.s1, &verified.tags, &proof) {
+    if !chaum.verify_v2(
+        verified.mu,
+        &verified.ctx,
+        &verified.s1,
+        &verified.tags,
+        &proof,
+    ) {
         return Err(AirgapError::Crypto(
             "ChaumProofV2 self-verification failed".to_string(),
         ));
     }
 
     let chaum_proof_v2_bytes = serialize(&proof);
-    let tags_bytes: Vec<Vec<u8>> = verified.tags.iter().map(|t| t.to_bytes().to_vec()).collect();
+    let tags_bytes: Vec<Vec<u8>> = verified
+        .tags
+        .iter()
+        .map(|t| t.to_bytes().to_vec())
+        .collect();
 
     Ok(FiroSignedTx::SparkSpendSignature(SparkSpendSignature {
         version: TX_FORMAT_VERSION,
@@ -1645,9 +2057,101 @@ fn sign_spark_spend_v2(
     }))
 }
 
+fn sign_spark_spend_v2(
+    req: &SparkSpendSignRequest,
+    keys: &FiroAccountKeys,
+    params: &Params,
+    rng: &mut impl CryptoRng,
+) -> Result<FiroSignedTx, AirgapError> {
+    let view = keys.to_account_view(params)?;
+    let verified = verify_spark_spend_v2(req, &view, params)?;
+    sign_spark_spend_v2_verified(&verified, keys, params, rng)
+}
+
+// ---------------------------------------------------------------------------
+// Opaque verified review handle (avoids duplicate confirm-time work on ARMv7)
+// ---------------------------------------------------------------------------
+
+enum VerifiedRequestInner {
+    TransparentOrMint(TransparentSignRequest),
+    SparkSpendV2(alloc::boxed::Box<VerifiedSparkSpendState>),
+}
+
+/// Opaque handle produced exclusively by [`review_sign_request_verified`],
+/// binding the verified review summary and pre-computed Spark V2 witness state
+/// to `(network, account, account_fp)` so [`sign_verified_request`] can sign on
+/// confirm without re-deriving `FiroAccountView` or re-verifying all inputs.
+pub struct VerifiedSignRequest {
+    network: Network,
+    account: u32,
+    account_fp: [u8; 4],
+    summary: TxReviewSummary,
+    inner: VerifiedRequestInner,
+}
+
+impl VerifiedSignRequest {
+    /// Returns the verified on-screen review summary.
+    #[must_use]
+    pub const fn summary(&self) -> &TxReviewSummary {
+        &self.summary
+    }
+
+    /// Verified target network.
+    #[must_use]
+    pub const fn network(&self) -> Network {
+        self.network
+    }
+
+    /// Verified BIP-44 account index.
+    #[must_use]
+    pub const fn account(&self) -> u32 {
+        self.account
+    }
+
+    /// Verified 4-byte account fingerprint.
+    #[must_use]
+    pub const fn account_fp(&self) -> [u8; 4] {
+        self.account_fp
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unified entry points
 // ---------------------------------------------------------------------------
+
+/// Trustlessly validates and summarizes any [`FiroSignRequest`] using only the
+/// watch-only [`FiroAccountView`] and lightweight [`Params::minimal`] — touches
+/// zero private spending keys — returning an opaque [`VerifiedSignRequest`]
+/// ready for [`sign_verified_request`].
+pub fn review_sign_request_verified(
+    req: FiroSignRequest,
+    view: &FiroAccountView,
+    params: &Params,
+) -> Result<VerifiedSignRequest, AirgapError> {
+    match req {
+        FiroSignRequest::TransparentOrMint(r) => {
+            let summary = review_transparent_or_mint(&r, view, params)?;
+            Ok(VerifiedSignRequest {
+                network: view.network,
+                account: view.account,
+                account_fp: view.account_fp,
+                summary,
+                inner: VerifiedRequestInner::TransparentOrMint(r),
+            })
+        }
+        FiroSignRequest::SparkSpendV2(r) => {
+            let state = verify_spark_spend_v2(&r, view, params)?;
+            let summary = state.summary.clone();
+            Ok(VerifiedSignRequest {
+                network: view.network,
+                account: view.account,
+                account_fp: view.account_fp,
+                summary,
+                inner: VerifiedRequestInner::SparkSpendV2(alloc::boxed::Box::new(state)),
+            })
+        }
+    }
+}
 
 /// Trustlessly validates and summarizes any [`FiroSignRequest`] using only the
 /// watch-only [`FiroAccountView`] and lightweight [`Params::minimal`] — touches
@@ -1660,6 +2164,40 @@ pub fn review_sign_request(
     match req {
         FiroSignRequest::TransparentOrMint(r) => review_transparent_or_mint(r, view, params),
         FiroSignRequest::SparkSpendV2(r) => Ok(verify_spark_spend_v2(r, view, params)?.summary),
+    }
+}
+
+/// Signs a previously verified [`VerifiedSignRequest`] after confirming that
+/// `keys` match the exact `(network, account, account_fp)` bound at review time.
+pub fn sign_verified_request(
+    verified: &VerifiedSignRequest,
+    keys: &FiroAccountKeys,
+    params: &Params,
+    rng: &mut impl CryptoRng,
+) -> Result<FiroSignedTx, AirgapError> {
+    if keys.network() != verified.network {
+        return Err(AirgapError::NetworkMismatch {
+            expected: network_display_name(verified.network),
+            got: network_display_name(keys.network()),
+        });
+    }
+    if keys.account() != verified.account {
+        return Err(AirgapError::InvalidRequest(format!(
+            "Signing keys account #{} does not match verified account #{}",
+            keys.account(),
+            verified.account
+        )));
+    }
+    if keys.account_fingerprint() != verified.account_fp {
+        return Err(AirgapError::FingerprintMismatch);
+    }
+    match &verified.inner {
+        VerifiedRequestInner::TransparentOrMint(r) => {
+            sign_transparent_or_mint_verified(r, keys, params, rng)
+        }
+        VerifiedRequestInner::SparkSpendV2(state) => {
+            sign_spark_spend_v2_verified(state, keys, params, rng)
+        }
     }
 }
 

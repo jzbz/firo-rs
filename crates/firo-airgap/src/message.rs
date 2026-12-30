@@ -1,10 +1,13 @@
 //! Air-gapped Firo message signing and verification for Transparent P2PKH,
 //! Exchange (`EXX`/`EXT`), and Spark (`OwnershipProof`) addresses.
 //!
-//! Bit-for-bit compatible with `firod v0.14.18.2` (`signmessage` / `verifymessage`
-//! using `"Zcoin Signed Message:\n"`, and `signmessagewithsparkaddress` /
-//! `verifymessagewithsparkaddress` using `OwnershipProof`), `firo-purse`, and
-//! Firo Embers.
+//! Transparent P2PKH and Spark message signatures are bit-for-bit compatible with
+//! `firod v0.14.18.2` (`signmessage` / `verifymessage` using `"Zcoin Signed Message:\n"`,
+//! and `signmessagewithsparkaddress` / `verifymessagewithsparkaddress` using
+//! `OwnershipProof`), `firo-purse`, and Firo Embers. Exchange-address (`EXX`/`EXT`)
+//! signing uses the same `"Zcoin Signed Message:\n"` digest and 65-byte compact
+//! recoverable ECDSA format as a `firo-rs` / `firo-airgap` extension (`firod`'s
+//! `verifymessage` RPC accepts standard P2PKH addresses only).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -45,7 +48,9 @@ pub enum MessageKeyKind {
     /// Standard transparent P2PKH address (`a...` / `T...`).
     #[n(0)]
     TransparentP2pkh,
-    /// Firo transparent Exchange address (`EXX...` / `EXT...`).
+    /// Firo transparent Exchange address (`EXX...` / `EXT...`; `firo-rs` extension using
+    /// the standard `"Zcoin Signed Message:\n"` compact ECDSA format — `firod` `verifymessage`
+    /// only verifies standard P2PKH addresses).
     #[n(1)]
     Exchange,
     /// Private Spark address (`sm1...` / `st1...`, `OwnershipProof`).
@@ -367,8 +372,9 @@ pub fn review_sign_message(
     if let Some(expected) = req.expected_address.as_deref()
         && expected.trim() != derived_addr
     {
+        let safe_expected = crate::sanitize_text(expected, 160);
         return Err(AirgapError::ScriptMismatch(format!(
-            "Address mismatch: companion claimed {expected}, but {path} derives to {derived_addr}"
+            "Address mismatch: companion claimed {safe_expected}, but {path} derives to {derived_addr}"
         )));
     }
 
@@ -376,12 +382,8 @@ pub fn review_sign_message(
     let has_bidi_or_invisible = req.message.chars().any(is_bidi_or_invisible_char);
     let mut has_control_chars = false;
     let mut display_message = String::with_capacity(req.message.len());
-    let mut chars = req.message.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in req.message.chars() {
         if c == '\r' {
-            if chars.peek() == Some(&'\n') {
-                continue;
-            }
             has_control_chars = true;
             display_message.push_str("\\r");
         } else if is_bidi_or_invisible_char(c) {
@@ -394,13 +396,7 @@ pub fn review_sign_message(
         }
     }
     let message_hex = if has_control_chars || has_bidi_or_invisible || has_non_ascii {
-        let raw = req.message.as_bytes();
-        let shown = raw.len().min(256);
-        let mut h = encode_hex_lower(&raw[..shown]);
-        if raw.len() > shown {
-            h.push('…');
-        }
-        h
+        encode_hex_lower(req.message.as_bytes())
     } else {
         String::new()
     };
@@ -483,9 +479,9 @@ pub fn verify_firo_message_signature(
 ) -> Result<(), AirgapError> {
     match kind {
         MessageKeyKind::TransparentP2pkh | MessageKeyKind::Exchange => {
-            let sig65: &[u8; 65] = signature
-                .try_into()
-                .map_err(|_| AirgapError::InvalidRequest("Signature must be 65 bytes".to_string()))?;
+            let sig65: &[u8; 65] = signature.try_into().map_err(|_| {
+                AirgapError::InvalidRequest("Signature must be 65 bytes".to_string())
+            })?;
             let parsed = TransparentAddress::parse_for_network(address, network)
                 .map_err(|e| AirgapError::InvalidRequest(format!("Invalid address: {e}")))?;
             let expected_exchange = matches!(kind, MessageKeyKind::Exchange);
