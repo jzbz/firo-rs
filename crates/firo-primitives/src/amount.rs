@@ -229,7 +229,7 @@ impl FeeRate {
     pub const fn fee_for_bytes(self, bytes: usize) -> Amount {
         let fee = (self.0 as u128 * bytes as u128) / 1000;
         let fee = if fee == 0 && bytes > 0 && self.0 > 0 {
-            self.0
+            1
         } else if fee > u64::MAX as u128 {
             u64::MAX
         } else {

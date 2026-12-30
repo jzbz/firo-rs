@@ -380,21 +380,29 @@ impl Transaction {
         self.version == Self::SPECIAL_VERSION && self.tx_type != TxType::Normal
     }
 
-    /// Returns `true` if this is a coinbase transaction (single null input, non-Spark/privacy).
+    /// Returns `true` if this is a coinbase transaction, matching Firo Core's
+    /// `CTransaction::IsCoinBase()` (`src/primitives/transaction.h`).
     pub fn is_coinbase(&self) -> bool {
-        self.inputs.len() == 1
-            && self.inputs[0].previous_output.is_null()
-            && !self.inputs[0].is_spark_spend()
-            && !self.inputs[0].script_sig.is_legacy_privacy_spend()
-            && self.tx_type != TxType::Spark
-            && self.tx_type != TxType::SparkV2
-            && self.tx_type != TxType::Lelantus
+        if self.inputs.len() != 1 || !self.inputs[0].previous_output.is_null() {
+            return false;
+        }
+        match self.inputs[0].script_sig.as_bytes().first().copied() {
+            None => true,
+            Some(b) => {
+                b != crate::script::Opcode::OP_ZEROCOINSPEND.to_u8()
+                    && b != crate::script::Opcode::OP_ZEROCOINTOSIGMAREMINT.to_u8()
+                    && b != crate::script::Opcode::OP_LELANTUSJOINSPLIT.to_u8()
+                    && b != crate::script::Opcode::OP_LELANTUSJOINSPLITPAYLOAD.to_u8()
+                    && b != crate::script::Opcode::OP_SPARKSPEND.to_u8()
+            }
+        }
     }
 
-    /// Returns the packed 32-bit wire version (`version | (tx_type << 16)`).
+    /// Returns the packed 32-bit wire version (`(nVersion as i32) | ((nType as i32) << 16)`),
+    /// matching Firo Core `SerializeTransaction` (sign-extending negative `nVersion`).
     #[inline]
     pub const fn packed_version(&self) -> i32 {
-        (self.version as u16 as u32 | ((self.tx_type.to_i16() as u16 as u32) << 16)) as i32
+        (self.version as i32) | ((self.tx_type.to_i16() as i32) << 16)
     }
 
     /// Encodes the transaction with explicit control over witness serialization.
@@ -622,7 +630,6 @@ mod tests {
 
         for op in [
             Opcode::OP_ZEROCOINSPEND,
-            Opcode::OP_SIGMASPEND,
             Opcode::OP_ZEROCOINTOSIGMAREMINT,
             Opcode::OP_LELANTUSJOINSPLIT,
             Opcode::OP_LELANTUSJOINSPLITPAYLOAD,
@@ -644,6 +651,28 @@ mod tests {
                 "privacy spend with opcode {op:?} must not be classified as coinbase"
             );
         }
+
+        // Matches CTransaction::IsCoinBase() parity: OP_SIGMASPEND (0xc4) is not excluded.
+        let cb_0xc4 = Transaction {
+            version: 1,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::NULL,
+                ScriptBuf::from_bytes(vec![Opcode::OP_SIGMASPEND.to_u8(), 0x01]),
+            )],
+            outputs: vec![TxOut::new(Amount::ONE_FIRO, ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(cb_0xc4.is_coinbase());
+
+        // Negative nVersion sign-extends into the packed 32-bit wire version (matching C++).
+        let neg_ver = Transaction {
+            version: -1,
+            tx_type: TxType::Normal,
+            ..Default::default()
+        };
+        assert_eq!(neg_ver.packed_version(), -1i32);
     }
 
     #[test]

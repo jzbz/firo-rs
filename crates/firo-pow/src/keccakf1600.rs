@@ -54,69 +54,62 @@ pub fn keccakf1600_x4(states: &mut [[u64; 25]; 4]) {
     Keccak::new().with_backend(X4(states));
 }
 
+/// Dispatches the single-lane `Keccak-f[1600]` backend once and invokes `body` with
+/// the resolved permutation function pointer, avoiding repeated CPUID dispatch inside
+/// million-iteration Ethash light-cache loops.
+#[inline]
+pub fn with_keccakf1600<R>(body: impl FnOnce(fn(&mut [u64; 25])) -> R) -> R {
+    let mut out = None;
+    Keccak::new().with_f1600(|f| {
+        out = Some(body(f));
+    });
+    out.expect("Keccak::with_f1600 invokes closure")
+}
+
+/// Computes `Keccak-512` on a 64-byte (`16 x u32` little-endian) Ethash item using a
+/// caller-resolved `f1600` permutation function.
+#[inline]
+pub fn keccak512_words16_with(words: &[u32; 16], f1600: fn(&mut [u64; 25])) -> [u32; 16] {
+    let mut st = [0u64; 25];
+    for i in 0..8 {
+        st[i] = u64::from(words[i * 2]) | (u64::from(words[i * 2 + 1]) << 32);
+    }
+    st[8] = 0x8000_0000_0000_0001;
+    f1600(&mut st);
+    let mut out = [0u32; 16];
+    for i in 0..8 {
+        let w = st[i];
+        out[i * 2] = w as u32;
+        out[i * 2 + 1] = (w >> 32) as u32;
+    }
+    out
+}
+
 /// Computes `Keccak-512` directly on a 64-byte (`16 x u32` little-endian) Ethash item
 /// without intermediate `[u8; 64]` conversions (rate = 72 bytes = 9 `u64` lanes; padding
 /// is `0x01` at byte 64 and `0x80` at byte 71, i.e. `state[8] = 0x8000_0000_0000_0001`).
 #[inline]
 pub fn keccak512_words16(words: &[u32; 16]) -> [u32; 16] {
-    #[cfg(debug_assertions)]
-    {
-        use sha3::{Digest, Keccak512};
-        let mut bytes = [0u8; 64];
-        for (dst, &w) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words.iter()) {
-            *dst = w.to_le_bytes();
-        }
-        let digest: [u8; 64] = Keccak512::digest(bytes).into();
-        let mut out = [0u32; 16];
-        for (dst, chunk) in out.iter_mut().zip(digest.as_chunks::<4>().0) {
-            *dst = u32::from_le_bytes(*chunk);
-        }
-        out
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        let mut st = [0u64; 25];
-        for i in 0..8 {
-            st[i] = u64::from(words[i * 2]) | (u64::from(words[i * 2 + 1]) << 32);
-        }
-        st[8] = 0x8000_0000_0000_0001;
-        keccakf1600(&mut st);
-        let mut out = [0u32; 16];
-        for i in 0..8 {
-            let w = st[i];
-            out[i * 2] = w as u32;
-            out[i * 2 + 1] = (w >> 32) as u32;
-        }
-        out
-    }
+    with_keccakf1600(|f| keccak512_words16_with(words, f))
 }
 
 /// Computes `Keccak-512` in parallel across 4 independent 64-byte (`16 x u32`) Ethash items
 /// in place, leveraging 4-way AVX2/AVX-512 `times4` permutations when available.
 #[inline]
 pub fn keccak512_words16_x4(items: &mut [[u32; 16]; 4]) {
-    #[cfg(debug_assertions)]
-    {
-        for item in items.iter_mut() {
-            *item = keccak512_words16(item);
+    let mut sts = [[0u64; 25]; 4];
+    for (st, words) in sts.iter_mut().zip(items.iter()) {
+        for i in 0..8 {
+            st[i] = u64::from(words[i * 2]) | (u64::from(words[i * 2 + 1]) << 32);
         }
+        st[8] = 0x8000_0000_0000_0001;
     }
-    #[cfg(not(debug_assertions))]
-    {
-        let mut sts = [[0u64; 25]; 4];
-        for (st, words) in sts.iter_mut().zip(items.iter()) {
-            for i in 0..8 {
-                st[i] = u64::from(words[i * 2]) | (u64::from(words[i * 2 + 1]) << 32);
-            }
-            st[8] = 0x8000_0000_0000_0001;
-        }
-        keccakf1600_x4(&mut sts);
-        for (words, st) in items.iter_mut().zip(sts.iter()) {
-            for i in 0..8 {
-                let w = st[i];
-                words[i * 2] = w as u32;
-                words[i * 2 + 1] = (w >> 32) as u32;
-            }
+    keccakf1600_x4(&mut sts);
+    for (words, st) in items.iter_mut().zip(sts.iter()) {
+        for i in 0..8 {
+            let w = st[i];
+            words[i * 2] = w as u32;
+            words[i * 2 + 1] = (w >> 32) as u32;
         }
     }
 }

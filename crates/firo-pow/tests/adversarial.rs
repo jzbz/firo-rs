@@ -13,7 +13,7 @@ fn tampered_firopow_headers_rejected() {
         version: 0x2000_0000,
         prev_blockhash: BlockHash::ZERO,
         merkle_root: MerkleRoot::ZERO,
-        time: 1_700_000_000,
+        time: Network::Regtest.params().progpow_switch_time,
         bits: 0x207f_ffff, // easy regtest target
         pow: HeaderPow::ProgPow {
             height: 1,

@@ -88,7 +88,7 @@ impl Decodable for MtpHashData {
         if hash_root_mtp == [0u8; 16] {
             return Ok(Self::stripped());
         }
-        let mut block_mtp = Vec::with_capacity(MTP_L * 2);
+        let mut block_mtp = Vec::with_capacity(8);
         for _ in 0..(MTP_L * 2) {
             let mut blk = [0u64; ARGON2_QWORDS_IN_BLOCK];
             for word in &mut blk {
@@ -96,10 +96,10 @@ impl Decodable for MtpHashData {
             }
             block_mtp.push(blk);
         }
-        let mut proof_mtp = Vec::with_capacity(MTP_L * 3);
+        let mut proof_mtp = Vec::with_capacity(16);
         for _ in 0..(MTP_L * 3) {
             let count = usize::from(u8::consensus_decode(reader)?);
-            let mut branch = Vec::with_capacity(count);
+            let mut branch = Vec::with_capacity(count.min(32));
             for _ in 0..count {
                 branch.push(<[u8; 16]>::consensus_decode(reader)?);
             }

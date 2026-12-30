@@ -148,6 +148,41 @@ impl Network {
         let p = self.params();
         time > GENESIS_BLOCK_TIME && time >= p.progpow_switch_time
     }
+
+    /// First block height enforcing single-input Chaum V1 Spark spends
+    /// (`nSparkSingleInputStartBlock` in `firod`).
+    #[inline]
+    pub const fn spark_single_input_start_block(self) -> u32 {
+        match self {
+            Self::Mainnet => 1_355_970,
+            Self::Testnet => 210_700,
+            Self::Devnet => 3_600,
+            Self::Regtest => 500,
+        }
+    }
+
+    /// First block height activating Spark Names v2 transfers (`nSparkNamesV2StartBlock`).
+    #[inline]
+    pub const fn spark_names_v2_start_block(self) -> u32 {
+        match self {
+            Self::Mainnet => 1_205_100,
+            Self::Testnet => 189_800,
+            Self::Devnet => 3_900,
+            Self::Regtest => 2_500,
+        }
+    }
+
+    /// First block height activating Spark Names v2.1 (15-year max validity, `OP_SPARKNAMEID` fee
+    /// outputs, and `inputsHash` transfer commitment; `nSparkNamesV21StartBlock`).
+    #[inline]
+    pub const fn spark_names_v21_start_block(self) -> u32 {
+        match self {
+            Self::Mainnet => 1_329_000,
+            Self::Testnet => 200_000,
+            Self::Devnet => 4_100,
+            Self::Regtest => 2_700,
+        }
+    }
 }
 
 impl fmt::Display for Network {
@@ -443,9 +478,9 @@ pub const REGTEST_PARAMS: ChainParams = ChainParams {
     progpow_start_block: i32::MAX as u32,
     max_pp_epoch: 2,
     terminal_pp_epoch: 1,
-    spark_start_block: 0,
-    spark_names_start_block: 0,
-    spark_chaum_v2_start_block: 0,
+    spark_start_block: 100,
+    spark_names_start_block: 2_000,
+    spark_chaum_v2_start_block: 700,
     genesis_version: 1,
     genesis_time: GENESIS_BLOCK_TIME,
     genesis_bits: 0x207f_ffff,

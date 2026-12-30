@@ -71,6 +71,20 @@ impl core::error::Error for EncodeError {}
 pub trait Read {
     /// Reads exactly `buf.len()` bytes or returns an error.
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), EncodeError>;
+
+    /// Reads exactly `len` bytes into a `Vec<u8>`, growing in bounded chunks for streaming
+    /// readers or copying directly in a single allocation for in-memory slices.
+    fn read_vec(&mut self, len: usize) -> Result<Vec<u8>, EncodeError> {
+        const CHUNK_SIZE: usize = 64 * 1024;
+        let mut buf = Vec::with_capacity(len.min(CHUNK_SIZE));
+        while buf.len() < len {
+            let step = (len - buf.len()).min(CHUNK_SIZE);
+            let old_len = buf.len();
+            buf.resize(old_len + step, 0);
+            self.read_exact(&mut buf[old_len..old_len + step])?;
+        }
+        Ok(buf)
+    }
 }
 
 /// Minimal `no_std` byte writer for consensus serialization.
@@ -89,6 +103,16 @@ impl Read for &[u8] {
         buf.copy_from_slice(head);
         *self = tail;
         Ok(())
+    }
+
+    #[inline]
+    fn read_vec(&mut self, len: usize) -> Result<Vec<u8>, EncodeError> {
+        if self.len() < len {
+            return Err(EncodeError::UnexpectedEof);
+        }
+        let (head, tail) = self.split_at(len);
+        *self = tail;
+        Ok(head.to_vec())
     }
 }
 
@@ -164,7 +188,7 @@ pub trait Decodable: Sized {
 /// Prefer this over [`serialize`] for fallible [`Encodable`] types such as
 /// [`MtpHashData`](crate::MtpHashData) or complex consensus structures.
 pub fn try_serialize<T: Encodable + ?Sized>(value: &T) -> Result<Vec<u8>, EncodeError> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(64);
     value.consensus_encode(&mut buf)?;
     Ok(buf)
 }
@@ -174,7 +198,7 @@ pub fn try_serialize<T: Encodable + ?Sized>(value: &T) -> Result<Vec<u8>, Encode
 /// Discards any [`EncodeError`] returned by `consensus_encode`; use [`try_serialize`]
 /// when encoding fallible types.
 pub fn serialize<T: Encodable + ?Sized>(value: &T) -> Vec<u8> {
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(64);
     let _ = value.consensus_encode(&mut buf);
     buf
 }
@@ -381,22 +405,12 @@ pub fn decode_bytes_bounded<R: Read + ?Sized>(
     reader: &mut R,
     max_len: usize,
 ) -> Result<Vec<u8>, EncodeError> {
-    const CHUNK_SIZE: usize = 64 * 1024;
-
     let cap_limit = max_len.min(MAX_VEC_SIZE);
     let len = CompactSize::consensus_decode(reader)?.0;
     if len > cap_limit as u64 {
         return Err(EncodeError::OversizedVector { len });
     }
-    let total = len as usize;
-    let mut buf = Vec::with_capacity(total.min(CHUNK_SIZE));
-    while buf.len() < total {
-        let step = (total - buf.len()).min(CHUNK_SIZE);
-        let old_len = buf.len();
-        buf.resize(old_len + step, 0);
-        reader.read_exact(&mut buf[old_len..old_len + step])?;
-    }
-    Ok(buf)
+    reader.read_vec(len as usize)
 }
 
 /// Decodes a `CompactSize`-prefixed byte vector with [`MAX_VEC_SIZE`] bounds check.

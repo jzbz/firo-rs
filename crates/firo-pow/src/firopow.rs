@@ -7,7 +7,7 @@ use firo_hashes::Uint256;
 use firo_primitives::{BlockHeader, HeaderPow, Network};
 
 use crate::ethash::{
-    EpochContext, FNV_OFFSET_BASIS, L1_CACHE_NUM_ITEMS, clamped_epoch_number, fnv1a,
+    EPOCH_LENGTH, EpochContext, FNV_OFFSET_BASIS, L1_CACHE_NUM_ITEMS, clamped_epoch_number, fnv1a,
 };
 use crate::keccakf800::keccakf800;
 
@@ -114,45 +114,134 @@ impl MixRngState {
     }
 }
 
-#[inline]
-fn random_math(a: u32, b: u32, selector: u32) -> u32 {
-    match selector % 11 {
-        0 => a.wrapping_add(b),
-        1 => a.wrapping_mul(b),
-        2 => ((u64::from(a) * u64::from(b)) >> 32) as u32,
-        3 => a.min(b),
-        4 => a.rotate_left(b & 31),
-        5 => a.rotate_right(b & 31),
-        6 => a & b,
-        7 => a | b,
-        8 => a ^ b,
-        9 => a.leading_zeros() + b.leading_zeros(),
-        _ => a.count_ones() + b.count_ones(),
+/// Maximum ProgPoW block height permitted by Firo Core `ConnectBlock`
+/// (`progpow::epoch_length * 2000 = 2_600_000` in `src/validation.cpp:2652`).
+pub const MAX_PROGPOW_HEIGHT: u32 = EPOCH_LENGTH * 2000;
+
+/// Pre-decoded merge operation for ProgPoW 0.9.4.
+#[derive(Clone, Copy)]
+struct MergeOp {
+    kind: u8,
+    rot: u32,
+}
+
+impl MergeOp {
+    #[inline]
+    const fn from_selector(selector: u32) -> Self {
+        Self {
+            kind: (selector & 3) as u8,
+            rot: ((selector >> 16) % 31) + 1,
+        }
     }
 }
 
 #[inline]
-fn random_merge(a: &mut u32, b: u32, selector: u32) {
-    let x = ((selector >> 16) % 31) + 1;
-    match selector & 3 {
-        0 => *a = a.wrapping_mul(33).wrapping_add(b),
-        1 => *a = (*a ^ b).wrapping_mul(33),
-        2 => *a = a.rotate_left(x) ^ b,
-        _ => *a = a.rotate_right(x) ^ b,
+fn apply_random_math_lanes(
+    dst: &mut [u32; NUM_LANES],
+    src1: &[u32; NUM_LANES],
+    src2: &[u32; NUM_LANES],
+    op: u8,
+) {
+    match op {
+        0 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l].wrapping_add(src2[l]);
+            }
+        }
+        1 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l].wrapping_mul(src2[l]);
+            }
+        }
+        2 => {
+            for l in 0..NUM_LANES {
+                dst[l] = ((u64::from(src1[l]) * u64::from(src2[l])) >> 32) as u32;
+            }
+        }
+        3 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l].min(src2[l]);
+            }
+        }
+        4 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l].rotate_left(src2[l] & 31);
+            }
+        }
+        5 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l].rotate_right(src2[l] & 31);
+            }
+        }
+        6 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l] & src2[l];
+            }
+        }
+        7 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l] | src2[l];
+            }
+        }
+        8 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l] ^ src2[l];
+            }
+        }
+        9 => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l].leading_zeros() + src2[l].leading_zeros();
+            }
+        }
+        _ => {
+            for l in 0..NUM_LANES {
+                dst[l] = src1[l].count_ones() + src2[l].count_ones();
+            }
+        }
     }
 }
 
-fn init_mix(seed: u64) -> [[u32; NUM_REGS]; NUM_LANES] {
+#[inline]
+fn apply_random_merge_lanes(dst: &mut [u32; NUM_LANES], rhs: &[u32; NUM_LANES], op: MergeOp) {
+    match op.kind {
+        0 => {
+            for l in 0..NUM_LANES {
+                dst[l] = dst[l].wrapping_mul(33).wrapping_add(rhs[l]);
+            }
+        }
+        1 => {
+            for l in 0..NUM_LANES {
+                dst[l] = (dst[l] ^ rhs[l]).wrapping_mul(33);
+            }
+        }
+        2 => {
+            let x = op.rot;
+            for l in 0..NUM_LANES {
+                dst[l] = dst[l].rotate_left(x) ^ rhs[l];
+            }
+        }
+        _ => {
+            let x = op.rot;
+            for l in 0..NUM_LANES {
+                dst[l] = dst[l].rotate_right(x) ^ rhs[l];
+            }
+        }
+    }
+}
+
+/// Initializes ProgPoW mix state in Structure-of-Arrays layout `mix[reg][lane]`
+/// so inner 16-lane operations operate on contiguous 64-byte arrays.
+fn init_mix(seed: u64) -> [[u32; NUM_LANES]; NUM_REGS] {
     let z = fnv1a(FNV_OFFSET_BASIS, seed as u32);
     let w = fnv1a(z, (seed >> 32) as u32);
 
-    let mut mix = [[0u32; NUM_REGS]; NUM_LANES];
-    for (l, lane) in mix.iter_mut().enumerate() {
+    let mut mix = [[0u32; NUM_LANES]; NUM_REGS];
+    for l in 0..NUM_LANES {
         let jsr = fnv1a(w, l as u32);
         let jcong = fnv1a(jsr, l as u32);
         let mut rng = Kiss99 { z, w, jsr, jcong };
-        for reg in lane.iter_mut() {
-            *reg = rng.next();
+        for reg in &mut mix {
+            reg[l] = rng.next();
         }
     }
     mix
@@ -166,24 +255,25 @@ const MAX_OPS: usize = if NUM_CACHE_ACCESSES > NUM_MATH_OPERATIONS {
 };
 
 /// Pre-decoded per-period ProgPoW 0.9.4 instruction schedule (hoisted once per
-/// `hash_mix` instead of re-running Kiss99 64 times per block).
+/// `hash_mix` instead of re-running Kiss99 or re-decoding op selectors per lane).
 struct ProgPowSchedule {
-    cache_ops: [(usize, usize, u32); NUM_CACHE_ACCESSES],
-    math_ops: [(usize, usize, usize, u32, u32); NUM_MATH_OPERATIONS],
+    cache_ops: [(usize, usize, MergeOp); NUM_CACHE_ACCESSES],
+    math_ops: [(usize, usize, usize, u8, MergeOp); NUM_MATH_OPERATIONS],
     dsts: [usize; NUM_WORDS_PER_LANE],
-    sels: [u32; NUM_WORDS_PER_LANE],
+    merge_ops: [MergeOp; NUM_WORDS_PER_LANE],
 }
 
 impl ProgPowSchedule {
     fn build(mut state: MixRngState) -> Self {
-        let mut cache_ops = [(0usize, 0usize, 0u32); NUM_CACHE_ACCESSES];
-        let mut math_ops = [(0usize, 0usize, 0usize, 0u32, 0u32); NUM_MATH_OPERATIONS];
+        let default_merge = MergeOp { kind: 0, rot: 1 };
+        let mut cache_ops = [(0usize, 0usize, default_merge); NUM_CACHE_ACCESSES];
+        let mut math_ops = [(0usize, 0usize, 0usize, 0u8, default_merge); NUM_MATH_OPERATIONS];
         for i in 0..MAX_OPS {
             if i < NUM_CACHE_ACCESSES {
                 let src = state.next_src();
                 let dst = state.next_dst();
                 let sel = state.rng.next();
-                cache_ops[i] = (src, dst, sel);
+                cache_ops[i] = (src, dst, MergeOp::from_selector(sel));
             }
             if i < NUM_MATH_OPERATIONS {
                 let src_rnd = (state.rng.next() as usize) % (NUM_REGS * (NUM_REGS - 1));
@@ -195,21 +285,27 @@ impl ProgPowSchedule {
                 let sel1 = state.rng.next();
                 let dst = state.next_dst();
                 let sel2 = state.rng.next();
-                math_ops[i] = (src1, src2, dst, sel1, sel2);
+                math_ops[i] = (
+                    src1,
+                    src2,
+                    dst,
+                    (sel1 % 11) as u8,
+                    MergeOp::from_selector(sel2),
+                );
             }
         }
 
         let mut dsts = [0usize; NUM_WORDS_PER_LANE];
-        let mut sels = [0u32; NUM_WORDS_PER_LANE];
+        let mut merge_ops = [default_merge; NUM_WORDS_PER_LANE];
         for i in 0..NUM_WORDS_PER_LANE {
             dsts[i] = if i == 0 { 0 } else { state.next_dst() };
-            sels[i] = state.rng.next();
+            merge_ops[i] = MergeOp::from_selector(state.rng.next());
         }
         Self {
             cache_ops,
             math_ops,
             dsts,
-            sels,
+            merge_ops,
         }
     }
 }
@@ -217,36 +313,38 @@ impl ProgPowSchedule {
 fn round(
     context: &EpochContext,
     r: u32,
-    mix: &mut [[u32; NUM_REGS]; NUM_LANES],
+    mix: &mut [[u32; NUM_LANES]; NUM_REGS],
     sched: &ProgPowSchedule,
 ) {
     let num_items = (context.full_dataset_num_items / 2) as u32;
-    let item_index = mix[(r as usize) & (NUM_LANES - 1)][0] % num_items;
+    let item_index = mix[0][(r as usize) & (NUM_LANES - 1)] % num_items;
     let item = context.calculate_dataset_item_2048(item_index);
     let l1 = context.l1_cache();
 
+    let mut tmp = [0u32; NUM_LANES];
     for i in 0..MAX_OPS {
         if i < NUM_CACHE_ACCESSES {
-            let (src, dst, sel) = sched.cache_ops[i];
-            for lane in mix.iter_mut() {
-                let offset = (lane[src] as usize) & (L1_CACHE_NUM_ITEMS - 1);
-                random_merge(&mut lane[dst], l1[offset], sel);
+            let (src, dst, merge_op) = sched.cache_ops[i];
+            let src_lanes = &mix[src];
+            for l in 0..NUM_LANES {
+                let offset = (src_lanes[l] as usize) & (L1_CACHE_NUM_ITEMS - 1);
+                tmp[l] = l1[offset];
             }
+            apply_random_merge_lanes(&mut mix[dst], &tmp, merge_op);
         }
         if i < NUM_MATH_OPERATIONS {
-            let (src1, src2, dst, sel1, sel2) = sched.math_ops[i];
-            for lane in mix.iter_mut() {
-                let data = random_math(lane[src1], lane[src2], sel1);
-                random_merge(&mut lane[dst], data, sel2);
-            }
+            let (src1, src2, dst, math_op, merge_op) = sched.math_ops[i];
+            apply_random_math_lanes(&mut tmp, &mix[src1], &mix[src2], math_op);
+            apply_random_merge_lanes(&mut mix[dst], &tmp, merge_op);
         }
     }
 
-    for (l, lane) in mix.iter_mut().enumerate() {
-        let offset = ((l ^ (r as usize)) & (NUM_LANES - 1)) * NUM_WORDS_PER_LANE;
-        for i in 0..NUM_WORDS_PER_LANE {
-            random_merge(&mut lane[sched.dsts[i]], item[offset + i], sched.sels[i]);
+    for i in 0..NUM_WORDS_PER_LANE {
+        for (l, slot) in tmp.iter_mut().enumerate() {
+            let offset = ((l ^ (r as usize)) & (NUM_LANES - 1)) * NUM_WORDS_PER_LANE;
+            *slot = item[offset + i];
         }
+        apply_random_merge_lanes(&mut mix[sched.dsts[i]], &tmp, sched.merge_ops[i]);
     }
 }
 
@@ -259,12 +357,10 @@ fn hash_mix(context: &EpochContext, block_number: u32, seed: u64) -> [u8; 32] {
     }
 
     let mut lane_hash = [FNV_OFFSET_BASIS; NUM_LANES];
-    for l in 0..NUM_LANES {
-        let mut acc = FNV_OFFSET_BASIS;
-        for reg in mix[l] {
-            acc = fnv1a(acc, reg);
+    for reg in &mix {
+        for l in 0..NUM_LANES {
+            lane_hash[l] = fnv1a(lane_hash[l], reg[l]);
         }
-        lane_hash[l] = acc;
     }
 
     let mut mix_words = [FNV_OFFSET_BASIS; 8];
@@ -398,7 +494,14 @@ pub fn reverse_32(mut bytes: [u8; 32]) -> [u8; 32] {
 /// returning `None` if `bits` encodes a negative or overflowing target.
 pub fn compact_bits_to_boundary(bits: u32) -> Option<[u8; 32]> {
     let size = (bits >> 24) as usize;
-    let word = bits & 0x007f_ffff;
+    let mut word = bits & 0x007f_ffff;
+    let mut target_le = [0u8; 32];
+    if size <= 3 {
+        word >>= 8 * (3 - size);
+        target_le[0] = (word & 0xff) as u8;
+        target_le[1] = ((word >> 8) & 0xff) as u8;
+        target_le[2] = ((word >> 16) & 0xff) as u8;
+    }
     if word == 0 {
         return Some([0u8; 32]);
     }
@@ -408,14 +511,7 @@ pub fn compact_bits_to_boundary(bits: u32) -> Option<[u8; 32]> {
     if size > 34 || (word > 0xff && size > 33) || (word > 0xffff && size > 32) {
         return None; // overflow
     }
-
-    let mut target_le = [0u8; 32];
-    if size <= 3 {
-        let shifted = word >> (8 * (3 - size));
-        target_le[0] = (shifted & 0xff) as u8;
-        target_le[1] = ((shifted >> 8) & 0xff) as u8;
-        target_le[2] = ((shifted >> 16) & 0xff) as u8;
-    } else {
+    if size > 3 {
         let offset = size - 3;
         let b0 = (word & 0xff) as u8;
         let b1 = ((word >> 8) & 0xff) as u8;
@@ -437,7 +533,7 @@ pub fn compact_bits_to_boundary(bits: u32) -> Option<[u8; 32]> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PowError {
-    /// Header does not use [`HeaderPow::ProgPow`].
+    /// Header does not use [`HeaderPow::ProgPow`] or predates the network's ProgPoW switch time.
     NotProgPowHeader,
     /// Provided [`EpochContext`] epoch did not match the clamped epoch for the header's height/network.
     EpochMismatch {
@@ -452,6 +548,10 @@ pub enum PowError {
     TargetAbovePowLimit,
     /// Requested epoch exceeds [`MAX_SUPPORTED_EPOCH`](crate::MAX_SUPPORTED_EPOCH).
     EpochOutOfRange(u32),
+    /// Block height reaches or exceeds Firo Core's `MAX_PROGPOW_HEIGHT` (`2_600_000`).
+    HeightOutOfRange(u32),
+    /// Header commits an all-zero `mix_hash` (`CheckBlockHeader` `invalid-mixhash`).
+    NullMixHash,
     /// Recomputed FiroPoW final hash exceeded the target boundary.
     TargetExceeded,
     /// Recomputed `mix_hash` did not match the `mix_hash` committed in the header.
@@ -475,6 +575,14 @@ impl core::fmt::Display for PowError {
             Self::EpochOutOfRange(epoch) => {
                 write!(f, "FiroPoW epoch {epoch} exceeds maximum supported epoch")
             }
+            Self::HeightOutOfRange(height) => {
+                write!(
+                    f,
+                    "FiroPoW height {height} exceeds maximum height {}",
+                    MAX_PROGPOW_HEIGHT - 1
+                )
+            }
+            Self::NullMixHash => write!(f, "FiroPoW mix_hash cannot be all-zero"),
             Self::TargetExceeded => write!(f, "FiroPoW final hash exceeds target boundary"),
             Self::MixHashMismatch => write!(f, "FiroPoW mix_hash mismatch"),
         }
@@ -492,6 +600,9 @@ pub fn verify_header(
     network: Network,
     context: &EpochContext,
 ) -> Result<Uint256, PowError> {
+    if !network.is_progpow_time(header.time) {
+        return Err(PowError::NotProgPowHeader);
+    }
     let HeaderPow::ProgPow {
         height,
         nonce64,
@@ -500,6 +611,12 @@ pub fn verify_header(
     else {
         return Err(PowError::NotProgPowHeader);
     };
+    if height >= MAX_PROGPOW_HEIGHT {
+        return Err(PowError::HeightOutOfRange(height));
+    }
+    if mix_hash.is_zero() {
+        return Err(PowError::NullMixHash);
+    }
 
     let expected_epoch = clamped_epoch_number(height, network);
     if context.epoch != expected_epoch {
@@ -641,41 +758,103 @@ mod tests {
         use firo_hashes::{BlockHash, MerkleRoot, MixHash};
 
         let ctx = EpochContext::new(0);
-        let mk_header = |bits: u32| BlockHeader {
+        let mk_header = |bits: u32, time: u32, height: u32, mix_hash: MixHash| BlockHeader {
             version: 0x2000_0000,
             prev_blockhash: BlockHash::ZERO,
             merkle_root: MerkleRoot::ZERO,
-            time: 1_700_000_000,
+            time,
             bits,
             pow: HeaderPow::ProgPow {
-                height: 1,
+                height,
                 nonce64: 0,
-                mix_hash: MixHash::ZERO,
+                mix_hash,
             },
         };
+        let nz_mix = MixHash::from_bytes([1u8; 32]);
+
+        // Pre-ProgPoW timestamp, null mix_hash, and height >= MAX_PROGPOW_HEIGHT are rejected.
+        assert_eq!(
+            verify_header(
+                &mk_header(0x1e0f_fff0, 1_500_000_000, 1, nz_mix),
+                Network::Mainnet,
+                &ctx
+            ),
+            Err(PowError::NotProgPowHeader)
+        );
+        assert_eq!(
+            verify_header(
+                &mk_header(0x1e0f_fff0, 1_700_000_000, 1, MixHash::ZERO),
+                Network::Mainnet,
+                &ctx
+            ),
+            Err(PowError::NullMixHash)
+        );
+        assert_eq!(
+            verify_header(
+                &mk_header(0x1e0f_fff0, 1_700_000_000, MAX_PROGPOW_HEIGHT, nz_mix),
+                Network::Mainnet,
+                &ctx
+            ),
+            Err(PowError::HeightOutOfRange(MAX_PROGPOW_HEIGHT))
+        );
 
         // Mainnet rejects regtest-easy target (0x207fffff > 00ff...ff) before hashing.
         assert_eq!(
-            verify_header(&mk_header(0x207f_ffff), Network::Mainnet, &ctx),
+            verify_header(
+                &mk_header(0x207f_ffff, 1_700_000_000, 1, nz_mix),
+                Network::Mainnet,
+                &ctx
+            ),
             Err(PowError::TargetAbovePowLimit)
         );
         // Zero compact target (0x00000000) and zero-mantissa with sign bit (0x1d800000) are rejected.
         assert_eq!(
-            verify_header(&mk_header(0), Network::Mainnet, &ctx),
+            verify_header(
+                &mk_header(0, 1_700_000_000, 1, nz_mix),
+                Network::Mainnet,
+                &ctx
+            ),
             Err(PowError::InvalidCompactBits(0))
         );
         assert_eq!(
-            verify_header(&mk_header(0x1d80_0000), Network::Mainnet, &ctx),
+            verify_header(
+                &mk_header(0x1d80_0000, 1_700_000_000, 1, nz_mix),
+                Network::Mainnet,
+                &ctx
+            ),
             Err(PowError::InvalidCompactBits(0x1d80_0000))
+        );
+        // Zero-shifted negative compact target matches arith_uint256::SetCompact -> 0, still rejected by verify_header.
+        assert_eq!(compact_bits_to_boundary(0x0180_0001), Some([0u8; 32]));
+        assert_eq!(
+            verify_header(
+                &mk_header(0x0180_0001, 1_700_000_000, 1, nz_mix),
+                Network::Mainnet,
+                &ctx
+            ),
+            Err(PowError::InvalidCompactBits(0x0180_0001))
         );
         // Negative non-zero target is also rejected as InvalidCompactBits.
         assert_eq!(
-            verify_header(&mk_header(0x1d80_0001), Network::Mainnet, &ctx),
+            verify_header(
+                &mk_header(0x1d80_0001, 1_700_000_000, 1, nz_mix),
+                Network::Mainnet,
+                &ctx
+            ),
             Err(PowError::InvalidCompactBits(0x1d80_0001))
         );
 
         // Regtest accepts 0x207fffff against its 7fff...ff powLimit (fails on mix_hash or target instead).
-        let regtest_res = verify_header(&mk_header(0x207f_ffff), Network::Regtest, &ctx);
+        let regtest_res = verify_header(
+            &mk_header(
+                0x207f_ffff,
+                Network::Regtest.params().progpow_switch_time,
+                1,
+                nz_mix,
+            ),
+            Network::Regtest,
+            &ctx,
+        );
         assert!(
             matches!(
                 regtest_res,

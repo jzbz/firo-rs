@@ -34,7 +34,7 @@ pub fn compute_merkle_root(leaves: &[[u8; 32]]) -> (MerkleRoot, bool) {
 
     #[cfg(feature = "alloc")]
     if leaves.len() >= 16 && !has_hw_sha256() {
-        return compute_merkle_root_simd(leaves);
+        return compute_merkle_root_simd_iter(leaves.iter().copied());
     }
 
     compute_merkle_root_from_iter(leaves.iter().copied())
@@ -98,46 +98,49 @@ where
 
     #[cfg(feature = "alloc")]
     if len >= 16 && !has_hw_sha256() {
-        let collected: Vec<[u8; 32]> = leaves.collect();
-        return compute_merkle_root_simd(&collected);
+        return compute_merkle_root_simd_iter(leaves);
     }
 
     compute_merkle_root_from_iter(leaves)
 }
 
 /// Level-by-level 8-lane SIMD Merkle root computation for `>= 16` leaves on
-/// CPUs without hardware SHA-256 instructions, preserving exact CVE-2012-2459
-/// adjacent-duplicate `mutated` detection.
+/// CPUs without hardware SHA-256 instructions, streaming 8 leaf pairs directly
+/// into `sha256d_64_x8` without first collecting all `N` leaves on the heap,
+/// while preserving exact CVE-2012-2459 adjacent-duplicate `mutated` detection.
 #[cfg(feature = "alloc")]
-fn compute_merkle_root_simd(leaves: &[[u8; 32]]) -> (MerkleRoot, bool) {
+fn compute_merkle_root_simd_iter<I>(mut leaves: I) -> (MerkleRoot, bool)
+where
+    I: ExactSizeIterator<Item = [u8; 32]>,
+{
+    let len = leaves.len();
     let mut mutated = false;
-    let first_pairs = leaves.len().div_ceil(2);
+    let first_pairs = len.div_ceil(2);
     let mut cur: Vec<[u8; 32]> = Vec::with_capacity(first_pairs);
 
-    let full_pairs = leaves.len() / 2;
+    let full_pairs = len / 2;
     let mut i = 0usize;
     while i + 8 <= full_pairs {
         let mut batch = [[0u8; 64]; 8];
-        for (lane, slot) in batch.iter_mut().enumerate() {
-            let l = &leaves[(i + lane) * 2];
-            let r = &leaves[(i + lane) * 2 + 1];
+        for slot in &mut batch {
+            let l = leaves.next().expect("ExactSizeIterator length invariant");
+            let r = leaves.next().expect("ExactSizeIterator length invariant");
             mutated |= l == r;
-            slot[..32].copy_from_slice(l);
-            slot[32..].copy_from_slice(r);
+            slot[..32].copy_from_slice(&l);
+            slot[32..].copy_from_slice(&r);
         }
         cur.extend_from_slice(&sha256d_64_x8(&batch));
         i += 8;
     }
     while i < full_pairs {
-        let l = &leaves[i * 2];
-        let r = &leaves[i * 2 + 1];
+        let l = leaves.next().expect("ExactSizeIterator length invariant");
+        let r = leaves.next().expect("ExactSizeIterator length invariant");
         mutated |= l == r;
-        cur.push(hash_pair(l, r));
+        cur.push(hash_pair(&l, &r));
         i += 1;
     }
-    if (leaves.len() & 1) != 0 {
-        let last = &leaves[leaves.len() - 1];
-        cur.push(hash_pair(last, last));
+    if let Some(last) = leaves.next() {
+        cur.push(hash_pair(&last, &last));
     }
 
     while cur.len() > 1 {
@@ -176,6 +179,11 @@ fn compute_merkle_root_simd(leaves: &[[u8; 32]]) -> (MerkleRoot, bool) {
     }
 
     (MerkleRoot::from_bytes(cur[0]), mutated)
+}
+
+#[cfg(all(test, feature = "alloc"))]
+fn compute_merkle_root_simd(leaves: &[[u8; 32]]) -> (MerkleRoot, bool) {
+    compute_merkle_root_simd_iter(leaves.iter().copied())
 }
 
 #[cfg(test)]

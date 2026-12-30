@@ -14,7 +14,7 @@ use firo_primitives::Network;
 use sha3::{Digest, Keccak256, Keccak512};
 
 use crate::firopow::PowError;
-use crate::keccakf1600::{keccak512_words16, keccak512_words16_x4};
+use crate::keccakf1600::{keccak512_words16_with, keccak512_words16_x4, with_keccakf1600};
 
 /// Number of blocks per FiroPoW epoch (`ETHASH_EPOCH_LENGTH = 1300`).
 pub const EPOCH_LENGTH: u32 = 1300;
@@ -224,26 +224,28 @@ impl EpochContext {
         let init_bytes: [u8; 64] = Keccak512::digest(seed).into();
         let mut item = words_from_64(&init_bytes);
         light_cache.push(CacheItem(item));
-        for _ in 1..num_cache {
-            item = keccak512_words16(&item);
-            light_cache.push(CacheItem(item));
-        }
-
-        for _ in 0..LIGHT_CACHE_ROUNDS {
-            for i in 0..num_cache {
-                let v = fastmod_u32(light_cache[i].0[0], fastmod_m, num_cache_u32) as usize;
-                let w = if i == 0 { num_cache - 1 } else { i - 1 };
-                let mut x_words = [0u32; 16];
-                for ((dst, &lv), &lw) in x_words
-                    .iter_mut()
-                    .zip(light_cache[v].0.iter())
-                    .zip(light_cache[w].0.iter())
-                {
-                    *dst = lv ^ lw;
-                }
-                light_cache[i] = CacheItem(keccak512_words16(&x_words));
+        with_keccakf1600(|f1600| {
+            for _ in 1..num_cache {
+                item = keccak512_words16_with(&item, f1600);
+                light_cache.push(CacheItem(item));
             }
-        }
+
+            for _ in 0..LIGHT_CACHE_ROUNDS {
+                for i in 0..num_cache {
+                    let v = fastmod_u32(light_cache[i].0[0], fastmod_m, num_cache_u32) as usize;
+                    let w = if i == 0 { num_cache - 1 } else { i - 1 };
+                    let mut x_words = [0u32; 16];
+                    for ((dst, &lv), &lw) in x_words
+                        .iter_mut()
+                        .zip(light_cache[v].0.iter())
+                        .zip(light_cache[w].0.iter())
+                    {
+                        *dst = lv ^ lw;
+                    }
+                    light_cache[i] = CacheItem(keccak512_words16_with(&x_words, f1600));
+                }
+            }
+        });
 
         let mut ctx = Self {
             epoch,
@@ -313,20 +315,30 @@ impl EpochContext {
         let cache = self.light_cache.as_slice();
         let d = self.num_cache_u32;
         let m = self.fastmod_m;
-        let num_cache_u64 = u64::from(d);
-
         let base = u64::from(index) * 4;
         let seed0 = base as u32;
         let seed1 = (base + 1) as u32;
         let seed2 = (base + 2) as u32;
         let seed3 = (base + 3) as u32;
 
-        let mut mixes = [
-            cache[(base % num_cache_u64) as usize].0,
-            cache[((base + 1) % num_cache_u64) as usize].0,
-            cache[((base + 2) % num_cache_u64) as usize].0,
-            cache[((base + 3) % num_cache_u64) as usize].0,
-        ];
+        let (i0, i1, i2, i3) = if u32::try_from(base + 3).is_ok() {
+            let idx0 = fastmod_u32(seed0, m, d) as usize;
+            let n = cache.len();
+            let idx1 = if idx0 + 1 < n { idx0 + 1 } else { 0 };
+            let idx2 = if idx1 + 1 < n { idx1 + 1 } else { 0 };
+            let idx3 = if idx2 + 1 < n { idx2 + 1 } else { 0 };
+            (idx0, idx1, idx2, idx3)
+        } else {
+            let num_cache_u64 = u64::from(d);
+            (
+                (base % num_cache_u64) as usize,
+                ((base + 1) % num_cache_u64) as usize,
+                ((base + 2) % num_cache_u64) as usize,
+                ((base + 3) % num_cache_u64) as usize,
+            )
+        };
+
+        let mut mixes = [cache[i0].0, cache[i1].0, cache[i2].0, cache[i3].0];
 
         mixes[0][0] ^= seed0;
         mixes[1][0] ^= seed1;

@@ -83,3 +83,7 @@ foundation-ur = "0.4"
 rayon = "1.12"
 proptest = "1.12"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
+
+# Keep debug test runs fast while exercising the real custom Keccak-f[1600] path in firo-pow.
+[profile.dev.package.keccak]
+opt-level = 3
