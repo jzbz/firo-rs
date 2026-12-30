@@ -1157,4 +1157,204 @@ mod tests {
         assert_eq!(mint_tx.inputs.len(), 1);
         assert!(mint_proof.verify(keyring.spark_params()).unwrap());
     }
+
+    #[test]
+    fn spark_mint_rejects_exchange_change_and_unconfirmed_spark_coins_unspendable() {
+        let mut alice = test_wallet_from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            Network::Regtest,
+        );
+        let addr = alice.new_transparent_address().unwrap();
+        let exchange_change = alice.new_exchange_address().unwrap();
+        let spark_dest = alice.spark_default_address().unwrap();
+        let utxo = TransparentUtxo {
+            outpoint: OutPoint::new(Txid::from_bytes([0x66; 32]), 0),
+            value: Amount::from_sat(5 * COIN),
+            script_pubkey_bytes: addr.script_pubkey().into_bytes(),
+            height: Some(10),
+            spent: false,
+            spent_height: None,
+            is_coinbase: false,
+            derivation: Some((false, 0)),
+        };
+        let s_recip = [SparkRecipient {
+            address: spark_dest,
+            amount: Amount::from_sat(COIN),
+            memo: String::new(),
+        }];
+        let fee_rate = FeeRate::from_sat_per_kb(1_000);
+
+        // C7: Spark Mint must reject Exchange change address.
+        assert!(matches!(
+            build_spark_mint_tx_with_rng(
+                alice.keyring(),
+                alice.keyring().spark_params(),
+                std::slice::from_ref(&utxo),
+                &s_recip,
+                &exchange_change,
+                fee_rate,
+                &mut UnwrapErr(SysRng),
+            ),
+            Err(WalletError::ExchangeAddressForbidden(_))
+        ));
+        assert!(matches!(
+            build_spark_mint_tx_at_height_with_rng(
+                alice.keyring(),
+                alice.keyring().spark_params(),
+                std::slice::from_ref(&utxo),
+                &s_recip,
+                &exchange_change,
+                fee_rate,
+                100,
+                &mut UnwrapErr(SysRng),
+            ),
+            Err(WalletError::ExchangeAddressForbidden(_))
+        ));
+
+        // C17: Unconfirmed Spark coins (height: None) must not be selected for V1 or V2 spends.
+        let unconfirmed_coin = SparkCoinRecord {
+            coin_bytes: vec![0x01],
+            coin_hash: firo_hashes::Uint256::from_bytes([0x88; 32]),
+            txid: Txid::from_bytes([0x88; 32]),
+            vout: 0,
+            cover_set_id: 1,
+            height: None,
+            diversifier: 0,
+            value: 5 * COIN,
+            k_bytes: [0x11; 32],
+            memo: String::new(),
+            serial_bytes: [0x22; 32],
+            tag_bytes: vec![0x02; 34],
+            spent: false,
+            spent_height: None,
+        };
+        assert!(matches!(
+            select_spark_coins(
+                std::slice::from_ref(&unconfirmed_coin),
+                Amount::from_sat(COIN)
+            ),
+            Err(WalletError::InsufficientFunds { .. })
+        ));
+        assert!(matches!(
+            build_spark_spend_tx_with_rng(
+                alice.keyring(),
+                alice.keyring().spark_params(),
+                std::slice::from_ref(&unconfirmed_coin),
+                &|_| None,
+                &[],
+                &s_recip,
+                Amount::from_sat(10_000),
+                SpendTransactionVersion::V1,
+                &mut UnwrapErr(SysRng),
+            ),
+            Err(WalletError::InsufficientFunds { .. })
+        ));
+    }
+
+    #[test]
+    fn scanner_handles_spark_name_extension_and_store_base64_and_open_errors() {
+        use firo_primitives::encoding::Encodable as _;
+
+        // C6: Spark spend with appended CSparkNameTxData extracts tags cleanly.
+        let mut alice = test_wallet_from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            Network::Regtest,
+        );
+        let t_addr = alice.new_transparent_address().unwrap();
+        let fund_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::new(Txid::from_bytes([0x51; 32]), 0),
+                ScriptBuf::from_bytes(vec![0x01, 0x01]),
+            )],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(10 * COIN),
+                t_addr.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        alice.scan_transaction(&fund_tx, Some(10), 1).unwrap();
+        let spark_addr = alice.spark_default_address().unwrap();
+        let (mint_tx, mint_proof) = alice
+            .create_spark_mint_tx(
+                &[
+                    SparkRecipient {
+                        address: spark_addr,
+                        amount: Amount::from_sat(3 * COIN),
+                        memo: String::new(),
+                    },
+                    SparkRecipient {
+                        address: spark_addr,
+                        amount: Amount::from_sat(2 * COIN),
+                        memo: String::new(),
+                    },
+                ],
+                FeeRate::from_sat_per_kb(1_000),
+            )
+            .unwrap();
+        alice.scan_transaction(&mint_tx, Some(11), 1).unwrap();
+        alice
+            .put_cover_set(CoverSetSnapshot::from_coins(
+                1,
+                BlockHash::from_bytes([0xaa; 32]),
+                [0xbb; 32],
+                &mint_proof.coins,
+            ))
+            .unwrap();
+        let (mut spend_tx, spend_payload) = alice
+            .create_spark_spend_tx(
+                &[],
+                &[SparkRecipient {
+                    address: spark_addr,
+                    amount: Amount::from_sat(COIN),
+                    memo: String::new(),
+                }],
+                Amount::from_sat(10_000),
+                SpendTransactionVersion::V2,
+            )
+            .unwrap();
+        let name_data = firo_spark::SparkNameTxData {
+            version: 2,
+            inputs_hash: firo_hashes::Uint256::ZERO,
+            name: "alice".to_string(),
+            spark_address: alice.keyring().encode_spark_address(&spark_addr).unwrap(),
+            address_ownership_proof: vec![0x01; 16],
+            validity_blocks: 1000,
+            additional_info: b"bio".to_vec(),
+            hash_failsafe: 0,
+            operation: firo_spark::SparkNameOperation::Register,
+            old_spark_address: String::new(),
+            transfer_ownership_proof: Vec::new(),
+        };
+        name_data
+            .consensus_encode(&mut spend_tx.extra_payload)
+            .unwrap();
+        let tags = extract_spark_spend_tags(&spend_tx, alice.keyring().spark_params()).unwrap();
+        assert_eq!(tags, spend_payload.tags);
+
+        // C25: CoverSetSnapshot serializes coin_bytes as base64 and deserializes legacy arrays.
+        let snap = CoverSetSnapshot {
+            cover_set_id: 7,
+            block_hash: BlockHash::from_bytes([0x12; 32]),
+            set_hash: [0x34; 32],
+            coin_bytes: vec![vec![0xde, 0xad, 0xbe, 0xef]],
+        };
+        let encoded = serde_json::to_string(&snap).unwrap();
+        assert!(encoded.contains("\"3q2+7w==\""));
+        let decoded: CoverSetSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, snap);
+        let legacy_json = encoded.replace("\"3q2+7w==\"", "[222,173,190,239]");
+        let decoded_legacy: CoverSetSnapshot = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(decoded_legacy, snap);
+
+        // C19 / C24: Opening a directory path must return Err (not treat as missing file).
+        let dir =
+            std::env::temp_dir().join(format!("firo-wallet-open-dir-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(JsonFileStore::open(&dir).is_err());
+        assert!(EncryptedFileStore::open(&dir, b"pw").is_err());
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

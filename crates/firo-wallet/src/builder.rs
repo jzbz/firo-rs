@@ -203,12 +203,17 @@ fn select_utxos_from_candidates(
     })
 }
 
-/// Selects unspent Spark coins (largest-first) to cover `target_amount` (outputs + fee).
+/// Selects confirmed, unspent Spark coins (largest-first) to cover `target_amount`
+/// (outputs + fee). Unconfirmed mempool coins (`height: None`) are excluded because they
+/// are not yet part of an on-chain anonymity cover set.
 pub fn select_spark_coins(
     coins: &[SparkCoinRecord],
     target_amount: Amount,
 ) -> Result<(Vec<SparkCoinRecord>, Amount), WalletError> {
-    let mut candidates: Vec<&SparkCoinRecord> = coins.iter().filter(|c| !c.spent).collect();
+    let mut candidates: Vec<&SparkCoinRecord> = coins
+        .iter()
+        .filter(|c| !c.spent && c.height.is_some())
+        .collect();
     candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
 
     let target_sat = target_amount.to_sat();
@@ -428,6 +433,9 @@ fn build_transparent_tx_from_candidates(
                 got: change_address.network(),
             });
         }
+        if change_address.is_exchange() {
+            return Err(WalletError::ExchangeAddressForbidden(change_address));
+        }
         outputs.push(TxOut::new(selection.change, change_address.script_pubkey()));
     }
 
@@ -475,6 +483,9 @@ pub fn build_spark_mint_tx_with_rng(
             got: change_address.network(),
         });
     }
+    if change_address.is_exchange() {
+        return Err(WalletError::ExchangeAddressForbidden(*change_address));
+    }
     let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
         .filter(|u| !u.spent && !u.is_coinbase)
@@ -508,6 +519,9 @@ pub fn build_spark_mint_tx_at_height_with_rng(
             expected: keyring.network(),
             got: change_address.network(),
         });
+    }
+    if change_address.is_exchange() {
+        return Err(WalletError::ExchangeAddressForbidden(*change_address));
     }
     let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
@@ -639,6 +653,9 @@ fn build_spark_mint_tx_from_candidates(
                 got: change_address.network(),
             });
         }
+        if change_address.is_exchange() {
+            return Err(WalletError::ExchangeAddressForbidden(change_address));
+        }
         outputs.push(TxOut::new(selection.change, change_address.script_pubkey()));
     }
 
@@ -733,15 +750,15 @@ pub fn build_spark_spend_tx_with_rng(
 
     let (selected, total_in) = match version {
         SpendTransactionVersion::V1 => {
-            // Post-activation Firo consensus restricts V1 Spark spends to a single input (w == 1).
-            // Track the first maximum-value unspent coin without cloning/sorting the slice.
-            let largest = spark_coins.iter().filter(|c| !c.spent).fold(
-                None::<&SparkCoinRecord>,
-                |best, c| match best {
+            // Post-activation Firo consensus restricts V1 Spark spends to a single input (w == 1),
+            // and only confirmed coins belong to a finalized anonymity cover set.
+            let largest = spark_coins
+                .iter()
+                .filter(|c| !c.spent && c.height.is_some())
+                .fold(None::<&SparkCoinRecord>, |best, c| match best {
                     Some(b) if b.value >= c.value => Some(b),
                     _ => Some(c),
-                },
-            );
+                });
             match largest {
                 Some(coin) if coin.value >= total_needed_sat => {
                     (vec![coin.clone()], Amount::from_sat(coin.value))
@@ -811,16 +828,58 @@ pub fn build_spark_spend_tx_with_rng(
     let mut cover_sets: BTreeMap<u64, Vec<Coin>> = BTreeMap::new();
     let mut cover_set_data: BTreeMap<u64, CoverSetData> = BTreeMap::new();
     let mut block_hashes: BTreeMap<u64, Uint256> = BTreeMap::new();
+    let mut found_indices: Vec<Option<usize>> = vec![None; selected.len()];
 
     for set_id in referenced_ids {
         let snapshot = cover_set_lookup(set_id).ok_or(WalletError::MissingCoverSet(set_id))?;
-        let coins = snapshot.decode_coins(params.memo_bytes)?;
-        if coins.len() < 2 {
+        if snapshot.coin_bytes.len() < 2 {
             return Err(WalletError::CoverSetTooSmall {
                 cover_set_id: set_id,
-                size: coins.len(),
+                size: snapshot.coin_bytes.len(),
             });
         }
+        // Fast path: match selected coins against raw serialized cover-set bytes before
+        // falling back to projective curve point equality.
+        let mut unmatched_slots: Vec<usize> = Vec::new();
+        for (slot, rec) in selected.iter().enumerate() {
+            if rec.cover_set_id == set_id {
+                if let Some(idx) = snapshot
+                    .coin_bytes
+                    .iter()
+                    .position(|raw| raw == &rec.coin_bytes)
+                {
+                    found_indices[slot] = Some(idx);
+                } else {
+                    unmatched_slots.push(slot);
+                }
+            }
+        }
+
+        let coins = snapshot.decode_coins(params.memo_bytes)?;
+        if !unmatched_slots.is_empty() {
+            let mut targets: Vec<(usize, Coin)> = Vec::with_capacity(unmatched_slots.len());
+            for slot in unmatched_slots {
+                targets.push((slot, selected[slot].decode_coin(params.memo_bytes)?));
+            }
+            let mut remaining = targets.len();
+            for (idx, set_coin) in coins.iter().enumerate() {
+                for (slot, target_coin) in &targets {
+                    if found_indices[*slot].is_none() && set_coin == target_coin {
+                        found_indices[*slot] = Some(idx);
+                        remaining -= 1;
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if remaining > 0 {
+                return Err(WalletError::CoinNotInCoverSet {
+                    cover_set_id: set_id,
+                });
+            }
+        }
+
         // Exact Firo Core cover_set_representation = setHash || tx_sig_hash
         let mut rep = Vec::with_capacity(64);
         rep.extend_from_slice(&snapshot.set_hash);
@@ -835,37 +894,6 @@ pub fn build_spark_spend_tx_with_rng(
         );
         cover_sets.insert(set_id, coins);
         block_hashes.insert(set_id, Uint256::from_bytes(*snapshot.block_hash.as_bytes()));
-    }
-
-    // Decode selected coins and locate each coin's first index in a single pass per cover set.
-    let mut pending_by_set: BTreeMap<u64, Vec<(usize, Coin)>> = BTreeMap::new();
-    for (slot, rec) in selected.iter().enumerate() {
-        let coin = rec.decode_coin(params.memo_bytes)?;
-        pending_by_set
-            .entry(rec.cover_set_id)
-            .or_default()
-            .push((slot, coin));
-    }
-    let mut found_indices: Vec<Option<usize>> = vec![None; selected.len()];
-    for (set_id, targets) in pending_by_set {
-        let set_coins = &cover_sets[&set_id];
-        let mut remaining = targets.len();
-        for (idx, set_coin) in set_coins.iter().enumerate() {
-            for (slot, target_coin) in &targets {
-                if found_indices[*slot].is_none() && set_coin == target_coin {
-                    found_indices[*slot] = Some(idx);
-                    remaining -= 1;
-                }
-            }
-            if remaining == 0 {
-                break;
-            }
-        }
-        if remaining > 0 {
-            return Err(WalletError::CoinNotInCoverSet {
-                cover_set_id: set_id,
-            });
-        }
     }
 
     let mut input_data = Vec::with_capacity(selected.len());

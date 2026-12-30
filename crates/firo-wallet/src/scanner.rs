@@ -1,10 +1,10 @@
 //! Blockchain and transaction scanner for transparent UTXOs and Spark privacy coins.
 
-use firo_primitives::encoding::{EncodeError, encode_vec, serialize};
+use firo_primitives::encoding::{Decodable, EncodeError, encode_vec, serialize};
 use firo_primitives::{Amount, Block, Opcode, OutPoint, Transaction, TxType};
 use firo_spark::{
-    Coin, CoinType, FullViewKey, IncomingViewKey, MintTransaction, Params, SparkPoint,
-    SpendTransaction, SpendTransactionVersion,
+    Coin, CoinType, FullViewKey, IdentifiedCoinData, IncomingViewKey, MintTransaction, Params,
+    SparkNameTxData, SparkPoint, SpendTransaction, SpendTransactionVersion,
 };
 
 use crate::builder::mint_serial_context;
@@ -60,9 +60,14 @@ pub fn extract_spark_spend_tags(
     let mut cursor = tx.extra_payload.as_slice();
     let spend = SpendTransaction::decode_payload(&mut cursor, params, version, expected_outputs)?;
     if !cursor.is_empty() {
-        return Err(WalletError::Encode(EncodeError::TrailingBytes(
-            cursor.len(),
-        )));
+        // Both V1 and V2 Spark spend transactions may append a `CSparkNameTxData`
+        // extension payload immediately after `SpendTransaction`.
+        let _spark_name = SparkNameTxData::consensus_decode(&mut cursor)?;
+        if !cursor.is_empty() {
+            return Err(WalletError::Encode(EncodeError::TrailingBytes(
+                cursor.len(),
+            )));
+        }
     }
     Ok(spend.tags)
 }
@@ -116,8 +121,10 @@ fn extract_spark_coins_with_tags(
             && matches!(tx.tx_type, TxType::Spark | TxType::SparkV2)
         {
             let mut cursor = &bytes[1..];
+            // Firo Core's `ParseSparkMintCoin` ignores trailing script bytes on V1 spends,
+            // while V2 enforces canonical coin encoding.
             if let Ok(coin) = Coin::decode_with_memo_bytes(&mut cursor, params.memo_bytes)
-                && cursor.is_empty()
+                && (tx.tx_type == TxType::Spark || cursor.is_empty())
                 && coin.coin_type == CoinType::Spend
             {
                 spend_coins.push((vout as u32, coin));
@@ -187,6 +194,115 @@ pub fn scan_transaction<S: WalletStore>(
     scan_transaction_view(tx, height, cover_set_id, params, Some(fvk), ivk, store)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_tx_to_store<S: WalletStore>(
+    tx: &Transaction,
+    txid: firo_hashes::Txid,
+    is_coinbase: bool,
+    height: Option<u32>,
+    cover_set_id: u64,
+    params: &Params,
+    fvk: Option<&FullViewKey>,
+    spend_tags: Option<&[SparkPoint]>,
+    matched_spark_coins: &[(u32, &Coin, &IdentifiedCoinData)],
+    store: &mut S,
+) -> Result<ScanReport, WalletError> {
+    let mut report = ScanReport::default();
+
+    // 1. Mark any spent transparent UTXOs.
+    for inp in &tx.inputs {
+        if !inp.previous_output.is_null() {
+            let was_unspent = store
+                .get_utxo(&inp.previous_output)
+                .is_some_and(|u| !u.spent);
+            if store.mark_utxo_spent(&inp.previous_output, height)? && was_unspent {
+                report.transparent_spent += 1;
+            }
+        }
+    }
+
+    // 2. Mark any spent Spark coins via linking tags in Spark spend transactions (requires FVK).
+    if fvk.is_some()
+        && let Some(tags) = spend_tags
+    {
+        for tag in tags {
+            let tag_bytes = tag.to_bytes();
+            let newly_spent = store.unspent_spark_tag_count(&tag_bytes);
+            if store.mark_spark_tag_spent(&tag_bytes, height)? {
+                report.spark_spent += newly_spent;
+            }
+        }
+    }
+
+    // 3. Detect incoming transparent P2PKH (and Exchange-prefixed P2PKH) outputs belonging to us.
+    for (vout, out) in tx.outputs.iter().enumerate() {
+        if !out.value.in_money_range() {
+            continue;
+        }
+        let pkh = out
+            .script_pubkey
+            .p2pkh_pubkey_hash()
+            .or_else(|| out.script_pubkey.exchange_pubkey_hash());
+
+        if let Some(pkh) = pkh
+            && let Some(tracked) = store.find_address_by_pkh(&pkh)
+        {
+            let outpoint = OutPoint::new(txid, vout as u32);
+            let is_new = store.get_utxo(&outpoint).is_none();
+            store.upsert_utxo(TransparentUtxo {
+                outpoint,
+                value: out.value,
+                script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
+                height,
+                spent: false,
+                spent_height: None,
+                is_coinbase,
+                derivation: Some((tracked.change, tracked.index)),
+            })?;
+            if is_new {
+                report.transparent_received += 1;
+            }
+        }
+    }
+
+    // 4. Record any identified Spark coins belonging to us (rejecting out-of-range values).
+    for &(vout, coin, identified) in matched_spark_coins {
+        if !Amount::from_sat(identified.v).in_money_range() {
+            continue;
+        }
+        let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
+            let recovered = coin.recover(params, fvk, identified)?;
+            (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
+        } else {
+            ([0u8; 32], Vec::new())
+        };
+        let coin_hash = coin.hash();
+        let is_new = !store.has_spark_coin(&coin_hash);
+        let record = SparkCoinRecord {
+            coin_bytes: serialize(coin),
+            coin_hash,
+            txid,
+            vout,
+            cover_set_id,
+            height,
+            diversifier: identified.i,
+            value: identified.v,
+            k_bytes: identified.k.to_bytes(),
+            memo: identified.memo.clone(),
+            serial_bytes,
+            tag_bytes,
+            spent: false,
+            spent_height: None,
+        };
+        store.upsert_spark_coin(record)?;
+        if is_new {
+            report.spark_received += 1;
+        }
+    }
+
+    Ok(report)
+}
+
 /// Scans a single consensus-validated [`Transaction`] with an optional [`FullViewKey`]
 /// (watch-only / incoming-only).
 ///
@@ -213,107 +329,33 @@ pub fn scan_transaction_view<S: WalletStore>(
         None
     };
 
+    let extracted = extract_spark_coins_with_tags(tx, params, spend_tags.as_deref())?;
+    let (vouts, coins): (Vec<u32>, Vec<Coin>) = extracted.into_iter().unzip();
+    let identified = if coins.is_empty() {
+        Vec::new()
+    } else {
+        Coin::identify_batch(&coins, params, ivk)
+    };
+    let matched: Vec<(u32, &Coin, &IdentifiedCoinData)> = identified
+        .iter()
+        .map(|(idx, data)| (vouts[*idx], &coins[*idx], data))
+        .collect();
+
+    let txid = tx.txid();
+    let is_coinbase = tx.is_coinbase();
     store.batch(|store| {
-        let mut report = ScanReport::default();
-        let txid = tx.txid();
-        let is_coinbase = tx.is_coinbase();
-
-        // 1. Mark any spent transparent UTXOs.
-        for inp in &tx.inputs {
-            if !inp.previous_output.is_null() {
-                let was_unspent = store
-                    .get_utxo(&inp.previous_output)
-                    .is_some_and(|u| !u.spent);
-                if store.mark_utxo_spent(&inp.previous_output, height)? && was_unspent {
-                    report.transparent_spent += 1;
-                }
-            }
-        }
-
-        // 2. Mark any spent Spark coins via linking tags in Spark spend transactions (requires FVK).
-        if fvk.is_some()
-            && let Some(ref tags) = spend_tags
-        {
-            for tag in tags {
-                let tag_bytes = tag.to_bytes();
-                let newly_spent = store.unspent_spark_tag_count(&tag_bytes);
-                if store.mark_spark_tag_spent(&tag_bytes, height)? {
-                    report.spark_spent += newly_spent;
-                }
-            }
-        }
-
-        // 3. Detect incoming transparent P2PKH (and Exchange-prefixed P2PKH) outputs belonging to us.
-        for (vout, out) in tx.outputs.iter().enumerate() {
-            if !out.value.in_money_range() {
-                continue;
-            }
-            let pkh = out
-                .script_pubkey
-                .p2pkh_pubkey_hash()
-                .or_else(|| out.script_pubkey.exchange_pubkey_hash());
-
-            if let Some(pkh) = pkh
-                && let Some(tracked) = store.find_address_by_pkh(&pkh)
-            {
-                let outpoint = OutPoint::new(txid, vout as u32);
-                let is_new = store.get_utxo(&outpoint).is_none();
-                store.upsert_utxo(TransparentUtxo {
-                    outpoint,
-                    value: out.value,
-                    script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
-                    height,
-                    spent: false,
-                    spent_height: None,
-                    is_coinbase,
-                    derivation: Some((tracked.change, tracked.index)),
-                })?;
-                if is_new {
-                    report.transparent_received += 1;
-                }
-            }
-        }
-
-        // 4. Identify and recover any Spark coins (`OP_SPARKMINT` and `OP_SPARKSMINT`) belonging to us.
-        let extracted = extract_spark_coins_with_tags(tx, params, spend_tags.as_deref())?;
-        if !extracted.is_empty() {
-            let (vouts, coins): (Vec<u32>, Vec<Coin>) = extracted.into_iter().unzip();
-            for (idx, identified) in Coin::identify_batch(&coins, params, ivk) {
-                let vout = vouts[idx];
-                let coin = &coins[idx];
-                let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
-                    let recovered = coin.recover(params, fvk, &identified)?;
-                    (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
-                } else {
-                    ([0u8; 32], Vec::new())
-                };
-                let coin_hash = coin.hash();
-                let is_new = !store.has_spark_coin(&coin_hash);
-                let coin_bytes = serialize(coin);
-                let record = SparkCoinRecord {
-                    coin_bytes,
-                    coin_hash,
-                    txid,
-                    vout,
-                    cover_set_id,
-                    height,
-                    diversifier: identified.i,
-                    value: identified.v,
-                    k_bytes: identified.k.to_bytes(),
-                    memo: identified.memo.clone(),
-                    serial_bytes,
-                    tag_bytes,
-                    spent: false,
-                    spent_height: None,
-                };
-                store.upsert_spark_coin(record)?;
-                if is_new {
-                    report.spark_received += 1;
-                }
-            }
-        }
-
-        Ok(report)
+        apply_tx_to_store(
+            tx,
+            txid,
+            is_coinbase,
+            height,
+            cover_set_id,
+            params,
+            fvk,
+            spend_tags.as_deref(),
+            &matched,
+            store,
+        )
     })
 }
 
@@ -354,7 +396,7 @@ pub fn scan_block_view<S: WalletStore>(
 
     // Collect all Spark coins (and decode each Spark spend payload once) across the entire
     // block so `Coin::identify_batch` can scan the whole block in parallel when enabled.
-    let mut block_spark_meta: Vec<(usize, firo_hashes::Txid, u32)> = Vec::new();
+    let mut block_spark_meta: Vec<(usize, u32)> = Vec::new();
     let mut block_spark_coins: Vec<Coin> = Vec::new();
     let mut tx_ids = Vec::with_capacity(block.transactions.len());
     let mut spend_tags_by_tx: std::collections::BTreeMap<usize, Vec<SparkPoint>> =
@@ -371,18 +413,16 @@ pub fn scan_block_view<S: WalletStore>(
             None
         };
         for (vout, coin) in extract_spark_coins_with_tags(tx, params, tags)? {
-            block_spark_meta.push((tx_idx, txid, vout));
+            block_spark_meta.push((tx_idx, vout));
             block_spark_coins.push(coin);
         }
     }
 
-    let mut identified_by_tx: std::collections::BTreeMap<
-        usize,
-        Vec<(usize, firo_spark::IdentifiedCoinData)>,
-    > = std::collections::BTreeMap::new();
+    let mut identified_by_tx: std::collections::BTreeMap<usize, Vec<(usize, IdentifiedCoinData)>> =
+        std::collections::BTreeMap::new();
     if !block_spark_coins.is_empty() {
         for (coin_idx, identified) in Coin::identify_batch(&block_spark_coins, params, ivk) {
-            let (tx_idx, _, _) = block_spark_meta[coin_idx];
+            let (tx_idx, _) = block_spark_meta[coin_idx];
             identified_by_tx
                 .entry(tx_idx)
                 .or_default()
@@ -396,96 +436,27 @@ pub fn scan_block_view<S: WalletStore>(
         for (tx_idx, tx) in block.transactions.iter().enumerate() {
             let txid = tx_ids[tx_idx];
             let is_coinbase = tx_idx == 0 && tx.is_coinbase();
-            let mut report = ScanReport::default();
+            let matches = identified_by_tx.remove(&tx_idx).unwrap_or_default();
+            let matched_refs: Vec<(u32, &Coin, &IdentifiedCoinData)> = matches
+                .iter()
+                .map(|(coin_idx, data)| {
+                    let (_, vout) = block_spark_meta[*coin_idx];
+                    (vout, &block_spark_coins[*coin_idx], data)
+                })
+                .collect();
 
-            for inp in &tx.inputs {
-                if !inp.previous_output.is_null() {
-                    let was_unspent = store
-                        .get_utxo(&inp.previous_output)
-                        .is_some_and(|u| !u.spent);
-                    if store.mark_utxo_spent(&inp.previous_output, Some(height))? && was_unspent {
-                        report.transparent_spent += 1;
-                    }
-                }
-            }
-
-            if fvk.is_some()
-                && let Some(tags) = spend_tags_by_tx.get(&tx_idx)
-            {
-                for tag in tags {
-                    let tag_bytes = tag.to_bytes();
-                    let newly_spent = store.unspent_spark_tag_count(&tag_bytes);
-                    if store.mark_spark_tag_spent(&tag_bytes, Some(height))? {
-                        report.spark_spent += newly_spent;
-                    }
-                }
-            }
-
-            for (vout, out) in tx.outputs.iter().enumerate() {
-                if !out.value.in_money_range() {
-                    continue;
-                }
-                let pkh = out
-                    .script_pubkey
-                    .p2pkh_pubkey_hash()
-                    .or_else(|| out.script_pubkey.exchange_pubkey_hash());
-
-                if let Some(pkh) = pkh
-                    && let Some(tracked) = store.find_address_by_pkh(&pkh)
-                {
-                    let outpoint = OutPoint::new(txid, vout as u32);
-                    let is_new = store.get_utxo(&outpoint).is_none();
-                    store.upsert_utxo(TransparentUtxo {
-                        outpoint,
-                        value: out.value,
-                        script_pubkey_bytes: out.script_pubkey.as_bytes().to_vec(),
-                        height: Some(height),
-                        spent: false,
-                        spent_height: None,
-                        is_coinbase,
-                        derivation: Some((tracked.change, tracked.index)),
-                    })?;
-                    if is_new {
-                        report.transparent_received += 1;
-                    }
-                }
-            }
-
-            if let Some(matches) = identified_by_tx.remove(&tx_idx) {
-                for (coin_idx, identified) in matches {
-                    let (_, _, vout) = block_spark_meta[coin_idx];
-                    let coin = &block_spark_coins[coin_idx];
-                    let (serial_bytes, tag_bytes) = if let Some(fvk) = fvk {
-                        let recovered = coin.recover(params, fvk, &identified)?;
-                        (recovered.s.to_bytes(), recovered.tag.to_bytes().to_vec())
-                    } else {
-                        ([0u8; 32], Vec::new())
-                    };
-                    let coin_hash = coin.hash();
-                    let is_new = !store.has_spark_coin(&coin_hash);
-                    let record = SparkCoinRecord {
-                        coin_bytes: serialize(coin),
-                        coin_hash,
-                        txid,
-                        vout,
-                        cover_set_id,
-                        height: Some(height),
-                        diversifier: identified.i,
-                        value: identified.v,
-                        k_bytes: identified.k.to_bytes(),
-                        memo: identified.memo.clone(),
-                        serial_bytes,
-                        tag_bytes,
-                        spent: false,
-                        spent_height: None,
-                    };
-                    store.upsert_spark_coin(record)?;
-                    if is_new {
-                        report.spark_received += 1;
-                    }
-                }
-            }
-
+            let report = apply_tx_to_store(
+                tx,
+                txid,
+                is_coinbase,
+                Some(height),
+                cover_set_id,
+                params,
+                fvk,
+                spend_tags_by_tx.get(&tx_idx).map(Vec::as_slice),
+                &matched_refs,
+                store,
+            )?;
             total.merge(&report);
         }
 
