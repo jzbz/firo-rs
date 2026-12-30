@@ -1,0 +1,48 @@
+[package]
+name = "firo-airgap"
+description = "Air-gapped Firo hardware wallet protocol (Transparent, Spark Mint, Split Spark V2 Spend, Messages, Watch-Only firoview1, and UR transport)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+include = ["/src/**", "/tests/**"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = [
+    "firo-hashes/std",
+    "firo-primitives/std",
+    "firo-crypto/std",
+    "firo-spark/std",
+    "bech32/std",
+    "serde/std",
+    "dep:serde_json",
+    "dep:foundation-ur",
+]
+
+[dependencies]
+firo-hashes = { workspace = true, features = ["alloc"] }
+firo-primitives.workspace = true
+firo-crypto.workspace = true
+firo-spark.workspace = true
+minicbor.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+bech32.workspace = true
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+rand_core.workspace = true
+serde.workspace = true
+zeroize.workspace = true
+serde_json = { workspace = true, optional = true }
+foundation-ur = { workspace = true, optional = true }
+
+[dev-dependencies]
+getrandom.workspace = true

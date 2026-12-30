@@ -139,6 +139,32 @@ impl Params {
         Self::new(31, 16, 2, 4).expect("valid test Spark params")
     }
 
+    /// Lightweight Spark parameters initializing only the four global generators
+    /// (`F`, `G`, `H`, `U`) with `memo_bytes = 31` and empty Bulletproofs+/Grootle
+    /// generator tables.
+    ///
+    /// Suitable for resource-constrained hardware signers performing key/address
+    /// derivation, coin identification/recovery, Spark mints, ownership proofs,
+    /// and split Spark V2 Chaum proofs without allocating 2,128 range/Grootle
+    /// generators. Passing these minimal parameters to full Bulletproofs+ or
+    /// Grootle proving/verification fails cleanly with [`SparkError::InvalidProof`].
+    pub fn minimal() -> Self {
+        Self {
+            f: hash_generator("F"),
+            g: SparkPoint::GENERATOR,
+            h: hash_generator("H"),
+            u: hash_generator("U"),
+            memo_bytes: 31,
+            max_m_range: 16,
+            g_range: Vec::new(),
+            h_range: Vec::new(),
+            n_grootle: 8,
+            m_grootle: 5,
+            g_grootle: Vec::new(),
+            h_grootle: Vec::new(),
+        }
+    }
+
     /// Maximum cover-set size (`n_grootle^m_grootle`, i.e. 32,768 deployed).
     #[inline]
     pub fn max_cover_set_size(&self) -> usize {

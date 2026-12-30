@@ -64,7 +64,8 @@ pub use grootle::{Grootle, GrootleProof};
 pub use group::{GROUP_ELEMENT_LEN, SparkPoint};
 pub use hash::{SparkHash, SparkKdf};
 pub use keys::{
-    FullViewKey, IncomingViewKey, OwnershipProof, SPARK_ADDRESS_RAW_LEN, SparkAddress, SpendKey,
+    FULL_VIEW_KEY_LEN, FullViewKey, INCOMING_VIEW_KEY_LEN, IncomingViewKey, OwnershipProof,
+    SPARK_ADDRESS_RAW_LEN, SparkAddress, SpendKey,
 };
 pub use mint::{MintTransaction, MintedCoinData};
 pub use params::{MAX_SPARK_GENERATORS, Params, PreparedParams};
@@ -76,7 +77,7 @@ pub use spark_name::{
 };
 pub use spend::{
     CoverSetData, InputCoinData, MAX_SPARK_V2_OUTPUTS, MAX_V1_SPEND_INPUTS, OutputCoinData,
-    SpendTransaction, SpendTransactionVersion,
+    SpendTransaction, SpendTransactionVersion, UnsignedSpendV2,
 };
 pub use transcript::Transcript;
 

@@ -41,6 +41,11 @@ impl Mnemonic {
         alloc::format!("{}", self.0)
     }
 
+    /// Extracts the raw BIP-39 entropy bytes (16..=32 bytes).
+    pub fn to_entropy(&self) -> alloc::vec::Vec<u8> {
+        self.0.to_entropy()
+    }
+
     /// Derives the 64-byte BIP39 seed using PBKDF2-HMAC-SHA512 with `passphrase`.
     pub fn to_seed(&self, passphrase: &str) -> [u8; 64] {
         self.0.to_seed(passphrase)

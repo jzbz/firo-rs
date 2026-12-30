@@ -27,6 +27,12 @@ use crate::transcript::{LABEL_TRANSCRIPT_OWNERSHIP, Transcript};
 /// Total unscrambled Spark address payload size: `16 (d) + 34 (Q1) + 34 (Q2) = 84` bytes.
 pub const SPARK_ADDRESS_RAW_LEN: usize = AES_BLOCK_SIZE + 2 * GROUP_ELEMENT_LEN;
 
+/// Canonical encoded length of a [`FullViewKey`] (`32 (s1) + 32 (s2) + 34 (D) + 34 (P2) = 132` bytes).
+pub const FULL_VIEW_KEY_LEN: usize = 2 * crate::scalar::SCALAR_LEN + 2 * GROUP_ELEMENT_LEN;
+
+/// Canonical encoded length of an [`IncomingViewKey`] (`32 (s1) + 34 (P2) = 66` bytes).
+pub const INCOMING_VIEW_KEY_LEN: usize = crate::scalar::SCALAR_LEN + GROUP_ELEMENT_LEN;
+
 /// Spark master spend key `(s1, s2, r)`, zeroized on drop.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SpendKey {
@@ -143,6 +149,57 @@ impl FullViewKey {
         }
     }
 
+    /// Constructs a [`FullViewKey`] from explicit components, enforcing non-zero
+    /// scalars, non-identity points, and the algebraic invariant `P2 == s2 * F + D`.
+    pub fn from_parts(
+        s1: SparkScalar,
+        s2: SparkScalar,
+        d_point: SparkPoint,
+        p2: SparkPoint,
+        params: &Params,
+    ) -> Result<Self, SparkError> {
+        if s1.is_zero() || s2.is_zero() {
+            return Err(SparkError::InvalidScalar);
+        }
+        if d_point.is_identity() || p2.is_identity() {
+            return Err(SparkError::InvalidPoint);
+        }
+        if params.f * s2 + d_point != p2 {
+            return Err(SparkError::InvalidPoint);
+        }
+        Ok(Self {
+            s1,
+            s2,
+            d_point,
+            p2,
+        })
+    }
+
+    /// Encodes this [`FullViewKey`] into its canonical 132-byte representation
+    /// (`s1[32] || s2[32] || D[34] || P2[34]`).
+    pub fn to_bytes(&self) -> [u8; FULL_VIEW_KEY_LEN] {
+        let mut out = [0u8; FULL_VIEW_KEY_LEN];
+        out[0..32].copy_from_slice(&self.s1.to_bytes());
+        out[32..64].copy_from_slice(&self.s2.to_bytes());
+        out[64..98].copy_from_slice(&self.d_point.to_bytes());
+        out[98..132].copy_from_slice(&self.p2.to_bytes());
+        out
+    }
+
+    /// Decodes a canonical 132-byte [`FullViewKey`] and verifies algebraic consistency
+    /// (`P2 == s2 * F + D`) against `params`.
+    pub fn from_bytes(bytes: &[u8; FULL_VIEW_KEY_LEN], params: &Params) -> Result<Self, SparkError> {
+        let s1_arr: [u8; 32] = bytes[0..32].try_into().unwrap();
+        let s2_arr: [u8; 32] = bytes[32..64].try_into().unwrap();
+        let d_arr: [u8; 34] = bytes[64..98].try_into().unwrap();
+        let p2_arr: [u8; 34] = bytes[98..132].try_into().unwrap();
+        let s1 = SparkScalar::from_bytes(&s1_arr)?;
+        let s2 = SparkScalar::from_bytes(&s2_arr)?;
+        let d_point = SparkPoint::from_bytes_strict(&d_arr)?;
+        let p2 = SparkPoint::from_bytes_strict(&p2_arr)?;
+        Self::from_parts(s1, s2, d_point, p2, params)
+    }
+
     /// Returns `s1`.
     #[inline]
     pub const fn s1(&self) -> SparkScalar {
@@ -196,6 +253,36 @@ impl IncomingViewKey {
             s1: fvk.s1,
             p2: fvk.p2,
         }
+    }
+
+    /// Constructs an [`IncomingViewKey`] from explicit components, rejecting zero
+    /// `s1` or an identity `P2` point.
+    pub fn from_parts(s1: SparkScalar, p2: SparkPoint) -> Result<Self, SparkError> {
+        if s1.is_zero() {
+            return Err(SparkError::InvalidScalar);
+        }
+        if p2.is_identity() {
+            return Err(SparkError::InvalidPoint);
+        }
+        Ok(Self { s1, p2 })
+    }
+
+    /// Encodes this [`IncomingViewKey`] into its canonical 66-byte representation
+    /// (`s1[32] || P2[34]`).
+    pub fn to_bytes(&self) -> [u8; INCOMING_VIEW_KEY_LEN] {
+        let mut out = [0u8; INCOMING_VIEW_KEY_LEN];
+        out[0..32].copy_from_slice(&self.s1.to_bytes());
+        out[32..66].copy_from_slice(&self.p2.to_bytes());
+        out
+    }
+
+    /// Decodes a canonical 66-byte [`IncomingViewKey`].
+    pub fn from_bytes(bytes: &[u8; INCOMING_VIEW_KEY_LEN]) -> Result<Self, SparkError> {
+        let s1_arr: [u8; 32] = bytes[0..32].try_into().unwrap();
+        let p2_arr: [u8; 34] = bytes[32..66].try_into().unwrap();
+        let s1 = SparkScalar::from_bytes(&s1_arr)?;
+        let p2 = SparkPoint::from_bytes_strict(&p2_arr)?;
+        Self::from_parts(s1, p2)
     }
 
     /// Returns `s1`.

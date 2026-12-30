@@ -6,6 +6,7 @@ members = [
     "crates/firo-crypto",
     "crates/firo-pow",
     "crates/firo-spark",
+    "crates/firo-airgap",
     "crates/firo-evo",
     "crates/firo-p2p",
     "crates/firo-rpc",
@@ -49,6 +50,7 @@ firo-primitives = { version = "0.1.0", path = "crates/firo-primitives", default-
 firo-crypto = { version = "0.1.0", path = "crates/firo-crypto", default-features = false }
 firo-pow = { version = "0.1.0", path = "crates/firo-pow", default-features = false }
 firo-spark = { version = "0.1.0", path = "crates/firo-spark", default-features = false }
+firo-airgap = { version = "0.1.0", path = "crates/firo-airgap", default-features = false }
 firo-evo = { version = "0.1.0", path = "crates/firo-evo", default-features = false }
 firo-p2p = { version = "0.1.0", path = "crates/firo-p2p" }
 firo-rpc = { version = "0.1.0", path = "crates/firo-rpc" }
@@ -76,6 +78,8 @@ tokio = { version = "1.43", default-features = false, features = ["net", "io-uti
 reqwest = { version = "0.13", default-features = false, features = ["json", "http2"] }
 serde_json = "1.0"
 base64 = "0.23"
+minicbor = { version = "0.24", default-features = false, features = ["alloc", "derive"] }
+foundation-ur = "0.4"
 rayon = "1.12"
 proptest = "1.12"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }

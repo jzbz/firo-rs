@@ -20,6 +20,8 @@
 
 #![no_std]
 
+#[cfg(feature = "airgap")]
+pub use firo_airgap as airgap;
 #[cfg(feature = "crypto")]
 pub use firo_crypto as crypto;
 #[cfg(feature = "evo")]
