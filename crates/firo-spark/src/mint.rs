@@ -85,21 +85,20 @@ impl MintTransaction {
         Ok(Self { coins, value_proof })
     }
 
-    /// Verifies the mint transaction's value commitment Schnorr proof and monetary/coin invariants.
+    /// Verifies the mint transaction's value commitment Schnorr proof matching Firo Core
+    /// `MintTransaction::verify` + `CheckSparkMintTransaction` / `CheckSparkMintDuplicates`
+    /// (`CoinType::Mint`, `v <= MAX_MONEY`, total `<= MAX_MONEY`, unique `coin.hash()`, and
+    /// Schnorr proof verification; permits `v == 0` and identity `S`/`K` like Core consensus).
     pub fn verify(&self, params: &Params) -> Result<bool, SparkError> {
         if self.coins.is_empty() {
             return Ok(false);
         }
         let mut total_value: u64 = 0;
         let mut value_statement = Vec::with_capacity(self.coins.len());
+        let mut seen_hashes = alloc::collections::BTreeSet::new();
         let neg_g = -params.g;
         for coin in &self.coins {
-            if coin.coin_type != CoinType::Mint
-                || coin.v == 0
-                || coin.v > firo_primitives::MAX_MONEY
-                || coin.s.is_identity()
-                || coin.k.is_identity()
-            {
+            if coin.coin_type != CoinType::Mint || coin.v > firo_primitives::MAX_MONEY {
                 return Ok(false);
             }
             let Some(next_total) = total_value.checked_add(coin.v) else {
@@ -109,7 +108,25 @@ impl MintTransaction {
                 return Ok(false);
             }
             total_value = next_total;
+            if self.coins.len() > 1 && !seen_hashes.insert(coin.hash()) {
+                return Ok(false);
+            }
             value_statement.push(coin.c + neg_g.mul_vartime(SparkScalar::from_u64(coin.v)));
+        }
+        let schnorr = Schnorr::new(params.h);
+        schnorr.verify(&value_statement, &self.value_proof)
+    }
+
+    /// Strict wallet/policy verification: in addition to [`Self::verify`], rejects
+    /// zero-value mints, identity `S`/`K` points, and duplicate `S` commitments.
+    pub fn verify_strict(&self, params: &Params) -> Result<bool, SparkError> {
+        if self.coins.is_empty() {
+            return Ok(false);
+        }
+        for coin in &self.coins {
+            if coin.v == 0 || coin.s.is_identity() || coin.k.is_identity() {
+                return Ok(false);
+            }
         }
         match self.coins.len() {
             1 => {}
@@ -132,8 +149,7 @@ impl MintTransaction {
                 }
             }
         }
-        let schnorr = Schnorr::new(params.h);
-        schnorr.verify(&value_statement, &self.value_proof)
+        self.verify(params)
     }
 
     /// Verifies a batch of [`MintTransaction`] proofs, using `rayon` parallelism when the
@@ -172,10 +188,27 @@ impl MintTransaction {
     }
 
     /// Deserializes a [`MintTransaction`] from its per-output `OP_SPARKMINT` payloads
-    /// (matching `MintTransaction::setMintTransaction`).
+    /// matching Firo Core `MintTransaction::setMintTransaction` (ignores trailing bytes).
     pub fn deserialize_coin_streams(
         streams: &[&[u8]],
         memo_bytes: usize,
+    ) -> Result<Self, EncodeError> {
+        Self::deserialize_coin_streams_inner(streams, memo_bytes, false)
+    }
+
+    /// Strict variant of [`Self::deserialize_coin_streams`] that also rejects trailing
+    /// unconsumed bytes in any `OP_SPARKMINT` stream.
+    pub fn deserialize_coin_streams_strict(
+        streams: &[&[u8]],
+        memo_bytes: usize,
+    ) -> Result<Self, EncodeError> {
+        Self::deserialize_coin_streams_inner(streams, memo_bytes, true)
+    }
+
+    fn deserialize_coin_streams_inner(
+        streams: &[&[u8]],
+        memo_bytes: usize,
+        reject_trailing: bool,
     ) -> Result<Self, EncodeError> {
         if streams.is_empty() {
             return Err(EncodeError::InvalidData("empty mint coin stream list"));
@@ -193,7 +226,7 @@ impl MintTransaction {
             if idx == 0 {
                 value_proof = SchnorrProof::consensus_decode(&mut cursor)?;
             }
-            if !cursor.is_empty() {
+            if reject_trailing && !cursor.is_empty() {
                 return Err(EncodeError::TrailingBytes(cursor.len()));
             }
         }
@@ -237,14 +270,14 @@ mod tests {
         assert_eq!(decoded, mint);
         assert!(decoded.verify(&params).unwrap());
 
-        // MintTransaction::verify rejects v == 0 and identity S/K.
+        // MintTransaction::verify_strict rejects v == 0 and identity S/K.
         let mut zero_tx = decoded.clone();
         zero_tx.coins[0].v = 0;
-        assert!(!zero_tx.verify(&params).unwrap());
+        assert!(!zero_tx.verify_strict(&params).unwrap());
 
         let mut id_s_tx = decoded;
         id_s_tx.coins[0].s = crate::SparkPoint::IDENTITY;
-        assert!(!id_s_tx.verify(&params).unwrap());
+        assert!(!id_s_tx.verify_strict(&params).unwrap());
 
         // MintTransaction::new rejects zero and out-of-range values before proving.
         assert!(

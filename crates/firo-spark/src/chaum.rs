@@ -6,7 +6,6 @@ use alloc::vec::Vec;
 
 use firo_primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, encode_vec};
 use rand_core::CryptoRng;
-use zeroize::Zeroize;
 
 use crate::decode_bounded_vec;
 use crate::error::SparkError;
@@ -165,28 +164,31 @@ impl Chaum {
             return Err(SparkError::InvalidProof("bad Chaum v1 statement sizes"));
         }
         for i in 0..n {
-            if self.f * xs[i] + self.g * ys[i] + self.h * zs[i] != s_pts[i]
-                || t_pts[i] * xs[i] + self.g * ys[i] != self.u
+            let g_y = self.g * ys[i];
+            if self.f * xs[i] + g_y + self.h * zs[i] != s_pts[i] || t_pts[i] * xs[i] + g_y != self.u
             {
                 return Err(SparkError::InvalidProof("invalid Chaum v1 witness"));
             }
         }
 
-        let mut r: Vec<SparkScalar> = (0..n).map(|_| SparkScalar::random(rng)).collect();
-        let mut s: Vec<SparkScalar> = (0..n).map(|_| SparkScalar::random(rng)).collect();
-        let mut t = SparkScalar::random(rng);
+        let r =
+            zeroize::Zeroizing::new((0..n).map(|_| SparkScalar::random(rng)).collect::<Vec<_>>());
+        let s =
+            zeroize::Zeroizing::new((0..n).map(|_| SparkScalar::random(rng)).collect::<Vec<_>>());
+        let t = zeroize::Zeroizing::new(SparkScalar::random(rng));
 
-        let mut a1 = self.h * t;
+        let mut a1 = self.h * *t;
         let mut a2 = Vec::with_capacity(n);
         for i in 0..n {
-            a1 += self.f * r[i] + self.g * s[i];
-            a2.push(t_pts[i] * r[i] + self.g * s[i]);
+            let g_s = self.g * s[i];
+            a1 += self.f * r[i] + g_s;
+            a2.push(t_pts[i] * r[i] + g_s);
         }
 
         let c = self.challenge_v1(mu, s_pts, t_pts, a1, &a2);
         let mut t1 = Vec::with_capacity(n);
         let mut t2 = SparkScalar::ZERO;
-        let mut t3 = t;
+        let mut t3 = *t;
         let mut c_pow = c;
 
         for i in 0..n {
@@ -199,9 +201,9 @@ impl Chaum {
             c_pow *= c;
         }
 
-        r.zeroize();
-        s.zeroize();
-        t.zeroize();
+        drop(r);
+        drop(s);
+        drop(t);
 
         Ok(ChaumProofV1 { a1, a2, t1, t2, t3 })
     }
@@ -458,9 +460,9 @@ impl Chaum {
             }
         }
 
-        let mut r = vec![SparkScalar::ZERO; n];
-        let mut s = vec![SparkScalar::ZERO; n];
-        let mut t = vec![SparkScalar::ZERO; n];
+        let mut r = zeroize::Zeroizing::new(vec![SparkScalar::ZERO; n]);
+        let mut s = zeroize::Zeroizing::new(vec![SparkScalar::ZERO; n]);
+        let mut t = zeroize::Zeroizing::new(vec![SparkScalar::ZERO; n]);
         let mut a1 = Vec::with_capacity(n);
         let mut a2 = Vec::with_capacity(n);
 
@@ -489,9 +491,9 @@ impl Chaum {
             t3.push(t[i] + c * zs[i]);
         }
 
-        r.zeroize();
-        s.zeroize();
-        t.zeroize();
+        drop(r);
+        drop(s);
+        drop(t);
 
         Ok(ChaumProofV2 { a1, a2, t1, t2, t3 })
     }

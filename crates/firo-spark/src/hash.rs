@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 
 use aes::Aes256;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
-use firo_primitives::encoding::{ByteCounter, Encodable, EncodeError, Write, encode_bytes};
+use firo_primitives::encoding::{Encodable, EncodeError, encode_bytes};
 use sha2::{Digest, Sha512};
 use zeroize::Zeroize;
 
@@ -66,17 +66,15 @@ impl SparkHash {
         self.state.update(data);
     }
 
-    /// Streams consensus-encoded data directly into the hash without allocating an intermediate
-    /// buffer, first measuring its exact encoded byte length with [`ByteCounter`].
+    /// Encodes consensus data once into a temporary buffer and hashes its length prefix
+    /// followed by the encoded bytes, avoiding double-pass point inversions (`to_bytes()`).
     pub(crate) fn include_stream(
         &mut self,
-        encode: impl Fn(&mut dyn Write) -> Result<(), EncodeError>,
+        encode: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
     ) {
-        let mut counter = ByteCounter(0);
-        let _ = encode(&mut counter);
-        self.state.update((counter.0 as u64).to_le_bytes());
-        let mut writer = SparkHashWriter(&mut self.state);
-        let _ = encode(&mut writer);
+        let mut buf = Vec::with_capacity(4096);
+        let _ = encode(&mut buf);
+        self.include(&buf);
     }
 
     /// Finalizes to the full 64-byte SHA-512 output.
@@ -119,15 +117,6 @@ impl SparkHash {
             }
             counter = counter.wrapping_add(1);
         }
-    }
-}
-
-struct SparkHashWriter<'a>(&'a mut Sha512);
-
-impl Write for SparkHashWriter<'_> {
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), EncodeError> {
-        self.0.update(buf);
-        Ok(())
     }
 }
 
@@ -316,11 +305,32 @@ pub fn kdf_aead(prekey: SparkPoint) -> [u8; AEAD_KEY_SIZE] {
     out
 }
 
+/// Pre-initialized `COMMIT_AEAD` KDF prefix so batch coin identification avoids
+/// re-hashing the constant domain header on every coin.
+#[derive(Clone)]
+pub(crate) struct CommitAeadHasher {
+    base: SparkKdf,
+}
+
+impl CommitAeadHasher {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            base: SparkKdf::new("COMMIT_AEAD", AEAD_COMMIT_SIZE).expect("32 <= 64"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn commit(&self, prekey_bytes: &[u8; GROUP_ELEMENT_LEN]) -> [u8; AEAD_COMMIT_SIZE] {
+        let mut kdf = self.base.clone();
+        kdf.include(prekey_bytes);
+        kdf.finalize_array()
+    }
+}
+
 /// Derives the 32-byte AEAD key commitment from pre-serialized 34-byte `prekey` bytes.
 pub(crate) fn commit_aead_bytes(prekey_bytes: &[u8; GROUP_ELEMENT_LEN]) -> [u8; AEAD_COMMIT_SIZE] {
-    let mut kdf = SparkKdf::new("COMMIT_AEAD", AEAD_COMMIT_SIZE).expect("32 <= 64");
-    kdf.include(prekey_bytes);
-    kdf.finalize_array()
+    CommitAeadHasher::new().commit(prekey_bytes)
 }
 
 /// Derives the 32-byte AEAD key commitment (`SparkUtils::commit_aead`).
@@ -329,6 +339,27 @@ pub fn commit_aead(prekey: SparkPoint) -> [u8; AEAD_COMMIT_SIZE] {
     let out = commit_aead_bytes(&bytes);
     bytes.zeroize();
     out
+}
+
+/// Expands an AES-256 cipher from a diversifier key for reuse across batch coin scans.
+pub(crate) fn diversifier_cipher(key: &[u8; AES256_KEY_SIZE]) -> Aes256 {
+    Aes256::new(key.into())
+}
+
+/// Decrypts a 16-byte encrypted diversifier using a pre-expanded `Aes256` cipher.
+pub(crate) fn diversifier_decrypt_with_cipher(
+    cipher: &Aes256,
+    d: &[u8; AES_BLOCK_SIZE],
+) -> Result<u64, SparkError> {
+    let mut block = *d;
+    cipher.decrypt_block((&mut block).into());
+    let res = if block[8..16] == [8u8; 8] {
+        Ok(u64::from_le_bytes(block[0..8].try_into().unwrap()))
+    } else {
+        Err(SparkError::InvalidDiversifier)
+    };
+    block.zeroize();
+    res
 }
 
 /// Encrypts a `u64` diversifier using AES-256-CBC with zero IV and PKCS#7 padding
@@ -347,17 +378,8 @@ pub fn diversifier_decrypt(
     key: &[u8; AES256_KEY_SIZE],
     d: &[u8; AES_BLOCK_SIZE],
 ) -> Result<u64, SparkError> {
-    let cipher = Aes256::new(key.into());
-    let mut block = *d;
-    cipher.decrypt_block((&mut block).into());
-    // PKCS#7 padding for 8-byte plaintext in a 16-byte block must be 8 bytes of 0x08.
-    let res = if block[8..16] == [8u8; 8] {
-        Ok(u64::from_le_bytes(block[0..8].try_into().unwrap()))
-    } else {
-        Err(SparkError::InvalidDiversifier)
-    };
-    block.zeroize();
-    res
+    let cipher = diversifier_cipher(key);
+    diversifier_decrypt_with_cipher(&cipher, d)
 }
 
 #[cfg(test)]

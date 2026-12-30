@@ -50,10 +50,17 @@ fn tampered_mint_transaction_fails_verification() {
     bad_proof.value_proof.t += SparkScalar::ONE;
     assert!(!bad_proof.verify(&params).unwrap());
 
-    // Identity coin.k fails verification.
-    let mut id_k = mint;
+    // Consensus `verify` matches Firo Core (does not reject identity `coin.k`), while
+    // `verify_strict` enforces non-identity `S`/`K` and non-zero value.
+    let mut id_k = mint.clone();
     id_k.coins[0].k = SparkPoint::IDENTITY;
-    assert!(!id_k.verify(&params).unwrap());
+    assert!(id_k.verify(&params).unwrap());
+    assert!(!id_k.verify_strict(&params).unwrap());
+
+    // Value exceeding MAX_MONEY fails consensus verification.
+    let mut over_max = mint;
+    over_max.coins[0].v = firo_primitives::MAX_MONEY + 1;
+    assert!(!over_max.verify(&params).unwrap());
 }
 
 #[test]

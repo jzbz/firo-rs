@@ -1,5 +1,5 @@
 //! Pure-Rust implementation of Firo's **Spark** privacy protocol (`libspark`)
-//! and **Spark Names** (`TRANSACTION_ALIAS`).
+//! and **Spark Names** (`CSparkNameTxData` appended to `TxType::Spark` / `TxType::SparkV2`).
 //!
 //! Covers:
 //! - secp256k1 `SparkScalar` & 34-byte Firo `SparkPoint` (with Pippenger multi-scalar multiplication)
@@ -8,7 +8,7 @@
 //! - `Coin` (mint & spend encryption, identification, serial/tag recovery) and `MintTransaction`
 //! - Zero-knowledge proofs: `Schnorr`, `Chaum` (v1 & v2 componentwise), `Grootle`, `BpPlus` (Bulletproofs+)
 //! - `SpendTransaction` (v1 & v2 proving, serialization, and batched verification)
-//! - `SparkNameTxData` (`TRANSACTION_ALIAS` v1 & v2)
+//! - `SparkNameTxData` (v1 & v2 payloads carried inside Spark spend `extra_payload`)
 //!
 //! # Examples
 //!
@@ -73,7 +73,8 @@ pub use scalar::{SCALAR_LEN, SparkScalar};
 pub use schnorr::{Schnorr, SchnorrProof};
 pub use spark_name::{
     MAX_ADDITIONAL_INFO_LEN, MAX_SPARK_NAME_ADDRESS_LEN, MAX_SPARK_NAME_LEN,
-    MAX_SPARK_NAME_PROOF_LEN, MAX_SPARK_NAME_VALIDITY_BLOCKS, SparkNameOperation, SparkNameTxData,
+    MAX_SPARK_NAME_PROOF_LEN, MAX_SPARK_NAME_VALIDITY_BLOCKS,
+    MAX_SPARK_NAME_VALIDITY_BLOCKS_PRE_V21, SparkNameOperation, SparkNameTxData,
 };
 pub use spend::{
     CoverSetData, InputCoinData, MAX_SPARK_V2_OUTPUTS, MAX_V1_SPEND_INPUTS, OutputCoinData,

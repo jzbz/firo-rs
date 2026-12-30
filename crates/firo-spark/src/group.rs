@@ -177,6 +177,15 @@ const fn optimal_glv_window(n_half: usize) -> usize {
 /// Computes the secp256k1 GLV endomorphism `phi(x, y) = (beta * x, y)` in affine form.
 #[inline]
 fn affine_endomorphism(p: &AffinePoint) -> AffinePoint {
+    #[cfg(feature = "std")]
+    let beta = *{
+        static BETA: std::sync::OnceLock<FieldElement> = std::sync::OnceLock::new();
+        BETA.get_or_init(|| {
+            Option::<FieldElement>::from(FieldElement::from_repr(ENDOMORPHISM_BETA_BE.into()))
+                .expect("valid beta constant")
+        })
+    };
+    #[cfg(not(feature = "std"))]
     let beta = Option::<FieldElement>::from(FieldElement::from_repr(ENDOMORPHISM_BETA_BE.into()))
         .expect("valid beta constant");
     let x = Option::<FieldElement>::from(FieldElement::from_repr(p.x())).expect("valid affine x");
@@ -262,6 +271,9 @@ fn small_lincomb_ct(pts: &[ProjectivePoint], scs: &[SparkScalar]) -> ProjectiveP
 
 /// Core GLV-accelerated signed-digit Pippenger MSM over pre-normalized `AffinePoint`s
 /// with bottom-up carry-only window scanning (zero `num_windows * m` digit table allocation).
+///
+/// Under `feature = "parallel"`, distributes independent Pippenger windows across `rayon`
+/// workers when `n_half >= 1024` (e.g. 32,768-coin Spark V2 cover-set verification).
 fn msm_affine_glv_inner(
     affine_pts: &[AffinePoint],
     active_scs: &[SparkScalar],
@@ -296,6 +308,52 @@ fn msm_affine_glv_inner(
         }
     }
 
+    msm_half_terms_inner(scratch, zeroize_scalars)
+}
+
+/// Pre-decomposed GLV scalar pair `((k1, neg1), (k2, neg2))`.
+pub(crate) type GlvSplit = ((u128, bool), (u128, bool));
+
+/// Evaluates a GLV-accelerated signed-digit Pippenger MSM over pre-split
+/// [`GlvSplit`] scalar pairs so callers running two MSMs with the same scalars
+/// (such as Grootle `S` and `V` offset sets) decompose scalars once.
+pub(crate) fn msm_affine_pre_split(
+    affine_pts: &[AffinePoint],
+    splits: &[GlvSplit],
+    scratch: &mut MsmScratch,
+    zeroize_scalars: bool,
+) -> SparkPoint {
+    debug_assert_eq!(affine_pts.len(), splits.len());
+    scratch.half_scalars.clear();
+    scratch.half_points.clear();
+    scratch
+        .half_scalars
+        .reserve(affine_pts.len().saturating_mul(2));
+    scratch
+        .half_points
+        .reserve(affine_pts.len().saturating_mul(2));
+
+    for (pt, &((k1, neg1), (k2, neg2))) in affine_pts.iter().zip(splits.iter()) {
+        if bool::from(pt.is_identity()) {
+            continue;
+        }
+        if k1 != 0 {
+            let p1 = if neg1 { -(*pt) } else { *pt };
+            scratch.half_scalars.push(k1);
+            scratch.half_points.push(p1);
+        }
+        if k2 != 0 {
+            let phi = affine_endomorphism(pt);
+            let p2 = if neg2 { -phi } else { phi };
+            scratch.half_scalars.push(k2);
+            scratch.half_points.push(p2);
+        }
+    }
+
+    SparkPoint(msm_half_terms_inner(scratch, zeroize_scalars))
+}
+
+fn msm_half_terms_inner(scratch: &mut MsmScratch, zeroize_scalars: bool) -> ProjectivePoint {
     let n_half = scratch.half_scalars.len();
     if n_half == 0 {
         return ProjectivePoint::IDENTITY;
@@ -314,86 +372,180 @@ fn msm_affine_glv_inner(
     let mut window_sums = [ProjectivePoint::IDENTITY; 33];
     let mut window_nonempty = [false; 33];
 
-    scratch.carries.clear();
-    scratch.carries.resize(n_half, 0u8);
-    if scratch.buckets.len() < num_buckets {
-        scratch
-            .buckets
-            .resize(num_buckets, ProjectivePoint::IDENTITY);
-        scratch.populated.resize(num_buckets, false);
-    }
-
-    for win_idx in 0..num_windows {
-        let bit_shift = win_idx * w;
-        for i in 0..n_half {
-            let raw = if bit_shift < 128 {
-                ((scratch.half_scalars[i] >> bit_shift) & mask) as u32
-            } else {
-                0
-            };
-            let val = raw + u32::from(scratch.carries[i]);
-            let digit: i32 = if val > half_radix {
-                scratch.carries[i] = 1;
-                (val as i32) - radix
-            } else {
-                scratch.carries[i] = 0;
-                val as i32
-            };
-
-            if digit > 0 {
-                let idx = (digit - 1) as usize;
-                let pt = &scratch.half_points[i];
-                if scratch.populated[idx] {
-                    scratch.buckets[idx] += pt;
-                } else {
-                    scratch.buckets[idx] = ProjectivePoint::from(*pt);
-                    scratch.populated[idx] = true;
+    #[cfg(feature = "parallel")]
+    let ran_parallel = if n_half >= 1024 && num_windows >= 2 {
+        use rayon::prelude::*;
+        let half_scalars = scratch.half_scalars.as_slice();
+        let half_points = scratch.half_points.as_slice();
+        // Precompute signed-digit window carries per scalar in O(n_half * num_windows) bit ops
+        // (or extract window digit directly with carry-in = bit (bit_shift - 1) of previous window:
+        // carry_in(win_idx) is 1 iff the lower `bit_shift` bits of scalar exceed 2^(bit_shift - 1)...
+        // wait: exact carry_in into window `k` equals 1 iff `scalar mod 2^(k*w) >= 2^(k*w - 1)`?
+        // Actually signed-digit recoding with digits in [-2^(w-1)..=2^(w-1)] has carry into window `k`:
+        // compute exact carry_in from lower windows per scalar in a tiny register loop per window!).
+        let results: Vec<(ProjectivePoint, bool)> = (0..num_windows)
+            .into_par_iter()
+            .map(|win_idx| {
+                let mut buckets = alloc::vec![ProjectivePoint::IDENTITY; num_buckets];
+                let mut populated = alloc::vec![false; num_buckets];
+                let bit_shift = win_idx * w;
+                for i in 0..n_half {
+                    let sc = half_scalars[i];
+                    let mut carry = 0u32;
+                    for prev in 0..win_idx {
+                        let sh = prev * w;
+                        let raw = ((sc >> sh) & mask) as u32;
+                        carry = u32::from(raw + carry > half_radix);
+                    }
+                    let raw = if bit_shift < 128 {
+                        ((sc >> bit_shift) & mask) as u32
+                    } else {
+                        0
+                    };
+                    let val = raw + carry;
+                    let digit: i32 = if val > half_radix {
+                        (val as i32) - radix
+                    } else {
+                        val as i32
+                    };
+                    if digit > 0 {
+                        let idx = (digit - 1) as usize;
+                        let pt = &half_points[i];
+                        if populated[idx] {
+                            buckets[idx] += pt;
+                        } else {
+                            buckets[idx] = ProjectivePoint::from(*pt);
+                            populated[idx] = true;
+                        }
+                    } else if digit < 0 {
+                        let idx = ((-digit) - 1) as usize;
+                        let neg_pt = -half_points[i];
+                        if populated[idx] {
+                            buckets[idx] += &neg_pt;
+                        } else {
+                            buckets[idx] = ProjectivePoint::from(neg_pt);
+                            populated[idx] = true;
+                        }
+                    }
                 }
-            } else if digit < 0 {
-                let idx = ((-digit) - 1) as usize;
-                let neg_pt = -scratch.half_points[i];
-                if scratch.populated[idx] {
-                    scratch.buckets[idx] += &neg_pt;
-                } else {
-                    scratch.buckets[idx] = ProjectivePoint::from(neg_pt);
-                    scratch.populated[idx] = true;
+                let mut running = ProjectivePoint::IDENTITY;
+                let mut window_sum = ProjectivePoint::IDENTITY;
+                let mut running_started = false;
+                let mut sum_started = false;
+                for idx in (0..num_buckets).rev() {
+                    if populated[idx] {
+                        if running_started {
+                            running += buckets[idx];
+                        } else {
+                            running = buckets[idx];
+                            running_started = true;
+                        }
+                    }
+                    if running_started {
+                        if sum_started {
+                            window_sum += running;
+                        } else {
+                            window_sum = running;
+                            sum_started = true;
+                        }
+                    }
                 }
-            }
+                (window_sum, sum_started)
+            })
+            .collect();
+        for (win_idx, (sum, nonempty)) in results.into_iter().enumerate() {
+            window_sums[win_idx] = sum;
+            window_nonempty[win_idx] = nonempty;
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "parallel"))]
+    let ran_parallel = false;
+
+    if !ran_parallel {
+        scratch.carries.clear();
+        scratch.carries.resize(n_half, 0u8);
+        if scratch.buckets.len() < num_buckets {
+            scratch
+                .buckets
+                .resize(num_buckets, ProjectivePoint::IDENTITY);
+            scratch.populated.resize(num_buckets, false);
         }
 
-        let mut running = ProjectivePoint::IDENTITY;
-        let mut window_sum = ProjectivePoint::IDENTITY;
-        let mut running_started = false;
-        let mut sum_started = false;
-        for idx in (0..num_buckets).rev() {
-            if scratch.populated[idx] {
-                scratch.populated[idx] = false;
+        for win_idx in 0..num_windows {
+            let bit_shift = win_idx * w;
+            for i in 0..n_half {
+                let raw = if bit_shift < 128 {
+                    ((scratch.half_scalars[i] >> bit_shift) & mask) as u32
+                } else {
+                    0
+                };
+                let val = raw + u32::from(scratch.carries[i]);
+                let digit: i32 = if val > half_radix {
+                    scratch.carries[i] = 1;
+                    (val as i32) - radix
+                } else {
+                    scratch.carries[i] = 0;
+                    val as i32
+                };
+
+                if digit > 0 {
+                    let idx = (digit - 1) as usize;
+                    let pt = &scratch.half_points[i];
+                    if scratch.populated[idx] {
+                        scratch.buckets[idx] += pt;
+                    } else {
+                        scratch.buckets[idx] = ProjectivePoint::from(*pt);
+                        scratch.populated[idx] = true;
+                    }
+                } else if digit < 0 {
+                    let idx = ((-digit) - 1) as usize;
+                    let neg_pt = -scratch.half_points[i];
+                    if scratch.populated[idx] {
+                        scratch.buckets[idx] += &neg_pt;
+                    } else {
+                        scratch.buckets[idx] = ProjectivePoint::from(neg_pt);
+                        scratch.populated[idx] = true;
+                    }
+                }
+            }
+
+            let mut running = ProjectivePoint::IDENTITY;
+            let mut window_sum = ProjectivePoint::IDENTITY;
+            let mut running_started = false;
+            let mut sum_started = false;
+            for idx in (0..num_buckets).rev() {
+                if scratch.populated[idx] {
+                    scratch.populated[idx] = false;
+                    if running_started {
+                        running += scratch.buckets[idx];
+                    } else {
+                        running = scratch.buckets[idx];
+                        running_started = true;
+                    }
+                }
                 if running_started {
-                    running += scratch.buckets[idx];
-                } else {
-                    running = scratch.buckets[idx];
-                    running_started = true;
+                    if sum_started {
+                        window_sum += running;
+                    } else {
+                        window_sum = running;
+                        sum_started = true;
+                    }
                 }
             }
-            if running_started {
-                if sum_started {
-                    window_sum += running;
-                } else {
-                    window_sum = running;
-                    sum_started = true;
-                }
+            if sum_started {
+                window_sums[win_idx] = window_sum;
+                window_nonempty[win_idx] = true;
             }
         }
-        if sum_started {
-            window_sums[win_idx] = window_sum;
-            window_nonempty[win_idx] = true;
-        }
-    }
 
-    debug_assert!(
-        scratch.carries.iter().all(|&c| c == 0),
-        "signed-digit carry must vanish after ceil(129 / w) windows"
-    );
+        debug_assert!(
+            scratch.carries.iter().all(|&c| c == 0),
+            "signed-digit carry must vanish after ceil(129 / w) windows"
+        );
+    }
 
     if zeroize_scalars {
         scratch.half_scalars.zeroize();
@@ -662,6 +814,12 @@ impl SparkPoint {
     #[inline]
     pub(crate) fn mul_vartime(self, rhs: SparkScalar) -> Self {
         Self(self.0.mul_vartime(rhs.0))
+    }
+
+    /// Computes `s1 * p1 + s2 * p2` in constant time using Strauss/Shamir's trick.
+    #[inline]
+    pub(crate) fn lincomb2_ct(p1: Self, s1: SparkScalar, p2: Self, s2: SparkScalar) -> Self {
+        Self(ProjectivePoint::lincomb(&[(p1.0, s1.0), (p2.0, s2.0)]))
     }
 
     /// Computes `s1 * p1 + s2 * p2` using k256's GLV-accelerated variable-time linear combination

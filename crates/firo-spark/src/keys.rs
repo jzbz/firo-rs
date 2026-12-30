@@ -188,7 +188,10 @@ impl FullViewKey {
 
     /// Decodes a canonical 132-byte [`FullViewKey`] and verifies algebraic consistency
     /// (`P2 == s2 * F + D`) against `params`.
-    pub fn from_bytes(bytes: &[u8; FULL_VIEW_KEY_LEN], params: &Params) -> Result<Self, SparkError> {
+    pub fn from_bytes(
+        bytes: &[u8; FULL_VIEW_KEY_LEN],
+        params: &Params,
+    ) -> Result<Self, SparkError> {
         let s1_arr: [u8; 32] = bytes[0..32].try_into().unwrap();
         let s2_arr: [u8; 32] = bytes[32..64].try_into().unwrap();
         let d_arr: [u8; 34] = bytes[64..98].try_into().unwrap();
@@ -390,7 +393,9 @@ impl SparkAddress {
         bech32::encode::<Bech32m>(hrp, &scrambled).expect("valid Bech32m encoding")
     }
 
-    /// Decodes a Bech32m Spark address string, returning `(address, network)`.
+    /// Decodes a Bech32m Spark address string with strict canonicality and non-identity
+    /// checks (preventing 7-way Bech32m padding malleability and identity-key addresses),
+    /// returning `(address, network)`.
     pub fn decode(s: &str) -> Result<(Self, Network), SparkError> {
         let checked = CheckedHrpstring::new::<Bech32m>(s)
             .map_err(|_| SparkError::InvalidAddress("bad Bech32m encoding or checksum"))?;
@@ -441,6 +446,63 @@ impl SparkAddress {
                 "Spark address contains identity point",
             ));
         }
+
+        Ok((Self { d, q1, q2 }, network))
+    }
+
+    /// Decodes a Bech32m Spark address matching Firo Core `spark::Address::decode`
+    /// (`src/libspark/keys.cpp:210`) permissively: accepts any HRP of length `>= 2`
+    /// starting with `'s'` whose second byte identifies a Firo network, ignores
+    /// non-zero trailing Bech32m padding bits, and permits identity `Q1`/`Q2` points.
+    ///
+    /// Prefer [`Self::decode`] for user-facing wallets; use this helper only when
+    /// matching historical Firo Core consensus address parsing.
+    pub fn decode_permissive(s: &str) -> Result<(Self, Network), SparkError> {
+        let checked = CheckedHrpstring::new::<Bech32m>(s)
+            .map_err(|_| SparkError::InvalidAddress("bad Bech32m encoding or checksum"))?;
+        let hrp = checked.hrp();
+        let hrp_bytes = hrp.as_str().as_bytes();
+        if hrp_bytes.len() < 2 || !hrp_bytes[0].eq_ignore_ascii_case(&b's') {
+            return Err(SparkError::InvalidAddress("bad Spark address HRP"));
+        }
+        let net_byte = hrp_bytes[1].to_ascii_lowercase();
+        let network = Network::ALL
+            .into_iter()
+            .find(|n| n.spark_network_byte() == net_byte)
+            .ok_or(SparkError::InvalidAddress("unknown Spark address network"))?;
+
+        // Convert 5-bit groups to 8-bit bytes without enforcing zero padding bits (matching Core convertbits(..., false)).
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        let mut scrambled = Vec::with_capacity(SPARK_ADDRESS_RAW_LEN);
+        for fe in checked.fe32_iter() {
+            acc = (acc << 5) | u32::from(fe.to_u8());
+            bits += 5;
+            while bits >= 8 {
+                bits -= 8;
+                scrambled.push(((acc >> bits) & 0xff) as u8);
+            }
+        }
+        if scrambled.len() != SPARK_ADDRESS_RAW_LEN {
+            return Err(SparkError::InvalidAddress("bad Spark address payload size"));
+        }
+
+        let fg = F4Grumble::new(network.spark_network_byte(), SPARK_ADDRESS_RAW_LEN)?;
+        let raw = fg.decode(&scrambled)?;
+
+        let d: [u8; AES_BLOCK_SIZE] = raw[0..AES_BLOCK_SIZE].try_into().unwrap();
+        let q1_bytes: [u8; GROUP_ELEMENT_LEN] = raw
+            [AES_BLOCK_SIZE..AES_BLOCK_SIZE + GROUP_ELEMENT_LEN]
+            .try_into()
+            .unwrap();
+        let q2_bytes: [u8; GROUP_ELEMENT_LEN] = raw[AES_BLOCK_SIZE + GROUP_ELEMENT_LEN..]
+            .try_into()
+            .unwrap();
+
+        let q1 = SparkPoint::from_bytes(&q1_bytes)
+            .map_err(|_| SparkError::InvalidAddress("invalid Q1 point"))?;
+        let q2 = SparkPoint::from_bytes(&q2_bytes)
+            .map_err(|_| SparkError::InvalidAddress("invalid Q2 point"))?;
 
         Ok((Self { d, q1, q2 }, network))
     }

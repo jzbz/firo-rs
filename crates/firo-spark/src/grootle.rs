@@ -325,10 +325,11 @@ impl GrootleRef<'_> {
             SparkPoint::multi_exp_affine_with_scratch(&vc_pts, &b_scs, &mut msm_scratch, true);
 
         // Compute polynomial convolutions P_i_j stored column-major (`p_cols[j * size + i]`)
-        // to avoid `O(size)` per-row Vec allocations and the final column transpose copy.
-        let mut p_cols = vec![SparkScalar::ZERO; self.m * size];
-        let mut digits = vec![0usize; self.m];
-        let mut coeffs = Vec::with_capacity(self.m + 1);
+        // in a `Zeroizing` buffer so witness polynomials and secret index digits are scrubbed
+        // on drop.
+        let mut p_cols = Zeroizing::new(vec![SparkScalar::ZERO; self.m * size]);
+        let mut digits = Zeroizing::new(vec![0usize; self.m]);
+        let mut coeffs = Zeroizing::new(Vec::with_capacity(self.m + 1));
         for i in 0..(size - 1) {
             decompose_into(i, self.n, &mut digits);
             coeffs.clear();
@@ -347,13 +348,13 @@ impl GrootleRef<'_> {
         }
 
         // Optimized sum for last index (size - 1) through (n^m - 1)
-        let last_digits = decompose(size - 1, self.n, self.m);
-        let l_digits = decompose(l, self.n, self.m);
+        let last_digits = Zeroizing::new(decompose(size - 1, self.n, self.m));
+        let l_digits = Zeroizing::new(decompose(l, self.n, self.m));
 
-        let mut p_i_sum = vec![SparkScalar::ONE];
-        let mut partial_p_s: Vec<Vec<SparkScalar>> = Vec::with_capacity(self.m);
+        let mut p_i_sum = Zeroizing::new(vec![SparkScalar::ONE]);
+        let mut partial_p_s: Vec<Zeroizing<Vec<SparkScalar>>> = Vec::with_capacity(self.m);
         for j in (0..self.m).rev() {
-            partial_p_s.push(p_i_sum.clone());
+            partial_p_s.push(Zeroizing::new((*p_i_sum).clone()));
             let idx = j * self.n + last_digits[j];
             convolve(sigma[idx], a[idx], &mut p_i_sum);
         }
@@ -377,6 +378,12 @@ impl GrootleRef<'_> {
         for j in 0..self.m {
             p_cols[j * size + (size - 1)] = p_i_sum[j];
         }
+        drop(partial_p_s);
+        drop(p_i_sum);
+        drop(l_digits);
+        drop(last_digits);
+        drop(coeffs);
+        drop(digits);
 
         // Offset commitments — batch-normalize ONCE and reuse across all `m` MSMs.
         let mut s_offset = Vec::with_capacity(size);
@@ -408,27 +415,59 @@ impl GrootleRef<'_> {
                 .collect::<Vec<_>>(),
         );
 
-        let mut x_pts = Vec::with_capacity(self.m);
-        let mut x1_pts = Vec::with_capacity(self.m);
-        for j in 0..self.m {
-            let p_col = &p_cols[j * size..(j + 1) * size];
-            x_pts.push(
-                SparkPoint::multi_exp_affine_with_scratch(
-                    &s_off_aff,
-                    p_col,
-                    &mut msm_scratch,
-                    true,
-                ) + self.h * rho_s[j],
-            );
-            x1_pts.push(
-                SparkPoint::multi_exp_affine_with_scratch(
-                    &v_off_aff,
-                    p_col,
-                    &mut msm_scratch,
-                    true,
-                ) + self.h * rho_v[j],
-            );
-        }
+        // Pre-split each `p_col` ONCE per j and evaluate all `2 * m` independent cover-set
+        // MSMs (in parallel under `feature = "parallel"`).
+        #[cfg(feature = "parallel")]
+        let (x_pts, x1_pts) = {
+            use rayon::prelude::*;
+            let splits_by_j: Vec<Zeroizing<Vec<crate::group::GlvSplit>>> = (0..self.m)
+                .into_par_iter()
+                .map(|j| {
+                    let p_col = &p_cols[j * size..(j + 1) * size];
+                    Zeroizing::new(p_col.iter().map(|sc| sc.split_lambda_signed()).collect())
+                })
+                .collect();
+            let jobs: Vec<SparkPoint> = (0..(2 * self.m))
+                .into_par_iter()
+                .map(|job| {
+                    let j = job % self.m;
+                    let is_v = job >= self.m;
+                    let mut local_scratch = MsmScratch::with_capacity(size.saturating_mul(2));
+                    let pts = if is_v { &v_off_aff } else { &s_off_aff };
+                    let rho = if is_v { rho_v[j] } else { rho_s[j] };
+                    crate::group::msm_affine_pre_split(
+                        pts,
+                        &splits_by_j[j],
+                        &mut local_scratch,
+                        true,
+                    ) + self.h * rho
+                })
+                .collect();
+            let mut it = jobs.into_iter();
+            let x_pts: Vec<SparkPoint> = it.by_ref().take(self.m).collect();
+            let x1_pts: Vec<SparkPoint> = it.collect();
+            (x_pts, x1_pts)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let (x_pts, x1_pts) = {
+            let mut x_pts = Vec::with_capacity(self.m);
+            let mut x1_pts = Vec::with_capacity(self.m);
+            let mut splits = Zeroizing::new(Vec::with_capacity(size));
+            for j in 0..self.m {
+                let p_col = &p_cols[j * size..(j + 1) * size];
+                splits.clear();
+                splits.extend(p_col.iter().map(|sc| sc.split_lambda_signed()));
+                x_pts.push(
+                    crate::group::msm_affine_pre_split(&s_off_aff, &splits, &mut msm_scratch, true)
+                        + self.h * rho_s[j],
+                );
+                x1_pts.push(
+                    crate::group::msm_affine_pre_split(&v_off_aff, &splits, &mut msm_scratch, true)
+                        + self.h * rho_v[j],
+                );
+            }
+            (x_pts, x1_pts)
+        };
 
         tr.add_point("A", &commit_a);
         tr.add_point("B", &commit_b);
@@ -595,20 +634,15 @@ impl GrootleRef<'_> {
 
         let mut max_size = 0usize;
         for (t, proof) in proofs.iter().enumerate() {
+            // Match Firo Core `Grootle::verify` (`src/libspark/grootle.cpp:417`): check vector
+            // dimensions without rejecting identity `A, B, X, X1` proof commitments.
             if sizes[t] == 0
                 || sizes[t] > s_set.len()
                 || proof.x.len() != self.m
                 || proof.x1.len() != self.m
                 || proof.f.len() != self.m * (self.n - 1)
-                || proof.a.is_identity()
-                || proof.b.is_identity()
             {
                 return false;
-            }
-            for j in 0..self.m {
-                if proof.x[j].is_identity() || proof.x1[j].is_identity() {
-                    return false;
-                }
             }
             if sizes[t] > max_size {
                 max_size = sizes[t];

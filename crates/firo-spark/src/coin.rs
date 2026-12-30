@@ -17,7 +17,8 @@ use crate::aead::{AeadEncryptedData, aead_decrypt_and_verify_bytes, aead_encrypt
 use crate::error::SparkError;
 use crate::group::{GROUP_ELEMENT_LEN, SparkPoint};
 use crate::hash::{
-    AES_BLOCK_SIZE, commit_aead_bytes, hash_div, hash_k, hash_q2, hash_ser, hash_val,
+    AES_BLOCK_SIZE, CommitAeadHasher, diversifier_cipher, diversifier_decrypt_with_cipher,
+    hash_div, hash_k, hash_q2, hash_ser, hash_val, kdf_diversifier,
 };
 use crate::keys::{FullViewKey, IncomingViewKey, SparkAddress};
 use crate::params::Params;
@@ -64,8 +65,12 @@ pub struct IdentifiedCoinData {
     pub v: u64,
     /// Coin blinding nonce `k`.
     pub k: SparkScalar,
-    /// Decrypted memo string (up to `params.memo_bytes` bytes).
+    /// Lossy UTF-8 rendering of the decrypted memo (for display; non-UTF-8 bytes
+    /// are preserved losslessly in [`Self::memo_bytes`] without failing coin identification).
     pub memo: String,
+    /// Exact raw memo bytes decrypted from the coin (up to `params.memo_bytes`),
+    /// matching `DecodeMemoOrThrow` in Firo Core `src/libspark/coin.cpp`.
+    pub memo_bytes: Vec<u8>,
 }
 
 impl fmt::Debug for IdentifiedCoinData {
@@ -75,6 +80,7 @@ impl fmt::Debug for IdentifiedCoinData {
             .field("v", &self.v)
             .field("k", &"[REDACTED]")
             .field("memo", &"[REDACTED]")
+            .field("memo_bytes", &"[REDACTED]")
             .finish_non_exhaustive()
     }
 }
@@ -170,7 +176,7 @@ impl Decodable for SpendCoinRecipientData {
     }
 }
 
-fn decode_memo(padded_memo: &[u8], max_memo: usize) -> Result<String, SparkError> {
+fn decode_memo_bytes(padded_memo: &[u8], max_memo: usize) -> Result<Vec<u8>, SparkError> {
     if padded_memo.len() != max_memo + 1 {
         return Err(SparkError::InvalidCoin("invalid padded memo length"));
     }
@@ -178,8 +184,7 @@ fn decode_memo(padded_memo: &[u8], max_memo: usize) -> Result<String, SparkError
     if memo_len > max_memo {
         return Err(SparkError::InvalidCoin("memo length exceeds maximum"));
     }
-    String::from_utf8(padded_memo[1..=memo_len].to_vec())
-        .map_err(|_| SparkError::InvalidCoin("memo is not valid UTF-8"))
+    Ok(padded_memo[1..=memo_len].to_vec())
 }
 
 /// A Spark coin (`spark::Coin` in `src/libspark/coin.h`).
@@ -237,13 +242,35 @@ impl Coin {
         memo: &str,
         serial_context: Vec<u8>,
     ) -> Result<Self, SparkError> {
-        let (coin, mut hv, _) = Self::new_with_value_blind(
+        Self::new_with_memo_bytes(
             params,
             coin_type,
             nonce_k,
             address,
             v,
-            memo,
+            memo.as_bytes(),
+            serial_context,
+        )
+    }
+
+    /// Constructs a new Spark [`Coin`] carrying arbitrary raw `memo_bytes` (up to
+    /// `params.memo_bytes`), matching Firo Core `spark::Coin::Coin`.
+    pub fn new_with_memo_bytes(
+        params: &Params,
+        coin_type: CoinType,
+        nonce_k: SparkScalar,
+        address: &SparkAddress,
+        v: u64,
+        memo_bytes: &[u8],
+        serial_context: Vec<u8>,
+    ) -> Result<Self, SparkError> {
+        let (coin, mut hv, _) = Self::new_with_value_blind_bytes(
+            params,
+            coin_type,
+            nonce_k,
+            address,
+            v,
+            memo_bytes,
             serial_context,
         )?;
         hv.zeroize();
@@ -262,6 +289,26 @@ impl Coin {
         memo: &str,
         serial_context: Vec<u8>,
     ) -> Result<(Self, SparkScalar, SparkPoint), SparkError> {
+        Self::new_with_value_blind_bytes(
+            params,
+            coin_type,
+            nonce_k,
+            address,
+            v,
+            memo.as_bytes(),
+            serial_context,
+        )
+    }
+
+    fn new_with_value_blind_bytes(
+        params: &Params,
+        coin_type: CoinType,
+        nonce_k: SparkScalar,
+        address: &SparkAddress,
+        v: u64,
+        memo_bytes: &[u8],
+        serial_context: Vec<u8>,
+    ) -> Result<(Self, SparkScalar, SparkPoint), SparkError> {
         if address.q1.is_identity() || address.q2.is_identity() {
             return Err(SparkError::InvalidAddress(
                 "Spark address contains identity point",
@@ -270,7 +317,7 @@ impl Coin {
         if params.memo_bytes > 251 {
             return Err(SparkError::InvalidCoin("memo_bytes exceeds 251"));
         }
-        if memo.len() > params.memo_bytes {
+        if memo_bytes.len() > params.memo_bytes {
             return Err(SparkError::InvalidCoin("memo exceeds maximum length"));
         }
 
@@ -282,8 +329,8 @@ impl Coin {
         let c_point = params.g * SparkScalar::from_u64(v) + h_hv;
 
         let mut padded_memo = Vec::with_capacity(1 + params.memo_bytes);
-        padded_memo.push(memo.len() as u8);
-        padded_memo.extend_from_slice(memo.as_bytes());
+        padded_memo.push(memo_bytes.len() as u8);
+        padded_memo.extend_from_slice(memo_bytes);
         padded_memo.resize(1 + params.memo_bytes, 0u8);
 
         let prekey = address.q1 * hk;
@@ -335,7 +382,7 @@ impl Coin {
     ) -> Result<IdentifiedCoinData, SparkError> {
         let prekey = self.k * ivk.s1();
         let mut prekey_bytes = prekey.to_bytes();
-        let res = self.identify_with_prekey_bytes(params, ivk, &prekey_bytes);
+        let res = self.identify_with_prekey_bytes(params, ivk, &prekey_bytes, None);
         prekey_bytes.zeroize();
         res
     }
@@ -345,6 +392,7 @@ impl Coin {
         params: &Params,
         ivk: &IncomingViewKey,
         prekey_bytes: &[u8; GROUP_ELEMENT_LEN],
+        div_cipher: Option<&aes::Aes256>,
     ) -> Result<IdentifiedCoinData, SparkError> {
         if params.memo_bytes > 251 {
             return Err(SparkError::InvalidCoin("memo_bytes exceeds 251"));
@@ -380,7 +428,8 @@ impl Coin {
             }
         };
 
-        let memo = decode_memo(&padded_memo, params.memo_bytes)?;
+        let memo_bytes = decode_memo_bytes(&padded_memo, params.memo_bytes)?;
+        let memo = String::from_utf8_lossy(&memo_bytes).into_owned();
 
         // Validate recovery key K, value commitment C, and serial commitment S.
         if hash_div(&d) * hash_k(nonce_k) != self.k {
@@ -389,7 +438,10 @@ impl Coin {
         if params.g * SparkScalar::from_u64(v) + params.h * hash_val(nonce_k) != self.c {
             return Err(SparkError::InvalidCoin("value commitment C mismatch"));
         }
-        let i = ivk.get_diversifier(&d)?;
+        let i = match div_cipher {
+            Some(cipher) => diversifier_decrypt_with_cipher(cipher, &d)?,
+            None => ivk.get_diversifier(&d)?,
+        };
         let expected_s = params.f
             * (hash_ser(nonce_k, &self.serial_context)
                 + hash_q2(ivk.s1(), SparkScalar::from_u64(i)))
@@ -404,22 +456,29 @@ impl Coin {
             v,
             k: nonce_k,
             memo,
+            memo_bytes,
         })
     }
 
     /// Scans a slice of [`Coin`]s with `ivk`, returning `(index, IdentifiedCoinData)` for every
     /// coin addressed to `ivk` in ascending index order.
     ///
-    /// Processes coins in 32-coin chunks using constant-time Montgomery batch normalization and
-    /// key-commitment pre-filtering, distributing chunks across `rayon` workers when the
-    /// `parallel` crate feature is enabled.
+    /// Processes coins in 32-coin chunks using constant-time Montgomery batch normalization,
+    /// hoisted `COMMIT_AEAD` KDF prefix state, and pre-expanded AES-256 diversifier cipher,
+    /// distributing chunks across `rayon` workers when the `parallel` crate feature is enabled.
     pub fn identify_batch(
         coins: &[Self],
         params: &Params,
         ivk: &IncomingViewKey,
     ) -> Vec<(usize, IdentifiedCoinData)> {
         const CHUNK: usize = 32;
+        if coins.is_empty() {
+            return Vec::new();
+        }
         let s1 = ivk.s1();
+        let commit_hasher = CommitAeadHasher::new();
+        let div_key = Zeroizing::new(kdf_diversifier(s1));
+        let div_cipher = diversifier_cipher(&div_key);
 
         let identify_chunk = |(chunk_idx, chunk): (usize, &[Self])| {
             let mut prekeys = [SparkPoint::IDENTITY; CHUNK];
@@ -432,8 +491,13 @@ impl Coin {
             let base_idx = chunk_idx * CHUNK;
             let mut local = Vec::new();
             for (i, coin) in chunk.iter().enumerate() {
-                if commit_aead_bytes(&prekey_bytes[i]) == coin.r_encrypted.key_commitment
-                    && let Ok(id) = coin.identify_with_prekey_bytes(params, ivk, &prekey_bytes[i])
+                if commit_hasher.commit(&prekey_bytes[i]) == coin.r_encrypted.key_commitment
+                    && let Ok(id) = coin.identify_with_prekey_bytes(
+                        params,
+                        ivk,
+                        &prekey_bytes[i],
+                        Some(&div_cipher),
+                    )
                 {
                     local.push((base_idx + i, id));
                 }

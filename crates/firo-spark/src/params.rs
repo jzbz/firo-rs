@@ -277,17 +277,24 @@ impl PreparedParams {
     }
 
     /// Returns the cached default [`PreparedParams`] when `params` matches the standard
-    /// deployed parameter set (`memo_bytes=31, max_m_range=16, n=8, m=5`), without
-    /// initializing the cache for non-default (e.g. test) dimensions.
+    /// deployed parameter set (`memo_bytes=31, max_m_range=16, n=8, m=5`) with populated
+    /// generator tables, without initializing the cache for [`Params::minimal`] or test
+    /// dimensions.
     #[cfg(feature = "std")]
     pub(crate) fn match_default_cached(params: &Params) -> Option<&'static Self> {
+        const DEFAULT_RANGE_LEN: usize = 64 * 16;
+        const DEFAULT_GROOTLE_LEN: usize = 8 * 5;
         if params.memo_bytes == 31
             && params.max_m_range == 16
             && params.n_grootle == 8
             && params.m_grootle == 5
+            && params.g_range.len() == DEFAULT_RANGE_LEN
+            && params.h_range.len() == DEFAULT_RANGE_LEN
+            && params.g_grootle.len() == DEFAULT_GROOTLE_LEN
+            && params.h_grootle.len() == DEFAULT_GROOTLE_LEN
         {
             let cached = Self::default_cached();
-            if &cached.params == params {
+            if core::ptr::eq(params, &raw const cached.params) || &cached.params == params {
                 return Some(cached);
             }
         }
