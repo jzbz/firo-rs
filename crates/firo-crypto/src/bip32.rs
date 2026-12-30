@@ -528,8 +528,8 @@ impl ExtendedPubKey {
         })
     }
 
-    /// Serializes as Base58Check `xpub` / `tpub`.
-    pub fn encode(&self) -> String {
+    /// Serializes as canonical 78-byte BIP-32 extended public key payload.
+    pub fn to_bytes(&self) -> [u8; 78] {
         let mut buf = [0u8; 78];
         buf[0..4].copy_from_slice(&self.network.xpub_prefix());
         buf[4] = self.depth;
@@ -537,7 +537,24 @@ impl ExtendedPubKey {
         buf[9..13].copy_from_slice(&self.child_number.to_be_bytes());
         buf[13..45].copy_from_slice(&self.chain_code);
         buf[45..78].copy_from_slice(&self.public_key.to_compressed_bytes());
-        base58check_encode(&buf)
+        buf
+    }
+
+    /// Decodes a canonical 78-byte BIP-32 extended public key payload, inferring
+    /// the network from its version bytes.
+    pub fn from_bytes(raw: &[u8; 78]) -> Result<Self, CryptoError> {
+        Self::from_bytes_inner(raw, None)
+    }
+
+    /// Decodes a canonical 78-byte BIP-32 extended public key payload and validates
+    /// that its version bytes match `expected`.
+    pub fn from_bytes_for_network(raw: &[u8; 78], expected: Network) -> Result<Self, CryptoError> {
+        Self::from_bytes_inner(raw, Some(expected))
+    }
+
+    /// Serializes as Base58Check `xpub` / `tpub`.
+    pub fn encode(&self) -> String {
+        base58check_encode(&self.to_bytes())
     }
 
     /// Decodes a Base58Check `xpub` / `tpub`, inferring the network from its version bytes.
@@ -557,9 +574,14 @@ impl ExtendedPubKey {
 
     fn decode_inner(s: &str, expected: Option<Network>) -> Result<Self, CryptoError> {
         let raw = base58check_decode(s)?;
-        if raw.len() != 78 {
-            return Err(CryptoError::InvalidBip32("malformed xpub payload"));
-        }
+        let arr: &[u8; 78] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidBip32("malformed xpub payload"))?;
+        Self::from_bytes_inner(arr, expected)
+    }
+
+    fn from_bytes_inner(raw: &[u8; 78], expected: Option<Network>) -> Result<Self, CryptoError> {
         let version: [u8; 4] = raw[0..4].try_into().unwrap();
         let network = match expected {
             Some(exp) if exp.xpub_prefix() == version => exp,

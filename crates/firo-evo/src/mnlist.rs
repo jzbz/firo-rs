@@ -37,7 +37,9 @@ impl PartialMerkleTree {
     pub fn extract_matches_with_indices(
         &self,
     ) -> Result<(MerkleRoot, Vec<(u32, Uint256)>), EvoError> {
-        const MAX_MERKLE_TXS: u32 = (firo_primitives::encoding::MAX_VEC_SIZE / 60) as u32;
+        // Match Firo Core `CPartialMerkleTree::ExtractMatches` (`src/merkleblock.cpp:168`):
+        // `MAX_BLOCK_BASE_SIZE = 2_000_000`, `60` bytes minimum serialized tx size.
+        const MAX_MERKLE_TXS: u32 = 2_000_000 / 60;
         if self.total_transactions == 0
             || self.total_transactions > MAX_MERKLE_TXS
             || self.hashes.is_empty()
@@ -63,15 +65,6 @@ impl PartialMerkleTree {
             return Err(EvoError::InvalidMnList(
                 "unconsumed hashes or flags in partial merkle tree",
             ));
-        }
-        let rem = bits_used % 8;
-        if rem != 0 {
-            let mask = !((1u8 << rem) - 1);
-            if (self.flags[self.flags.len() - 1] & mask) != 0 {
-                return Err(EvoError::InvalidMnList(
-                    "non-zero trailing flag padding bits in partial merkle tree",
-                ));
-            }
         }
         Ok((MerkleRoot::from_bytes(root.to_bytes()), matches))
     }
@@ -291,6 +284,8 @@ impl Encodable for MnListDiff {
 
 impl Decodable for MnListDiff {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        const MAX_NEW_QUORUMS_PER_DIFF: u64 = 2_048;
+
         let base_block_hash = BlockHash::consensus_decode(reader)?;
         let block_hash = BlockHash::consensus_decode(reader)?;
         let cb_tx_merkle_tree = PartialMerkleTree::consensus_decode(reader)?;
@@ -311,7 +306,17 @@ impl Decodable for MnListDiff {
             let qh = BlockHash::consensus_decode(reader)?;
             deleted_quorums.push((qt, qh));
         }
-        let new_quorums = decode_vec(reader)?;
+        let raw_new_q_count = CompactSize::consensus_decode(reader)?.0;
+        if raw_new_q_count > MAX_NEW_QUORUMS_PER_DIFF {
+            return Err(EncodeError::OversizedVector {
+                len: raw_new_q_count,
+            });
+        }
+        let new_q_count = raw_new_q_count as usize;
+        let mut new_quorums = Vec::with_capacity(new_q_count.min(64));
+        for _ in 0..new_q_count {
+            new_quorums.push(FinalCommitment::consensus_decode(reader)?);
+        }
 
         Ok(Self {
             base_block_hash,
@@ -336,7 +341,9 @@ pub struct SimplifiedMnList {
     pub block_hash: BlockHash,
     /// Map keyed by raw internal bytes of `pro_reg_tx_hash` so iteration order matches
     /// Firo Core's `uint256::Compare` (`memcmp(data, other.data, 32)`).
-    entries: BTreeMap<[u8; 32], SimplifiedMnListEntry>,
+    /// Each value stores `(entry, entry.calc_hash().to_bytes())` so `calc_merkle_root`
+    /// never re-hashes unchanged masternodes on every block diff.
+    entries: BTreeMap<[u8; 32], (SimplifiedMnListEntry, [u8; 32])>,
 }
 
 impl SimplifiedMnList {
@@ -361,30 +368,36 @@ impl SimplifiedMnList {
         self.entries.is_empty()
     }
 
-    /// Inserts or replaces an entry.
+    /// Inserts or replaces an entry, caching its leaf hash for `calc_merkle_root`.
     pub fn upsert(&mut self, entry: SimplifiedMnListEntry) {
-        self.entries
-            .insert(*entry.pro_reg_tx_hash.as_bytes(), entry);
+        let key = *entry.pro_reg_tx_hash.as_bytes();
+        let hash = entry.calc_hash().to_bytes();
+        self.entries.insert(key, (entry, hash));
     }
 
     /// Removes an entry by `pro_reg_tx_hash`.
     pub fn remove(&mut self, pro_reg_tx_hash: &Txid) -> Option<SimplifiedMnListEntry> {
-        self.entries.remove(pro_reg_tx_hash.as_bytes())
+        self.entries
+            .remove(pro_reg_tx_hash.as_bytes())
+            .map(|(entry, _)| entry)
     }
 
     /// Looks up a masternode entry by `pro_reg_tx_hash`.
     pub fn get(&self, pro_reg_tx_hash: &Txid) -> Option<&SimplifiedMnListEntry> {
-        self.entries.get(pro_reg_tx_hash.as_bytes())
+        self.entries
+            .get(pro_reg_tx_hash.as_bytes())
+            .map(|(entry, _)| entry)
     }
 
     /// Iterates over all entries in canonical `pro_reg_tx_hash` order.
     pub fn iter(&self) -> impl Iterator<Item = &SimplifiedMnListEntry> {
-        self.entries.values()
+        self.entries.values().map(|(entry, _)| entry)
     }
 
-    /// Computes the consensus `merkleRootMNList` matching `CSimplifiedMNList::CalcMerkleRoot`.
+    /// Computes the consensus `merkleRootMNList` matching `CSimplifiedMNList::CalcMerkleRoot`
+    /// using cached per-entry hashes.
     pub fn calc_merkle_root(&self) -> (MerkleRoot, bool) {
-        compute_merkle_root_exact(self.entries.values().map(|e| e.calc_hash().to_bytes()))
+        compute_merkle_root_exact(self.entries.values().map(|(_, h)| *h))
     }
 
     /// Applies an [`MnListDiff`] in place without cloning the underlying masternode map.
@@ -505,20 +518,30 @@ mod tests {
         let ordered: Vec<Txid> = list.iter().map(|e| e.pro_reg_tx_hash).collect();
         assert_eq!(ordered, vec![m1.pro_reg_tx_hash, m2.pro_reg_tx_hash]);
 
-        // PartialMerkleTree rejects total_transactions >= 2^31 and non-zero trailing flag bits.
+        // PartialMerkleTree rejects total_transactions > MAX_BLOCK_BASE_SIZE / 60 (33_333)
+        // and matches Firo Core CPartialMerkleTree::ExtractMatches by ignoring unused
+        // high padding bits in the final flags byte.
         let huge_pmt = PartialMerkleTree {
-            total_transactions: u32::MAX,
+            total_transactions: 33_334,
             hashes: vec![Uint256::from_bytes([0x11; 32])],
             flags: vec![0x01],
         };
         assert!(huge_pmt.extract_matches().is_err());
 
-        let dirty_flags_pmt = PartialMerkleTree {
+        let padded_flags_pmt = PartialMerkleTree {
             total_transactions: 1,
             hashes: vec![Uint256::from_bytes([0x22; 32])],
-            flags: vec![0x81], // bit 0 = match, bit 7 = non-zero unused padding
+            flags: vec![0x81], // bit 0 = match, bit 7 = unused byte-serialization padding
         };
-        assert!(dirty_flags_pmt.extract_matches().is_err());
+        let (_, padded_indexed) = padded_flags_pmt.extract_matches_with_indices().unwrap();
+        assert_eq!(padded_indexed, vec![(0, Uint256::from_bytes([0x22; 32]))]);
+
+        let extra_byte_pmt = PartialMerkleTree {
+            total_transactions: 1,
+            hashes: vec![Uint256::from_bytes([0x22; 32])],
+            flags: vec![0x01, 0x00],
+        };
+        assert!(extra_byte_pmt.extract_matches().is_err());
 
         let clean_pmt = PartialMerkleTree {
             total_transactions: 1,

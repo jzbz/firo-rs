@@ -10,6 +10,7 @@
 //!   matching `bls::Threshold` (`src/threshold.cpp`).
 
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{Add, Neg};
@@ -287,16 +288,23 @@ impl BlsPublicKey {
         Ok(Self(acc.into_affine()))
     }
 
-    /// Recovers the threshold public key at `x = 0` via Lagrange interpolation.
+    /// Recovers the threshold public key at `x = 0` via Lagrange interpolation,
+    /// using Pippenger G1 MSM for `>= 4` shares.
     pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
         if shares.len() != ids.len() {
             return Err(CryptoError::InvalidBls("shares and ids length mismatch"));
         }
         let coeffs = lagrange_coefficients(ids)?;
-        let mut acc = G1Projective::zero();
-        for (share, lambda) in shares.iter().zip(coeffs.iter()) {
-            acc += G1Projective::from(share.0) * lambda;
-        }
+        let acc = if shares.len() >= 4 {
+            let bases: Vec<G1Affine> = shares.iter().map(|s| s.0).collect();
+            G1Projective::msm_unchecked(&bases, &coeffs)
+        } else {
+            let mut acc = G1Projective::zero();
+            for (share, lambda) in shares.iter().zip(coeffs.iter()) {
+                acc += G1Projective::from(share.0) * lambda;
+            }
+            acc
+        };
         Ok(Self(acc.into_affine()))
     }
 }
@@ -464,10 +472,16 @@ impl BlsSignature {
         pairs.sort_by_key(|a| a.0);
 
         let ts = hash_pubkeys_secure(pairs.iter().map(|(bytes, _)| bytes));
-        let mut acc = G2Projective::zero();
-        for ((_, sig), t) in pairs.iter().zip(ts.iter()) {
-            acc += G2Projective::from(sig.0) * t;
-        }
+        let acc = if pairs.len() >= 4 {
+            let bases: Vec<G2Affine> = pairs.iter().map(|(_, sig)| sig.0).collect();
+            G2Projective::msm_unchecked(&bases, &ts)
+        } else {
+            let mut acc = G2Projective::zero();
+            for ((_, sig), t) in pairs.iter().zip(ts.iter()) {
+                acc += G2Projective::from(sig.0) * t;
+            }
+            acc
+        };
         Ok(Self(acc.into_affine()))
     }
 
@@ -490,16 +504,22 @@ impl BlsSignature {
     }
 
     /// Recovers a threshold G2 signature at `x = 0` via Lagrange interpolation
-    /// (`bls::Threshold::SignatureRecover`).
+    /// (`bls::Threshold::SignatureRecover`), using Pippenger G2 MSM for `>= 4` shares.
     pub fn recover(shares: &[Self], ids: &[[u8; BLS_ID_SIZE]]) -> Result<Self, CryptoError> {
         if shares.len() != ids.len() {
             return Err(CryptoError::InvalidBls("shares and ids length mismatch"));
         }
         let coeffs = lagrange_coefficients(ids)?;
-        let mut acc = G2Projective::zero();
-        for (share, lambda) in shares.iter().zip(coeffs.iter()) {
-            acc += G2Projective::from(share.0) * lambda;
-        }
+        let acc = if shares.len() >= 4 {
+            let bases: Vec<G2Affine> = shares.iter().map(|s| s.0).collect();
+            G2Projective::msm_unchecked(&bases, &coeffs)
+        } else {
+            let mut acc = G2Projective::zero();
+            for (share, lambda) in shares.iter().zip(coeffs.iter()) {
+                acc += G2Projective::from(share.0) * lambda;
+            }
+            acc
+        };
         Ok(Self(acc.into_affine()))
     }
 }
@@ -518,19 +538,26 @@ where
 struct BatchEntry {
     index: usize,
     pk: G1Affine,
+    pk_bytes: [u8; BLS_PUBLIC_KEY_SIZE],
     msg: Vec<u8>,
     scheme: BlsScheme,
     sig: G2Affine,
-    weight: Fr,
+    sig_bytes: [u8; BLS_SIGNATURE_SIZE],
+    caller_weight: u128,
     structurally_valid: bool,
 }
 
 /// Randomized multi-pairing batch verifier for BLS12-381 `Legacy` and `Basic`
 /// signatures with deterministic `O(log M)` binary-split blame attribution.
 ///
-/// Identical `(scheme, message)` entries share a single `hash_to_g2` and pairing
-/// term `(sum rho_k * PK_k, H(m))`, and all signatures collapse into one
-/// `(-G1, sum rho_k * S_k)` term evaluated in a single multi-pairing.
+/// Identical `(scheme, message)` entries share a single `hash_to_g2` (cached
+/// across bisection steps) and pairing term `(sum rho_k * PK_k, H(m))`, and all
+/// signatures collapse into one `(-G1, sum rho_k * S_k)` term evaluated via
+/// Pippenger MSM and batch affine normalization in a single multi-pairing.
+///
+/// Per-entry batch scalars mix caller-supplied randomness with a SHA-256
+/// transcript commitment over all `(pk, msg, sig)` tuples in the slice,
+/// preventing cancelling-forgery attacks even under constant caller weights.
 #[derive(Default)]
 pub struct BlsBatchVerifier {
     entries: Vec<BatchEntry>,
@@ -566,7 +593,8 @@ impl BlsBatchVerifier {
     }
 
     /// Queues a single signature check `(pubkey, message, signature)` with an
-    /// independent non-zero 128-bit random weight (`0` is normalized to `1`).
+    /// independent 128-bit random weight (mixed with a full batch transcript hash
+    /// at verification time so constant/predictable caller weights remain safe).
     pub fn push(
         &mut self,
         pubkey: &BlsPublicKey,
@@ -576,19 +604,17 @@ impl BlsBatchVerifier {
         random_weight_u128: u128,
     ) {
         let index = self.entries.len();
-        let weight = Fr::from(if random_weight_u128 == 0 {
-            1u128
-        } else {
-            random_weight_u128
-        });
-        if pubkey.is_identity() || signature.is_identity() {
+        let legacy_bad_len = matches!(scheme, BlsScheme::Legacy) && message.len() != 32;
+        if pubkey.is_identity() || signature.is_identity() || legacy_bad_len {
             self.entries.push(BatchEntry {
                 index,
                 pk: G1Affine::identity(),
+                pk_bytes: [0u8; BLS_PUBLIC_KEY_SIZE],
                 msg: Vec::new(),
                 scheme,
                 sig: G2Affine::identity(),
-                weight,
+                sig_bytes: [0u8; BLS_SIGNATURE_SIZE],
+                caller_weight: random_weight_u128,
                 structurally_valid: false,
             });
             return;
@@ -596,10 +622,12 @@ impl BlsBatchVerifier {
         self.entries.push(BatchEntry {
             index,
             pk: pubkey.0,
+            pk_bytes: pubkey.to_bytes(scheme),
             msg: message.to_vec(),
             scheme,
             sig: signature.0,
-            weight,
+            sig_bytes: signature.to_bytes(scheme),
+            caller_weight: random_weight_u128,
             structurally_valid: true,
         });
     }
@@ -635,7 +663,8 @@ impl BlsBatchVerifier {
         if self.entries.iter().any(|e| !e.structurally_valid) {
             return false;
         }
-        verify_batch_slice(&self.entries)
+        let mut hm_cache = BTreeMap::new();
+        verify_batch_slice(&self.entries, &mut hm_cache)
     }
 
     /// Verifies the batch; on failure, deterministically bisects (`O(log M)`) to return
@@ -650,7 +679,8 @@ impl BlsBatchVerifier {
             .find(|e| !e.structurally_valid)
             .map(|e| e.index);
 
-        if first_structural.is_none() && verify_batch_slice(&self.entries) {
+        let mut hm_cache = BTreeMap::new();
+        if first_structural.is_none() && verify_batch_slice(&self.entries, &mut hm_cache) {
             return Ok(());
         }
 
@@ -658,14 +688,51 @@ impl BlsBatchVerifier {
         if limit == 0 {
             return Err(0);
         }
-        match bisect_first_invalid(&self.entries[..limit]) {
+        match bisect_first_invalid(&self.entries[..limit], &mut hm_cache) {
             Some(idx) => Err(idx),
             None => Err(first_structural.expect("batch failed without invalid entry")),
         }
     }
 }
 
-fn verify_batch_slice(entries: &[BatchEntry]) -> bool {
+fn derive_batch_weights(entries: &[BatchEntry]) -> Vec<Fr> {
+    let mut th = Sha256::new();
+    th.update(b"FIRO_BLS_BATCH_V1");
+    th.update((entries.len() as u64).to_le_bytes());
+    for e in entries {
+        th.update((e.index as u64).to_le_bytes());
+        th.update([u8::from(matches!(e.scheme, BlsScheme::Basic))]);
+        th.update(e.pk_bytes);
+        th.update(e.sig_bytes);
+        th.update((e.msg.len() as u64).to_le_bytes());
+        th.update(&e.msg);
+        th.update(e.caller_weight.to_le_bytes());
+    }
+    let seed: [u8; 32] = th.finalize().into();
+
+    let mut weights = Vec::with_capacity(entries.len());
+    for (i, e) in entries.iter().enumerate() {
+        let mut wh = Sha256::new();
+        wh.update(b"FIRO_BLS_BATCH_W1");
+        wh.update(seed);
+        wh.update((i as u64).to_le_bytes());
+        wh.update(e.caller_weight.to_le_bytes());
+        let d: [u8; 32] = wh.finalize().into();
+        let mut w = Fr::from_be_bytes_mod_order(&d);
+        if w.is_zero() {
+            w = Fr::one();
+        }
+        weights.push(w);
+    }
+    weights
+}
+
+fn verify_batch_slice<'a>(
+    entries: &'a [BatchEntry],
+    hm_cache: &mut BTreeMap<(u8, &'a [u8]), Option<G2Affine>>,
+) -> bool {
+    type MsgGroup = (BlsScheme, Vec<G1Affine>, Vec<Fr>);
+
     if entries.is_empty() {
         return true;
     }
@@ -673,50 +740,98 @@ fn verify_batch_slice(entries: &[BatchEntry]) -> bool {
         return false;
     }
 
-    let mut by_msg: BTreeMap<(u8, &[u8]), (BlsScheme, G1Projective)> = BTreeMap::new();
-    let mut agg_sig = G2Projective::zero();
+    let weights = derive_batch_weights(entries);
 
-    for e in entries {
-        let weighted_pk = G1Projective::from(e.pk) * e.weight;
-        let scheme_tag = match e.scheme {
-            BlsScheme::Legacy => 0u8,
-            BlsScheme::Basic => 1u8,
-        };
-        by_msg
-            .entry((scheme_tag, &e.msg))
-            .and_modify(|(_, pk_acc)| *pk_acc += weighted_pk)
-            .or_insert((e.scheme, weighted_pk));
-        agg_sig += G2Projective::from(e.sig) * e.weight;
+    let mut by_msg: BTreeMap<(u8, &'a [u8]), MsgGroup> = BTreeMap::new();
+    let mut sig_bases = Vec::with_capacity(entries.len());
+    for (e, &w) in entries.iter().zip(weights.iter()) {
+        sig_bases.push(e.sig);
+        let scheme_tag = u8::from(matches!(e.scheme, BlsScheme::Basic));
+        let group = by_msg
+            .entry((scheme_tag, e.msg.as_slice()))
+            .or_insert_with(|| (e.scheme, Vec::new(), Vec::new()));
+        group.1.push(e.pk);
+        group.2.push(w);
     }
 
-    let mut g1s = Vec::with_capacity(by_msg.len() + 1);
-    let mut g2s = Vec::with_capacity(by_msg.len() + 1);
-    g1s.push(G1Affine::generator().neg());
-    g2s.push(agg_sig.into_affine());
+    let agg_sig_proj = if sig_bases.len() >= 4 {
+        G2Projective::msm_unchecked(&sig_bases, &weights)
+    } else {
+        let mut acc = G2Projective::zero();
+        for (s, w) in sig_bases.iter().zip(weights.iter()) {
+            acc += G2Projective::from(*s) * w;
+        }
+        acc
+    };
 
-    for ((_, msg), (scheme, pk_sum)) in by_msg {
-        let Ok(hm_proj) = hash_to_g2(msg, scheme) else {
+    // Resolve any uncached H(m) values in a single batch normalization pass.
+    let mut missing_keys: Vec<(u8, &'a [u8])> = Vec::new();
+    let mut missing_proj: Vec<G2Projective> = Vec::new();
+    for (&key, (scheme, _, _)) in &by_msg {
+        if let alloc::collections::btree_map::Entry::Vacant(e) = hm_cache.entry(key) {
+            if let Ok(pt) = hash_to_g2(key.1, *scheme) {
+                missing_keys.push(key);
+                missing_proj.push(pt);
+            } else {
+                e.insert(None);
+                return false;
+            }
+        }
+    }
+    if !missing_proj.is_empty() {
+        let normalized = G2Projective::normalize_batch(&missing_proj);
+        for (k, pt) in missing_keys.into_iter().zip(normalized) {
+            hm_cache.insert(k, Some(pt));
+        }
+    }
+
+    // Compute per-message weighted PK sums via MSM and batch-normalize them together.
+    let mut pk_sums_proj = Vec::with_capacity(by_msg.len());
+    let mut msg_hms = Vec::with_capacity(by_msg.len());
+    for (&key, (_, pks, ws)) in &by_msg {
+        let Some(&Some(hm_aff)) = hm_cache.get(&key) else {
             return false;
         };
-        let pk_aff = pk_sum.into_affine();
+        let pk_sum = if pks.len() >= 4 {
+            G1Projective::msm_unchecked(pks, ws)
+        } else {
+            let mut acc = G1Projective::zero();
+            for (pk, w) in pks.iter().zip(ws.iter()) {
+                acc += G1Projective::from(*pk) * w;
+            }
+            acc
+        };
+        pk_sums_proj.push(pk_sum);
+        msg_hms.push(hm_aff);
+    }
+
+    let pk_sums_aff = G1Projective::normalize_batch(&pk_sums_proj);
+    let mut g1s = Vec::with_capacity(pk_sums_aff.len() + 1);
+    let mut g2s = Vec::with_capacity(pk_sums_aff.len() + 1);
+    g1s.push(G1Affine::generator().neg());
+    g2s.push(agg_sig_proj.into_affine());
+    for (pk_aff, hm_aff) in pk_sums_aff.into_iter().zip(msg_hms) {
         if !pk_aff.is_zero() {
             g1s.push(pk_aff);
-            g2s.push(hm_proj.into_affine());
+            g2s.push(hm_aff);
         }
     }
 
     safe_multi_pairing(g1s, g2s)
 }
 
-fn bisect_first_invalid(slice: &[BatchEntry]) -> Option<usize> {
-    if slice.is_empty() || verify_batch_slice(slice) {
+fn bisect_first_invalid<'a>(
+    slice: &'a [BatchEntry],
+    hm_cache: &mut BTreeMap<(u8, &'a [u8]), Option<G2Affine>>,
+) -> Option<usize> {
+    if slice.is_empty() || verify_batch_slice(slice, hm_cache) {
         return None;
     }
     let mut lo = 0usize;
     let mut hi = slice.len();
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
-        if verify_batch_slice(&slice[lo..mid]) {
+        if verify_batch_slice(&slice[lo..mid], hm_cache) {
             lo = mid;
         } else {
             hi = mid;
@@ -766,29 +881,27 @@ fn lagrange_coefficients(ids: &[[u8; BLS_ID_SIZE]]) -> Result<Vec<Fr>, CryptoErr
         ));
     }
     let n = xs.len();
-    let mut nums = Vec::with_capacity(n);
-    let mut dens = Vec::with_capacity(n);
-    for (i, &xi) in xs.iter().enumerate() {
-        let mut num = Fr::one();
-        let mut den = Fr::one();
-        for (j, &xj) in xs.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            if xi == xj {
+    let mut total_prod = Fr::one();
+    let mut dens = vec![Fr::one(); n];
+    for i in 0..n {
+        let xi = xs[i];
+        total_prod *= xi;
+        for j in (i + 1)..n {
+            let diff = xs[j] - xi;
+            if diff.is_zero() {
                 return Err(CryptoError::InvalidBls("duplicate threshold member ID"));
             }
-            num *= xj;
-            den *= xj - xi;
+            dens[i] *= diff;
+            dens[j] *= -diff;
         }
-        nums.push(num);
-        dens.push(den);
+    }
+    for (den, &xi) in dens.iter_mut().zip(xs.iter()) {
+        *den *= xi;
     }
     batch_inversion(&mut dens);
-    Ok(nums
+    Ok(dens
         .into_iter()
-        .zip(dens)
-        .map(|(num, den_inv)| num * den_inv)
+        .map(|den_inv| total_prod * den_inv)
         .collect())
 }
 

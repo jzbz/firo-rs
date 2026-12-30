@@ -184,20 +184,27 @@ impl FinalCommitment {
     /// Verifies `members_sig` against the BLS public keys of all members whose bit
     /// is set in `self.signers` using Dash/Firo secure aggregation
     /// (`CBLSSignature::VerifySecureAggregated`).
+    ///
+    /// Permits partial-membership quorums (`member_pubkeys.len() <= self.signers.len()`)
+    /// matching Firo Core `CFinalCommitment::Verify`, provided no signer bit is set at or
+    /// beyond `member_pubkeys.len()`.
     pub fn verify_members_signature(
         &self,
         member_pubkeys: &[BlsPublicKey],
         scheme: BlsScheme,
     ) -> Result<bool, EvoError> {
-        if member_pubkeys.len() != self.signers.len() {
+        if member_pubkeys.len() > self.signers.len() {
             return Err(EvoError::InvalidLlmq(
-                "member_pubkeys length does not match signers bitset",
+                "member_pubkeys length exceeds signers bitset",
             ));
+        }
+        if self.signers.any_set_from(member_pubkeys.len()) {
+            return Ok(false);
         }
         let signing_pks: Vec<BlsPublicKey> = member_pubkeys
             .iter()
-            .zip(self.signers.0.iter())
-            .filter_map(|(&pk, &signed)| signed.then_some(pk))
+            .zip(self.signers.iter())
+            .filter_map(|(&pk, signed)| signed.then_some(pk))
             .collect();
         if signing_pks.is_empty() || signing_pks.iter().any(BlsPublicKey::is_identity) {
             return Ok(false);
@@ -208,8 +215,10 @@ impl FinalCommitment {
     }
 
     /// Performs full quorum commitment verification: checks version, known `llmq_type`,
-    /// quorum size, signer/valid-member `min_size` thresholds, non-null `quorum_vvec_hash`,
-    /// and both BLS signatures (`quorum_sig` and secure-aggregated `members_sig`).
+    /// quorum size (including partial-membership quorums `min_size <= len <= size`),
+    /// signer/valid-member `min_size` thresholds, zero bits beyond `member_pubkeys.len()`,
+    /// non-null `quorum_vvec_hash`, and both BLS signatures (`quorum_sig` and
+    /// secure-aggregated `members_sig`).
     pub fn verify(
         &self,
         member_pubkeys: &[BlsPublicKey],
@@ -226,9 +235,12 @@ impl FinalCommitment {
         else {
             return Ok(false);
         };
-        if member_pubkeys.len() != size
+        if member_pubkeys.len() < min_size
+            || member_pubkeys.len() > size
             || self.signers.len() != size
             || self.valid_members.len() != size
+            || self.signers.any_set_from(member_pubkeys.len())
+            || self.valid_members.any_set_from(member_pubkeys.len())
             || self.signers.count_ones() < min_size
             || self.valid_members.count_ones() < min_size
         {
@@ -239,8 +251,8 @@ impl FinalCommitment {
         let members_sig = BlsSignature::from_bytes(&self.members_sig, scheme)?;
         let signing_pks: Vec<BlsPublicKey> = member_pubkeys
             .iter()
-            .zip(self.signers.0.iter())
-            .filter_map(|(&pk, &signed)| signed.then_some(pk))
+            .zip(self.signers.iter())
+            .filter_map(|(&pk, signed)| signed.then_some(pk))
             .collect();
         if signing_pks.is_empty() || signing_pks.iter().any(BlsPublicKey::is_identity) {
             return Ok(false);

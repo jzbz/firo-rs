@@ -112,49 +112,125 @@ impl Decodable for ServiceAddr {
 
 /// Dynamic bitset matching Dash/Firo Core `DYNBITSET(std::vector<bool>)`:
 /// `CompactSize(num_bits)` followed by `ceil(num_bits / 8)` bytes with LSB-first bit order.
+///
+/// Internally stored as packed bytes (`ceil(bit_len / 8)`) so wire encoding and
+/// decoding require zero temporary buffers and avoid 8× `Vec<bool>` memory amplification.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct DynBitSet(pub Vec<bool>);
+pub struct DynBitSet {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
 
 impl DynBitSet {
     /// Creates a new bitset from a `Vec<bool>`.
-    #[inline]
-    pub const fn new(bits: Vec<bool>) -> Self {
-        Self(bits)
+    pub fn new(bits: Vec<bool>) -> Self {
+        let bit_len = bits.len();
+        let mut bytes = vec![0u8; bit_len.div_ceil(8)];
+        for (i, bit) in bits.into_iter().enumerate() {
+            if bit {
+                bytes[i / 8] |= 1u8 << (i % 8);
+            }
+        }
+        Self { bytes, bit_len }
+    }
+
+    /// Creates a zero-initialized bitset of `bit_len` bits.
+    pub fn zeros(bit_len: usize) -> Self {
+        Self {
+            bytes: vec![0u8; bit_len.div_ceil(8)],
+            bit_len,
+        }
     }
 
     /// Returns the number of bits in the bitset.
     #[inline]
-    pub fn len(&self) -> usize {
-        self.0.len()
+    pub const fn len(&self) -> usize {
+        self.bit_len
     }
 
     /// Returns `true` if the bitset has zero length.
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.bit_len == 0
+    }
+
+    /// Returns the value of the bit at `index`, or `false` if out of bounds.
+    #[inline]
+    pub fn get(&self, index: usize) -> bool {
+        if index >= self.bit_len {
+            return false;
+        }
+        (self.bytes[index / 8] >> (index % 8)) & 1 != 0
+    }
+
+    /// Sets the bit at `index` if `index < self.len()`.
+    #[inline]
+    pub fn set(&mut self, index: usize, value: bool) {
+        if index >= self.bit_len {
+            return;
+        }
+        if value {
+            self.bytes[index / 8] |= 1u8 << (index % 8);
+        } else {
+            self.bytes[index / 8] &= !(1u8 << (index % 8));
+        }
+    }
+
+    /// Iterates over all bits in LSB-first order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = bool> + '_ {
+        (0..self.bit_len).map(|i| (self.bytes[i / 8] >> (i % 8)) & 1 != 0)
+    }
+
+    /// Returns `true` if any bit in `start..self.len()` is set.
+    #[inline]
+    pub fn any_set_from(&self, start: usize) -> bool {
+        (start..self.bit_len).any(|i| self.get(i))
+    }
+
+    /// Expands the bitset into a `Vec<bool>`.
+    pub fn to_vec(&self) -> Vec<bool> {
+        self.iter().collect()
+    }
+
+    /// Returns the underlying packed LSB-first byte slice.
+    #[inline]
+    pub fn as_packed_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// Counts how many bits are set to `true`.
     #[inline]
     pub fn count_ones(&self) -> usize {
-        self.0.iter().filter(|&&b| b).count()
+        self.bytes.iter().map(|b| b.count_ones() as usize).sum()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for DynBitSet {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_vec().serialize(serializer)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for DynBitSet {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let bits = Vec::<bool>::deserialize(deserializer)?;
+        if bits.len() > MAX_DYNBITSET_BITS {
+            return Err(serde::de::Error::custom(
+                "DynBitSet exceeds MAX_DYNBITSET_BITS",
+            ));
+        }
+        Ok(Self::new(bits))
     }
 }
 
 impl Encodable for DynBitSet {
     fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
-        let bit_count = self.0.len();
-        let mut n = CompactSize(bit_count as u64).consensus_encode(writer)?;
-        let byte_len = bit_count.div_ceil(8);
-        let mut packed = vec![0u8; byte_len];
-        for (i, &bit) in self.0.iter().enumerate() {
-            if bit {
-                packed[i / 8] |= 1u8 << (i % 8);
-            }
-        }
-        writer.write_all(&packed)?;
-        n += byte_len;
+        let mut n = CompactSize(self.bit_len as u64).consensus_encode(writer)?;
+        writer.write_all(&self.bytes)?;
+        n += self.bytes.len();
         Ok(n)
     }
 }
@@ -165,27 +241,22 @@ impl Decodable for DynBitSet {
         if raw_bit_count > MAX_DYNBITSET_BITS as u64 {
             return Err(EncodeError::OversizedVector { len: raw_bit_count });
         }
-        let bit_count = raw_bit_count as usize;
-        let byte_len = bit_count.div_ceil(8);
-        let mut packed = vec![0u8; byte_len];
-        reader.read_exact(&mut packed)?;
+        let bit_len = raw_bit_count as usize;
+        let byte_len = bit_len.div_ceil(8);
+        let bytes = reader.read_vec(byte_len)?;
 
         // Reject non-zero trailing padding bits for canonical consensus decoding.
-        let rem = bit_count % 8;
+        let rem = bit_len % 8;
         if rem != 0 {
             let mask = !((1u8 << rem) - 1);
-            if (packed[byte_len - 1] & mask) != 0 {
+            if (bytes[byte_len - 1] & mask) != 0 {
                 return Err(EncodeError::InvalidData(
                     "non-zero padding bits in DYNBITSET",
                 ));
             }
         }
 
-        let mut bits = Vec::with_capacity(bit_count);
-        for i in 0..bit_count {
-            bits.push((packed[i / 8] >> (i % 8)) & 1 != 0);
-        }
-        Ok(Self(bits))
+        Ok(Self { bytes, bit_len })
     }
 }
 

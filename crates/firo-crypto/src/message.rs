@@ -37,17 +37,14 @@ pub fn sign_message(secret_key: &SecretKey, message: &[u8], compressed: bool) ->
 }
 
 /// Recovers the signing [`PublicKey`] from a 65-byte compact recoverable signature
-/// and `message`.
+/// and `message`, matching `CPubKey::RecoverCompact` in Firo Core (`src/pubkey.cpp:188`).
 pub fn recover_message_pubkey(
     message: &[u8],
     signature: &[u8; 65],
 ) -> Result<PublicKey, CryptoError> {
-    let header = signature[0];
-    if !(27..=34).contains(&header) {
-        return Err(CryptoError::InvalidSignature);
-    }
-    let compressed = header >= 31;
-    let recid = (header - 27) & 3;
+    let flags = signature[0].wrapping_sub(27);
+    let compressed = (flags & 4) != 0;
+    let recid = flags & 3;
     let compact: [u8; 64] = signature[1..65].try_into().unwrap();
     let sig = EcdsaSignature::from_compact(&compact)?;
     let digest = message_hash(message);
@@ -56,6 +53,11 @@ pub fn recover_message_pubkey(
 
 /// Verifies that `signature` is a valid Firo signed message produced by the key
 /// controlling `address`.
+///
+/// Note: In addition to standard P2PKH addresses (matching `firod`'s `verifymessage` RPC),
+/// this helper also verifies Firo Exchange addresses (`EXX`/`EXT`/`EXD`/`EXR`) using the
+/// same `"Zcoin Signed Message:\n"` digest as an extension for Firo wallets. Callers
+/// requiring strict `firod` `verifymessage` parity should reject `address.is_exchange()`.
 pub fn verify_message(
     address: &TransparentAddress,
     message: &[u8],

@@ -458,7 +458,9 @@ pub fn segwit_v0_sighash_precomputed(
 
     let txin = &tx.inputs[input_index];
     let mut engine = StackSha256d::new();
-    let _ = tx.packed_version().consensus_encode(&mut engine);
+    // Firo Core `SignatureHash` (`SIGVERSION_WITNESS_V0`, `src/script/interpreter.cpp:1219`)
+    // hashes unpacked `txTo.nVersion` (`int32_t`) without `nType << 16`.
+    let _ = i32::from(tx.version).consensus_encode(&mut engine);
     let _ = hash_prevouts.consensus_encode(&mut engine);
     let _ = hash_sequence.consensus_encode(&mut engine);
     let _ = txin.previous_output.consensus_encode(&mut engine);

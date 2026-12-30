@@ -47,6 +47,7 @@ impl SecretKey {
         PublicKey {
             key: *sk.verifying_key(),
             compressed: true,
+            hybrid_prefix: None,
         }
     }
 
@@ -56,6 +57,7 @@ impl SecretKey {
         PublicKey {
             key: *sk.verifying_key(),
             compressed,
+            hybrid_prefix: None,
         }
     }
 
@@ -168,19 +170,51 @@ impl Eq for SecretKey {}
 pub struct PublicKey {
     key: VerifyingKey,
     compressed: bool,
+    /// Preserves legacy SEC1 hybrid prefix (`0x06` / `0x07`) for exact `to_bytes` / `Hash160` parity.
+    hybrid_prefix: Option<u8>,
 }
 
 impl PublicKey {
-    /// Parses a SEC1 compressed (33-byte, `0x02`/`0x03`) or uncompressed (65-byte, `0x04`) public key.
+    /// Parses a SEC1 compressed (33-byte, `0x02`/`0x03`), uncompressed (65-byte, `0x04`),
+    /// or legacy hybrid (65-byte, `0x06`/`0x07`) public key, matching `secp256k1_ec_pubkey_parse`.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, CryptoError> {
-        let compressed = match bytes {
-            [0x02 | 0x03, ..] if bytes.len() == 33 => true,
-            [0x04, ..] if bytes.len() == 65 => false,
-            _ => return Err(CryptoError::InvalidPublicKey),
-        };
-        let key =
-            VerifyingKey::from_sec1_bytes(bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
-        Ok(Self { key, compressed })
+        match bytes {
+            [0x02 | 0x03, ..] if bytes.len() == 33 => {
+                let key = VerifyingKey::from_sec1_bytes(bytes)
+                    .map_err(|_| CryptoError::InvalidPublicKey)?;
+                Ok(Self {
+                    key,
+                    compressed: true,
+                    hybrid_prefix: None,
+                })
+            }
+            [0x04, ..] if bytes.len() == 65 => {
+                let key = VerifyingKey::from_sec1_bytes(bytes)
+                    .map_err(|_| CryptoError::InvalidPublicKey)?;
+                Ok(Self {
+                    key,
+                    compressed: false,
+                    hybrid_prefix: None,
+                })
+            }
+            [prefix @ (0x06 | 0x07), ..] if bytes.len() == 65 => {
+                let expected_y_odd = prefix & 1;
+                if (bytes[64] & 1) != expected_y_odd {
+                    return Err(CryptoError::InvalidPublicKey);
+                }
+                let mut uncompressed = [0u8; 65];
+                uncompressed[0] = 0x04;
+                uncompressed[1..].copy_from_slice(&bytes[1..]);
+                let key = VerifyingKey::from_sec1_bytes(&uncompressed)
+                    .map_err(|_| CryptoError::InvalidPublicKey)?;
+                Ok(Self {
+                    key,
+                    compressed: false,
+                    hybrid_prefix: Some(*prefix),
+                })
+            }
+            _ => Err(CryptoError::InvalidPublicKey),
+        }
     }
 
     /// Returns `true` if this key serializes in 33-byte compressed SEC1 format.
@@ -205,9 +239,15 @@ impl PublicKey {
         out
     }
 
-    /// Serializes according to [`Self::is_compressed`].
+    /// Serializes according to [`Self::is_compressed`] (preserving hybrid prefix `0x06`/`0x07` if parsed from one).
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.key.to_sec1_point(self.compressed).as_bytes().to_vec()
+        let mut bytes = self.key.to_sec1_point(self.compressed).as_bytes().to_vec();
+        if let Some(prefix) = self.hybrid_prefix
+            && !bytes.is_empty()
+        {
+            bytes[0] = prefix;
+        }
+        bytes
     }
 
     /// Computes `Hash160(pubkey)` over the key's canonical serialization.
@@ -215,7 +255,11 @@ impl PublicKey {
         if self.compressed {
             PubkeyHash::hash(&self.to_compressed_bytes())
         } else {
-            PubkeyHash::hash(&self.to_uncompressed_bytes())
+            let mut raw = self.to_uncompressed_bytes();
+            if let Some(prefix) = self.hybrid_prefix {
+                raw[0] = prefix;
+            }
+            PubkeyHash::hash(&raw)
         }
     }
 
@@ -229,8 +273,22 @@ impl PublicKey {
         TransparentAddress::exchange(self.pubkey_hash(), network)
     }
 
-    /// Verifies an ECDSA signature against a 32-byte pre-hashed digest.
+    /// Verifies an ECDSA signature against a 32-byte pre-hashed digest, normalizing
+    /// high-S signatures to low-S first to match Firo Core `CPubKey::Verify`.
     pub fn verify_digest(
+        &self,
+        digest: &[u8; 32],
+        sig: &EcdsaSignature,
+    ) -> Result<(), CryptoError> {
+        let normalized = sig.0.normalize_s();
+        self.key
+            .verify_prehash(digest, &normalized)
+            .map_err(|_| CryptoError::InvalidSignature)
+    }
+
+    /// Verifies a strictly low-S ECDSA signature against a 32-byte pre-hashed digest
+    /// (BIP62 `SCRIPT_VERIFY_LOW_S`).
+    pub fn verify_digest_low_s(
         &self,
         digest: &[u8; 32],
         sig: &EcdsaSignature,
@@ -248,9 +306,14 @@ impl PublicKey {
         compressed: bool,
     ) -> Result<Self, CryptoError> {
         let recid = RecoveryId::from_byte(recovery_id).ok_or(CryptoError::InvalidSignature)?;
-        let key = VerifyingKey::recover_from_prehash(digest, &sig.0, recid)
+        let normalized = sig.0.normalize_s();
+        let key = VerifyingKey::recover_from_prehash(digest, &normalized, recid)
             .map_err(|_| CryptoError::InvalidSignature)?;
-        Ok(Self { key, compressed })
+        Ok(Self {
+            key,
+            compressed,
+            hybrid_prefix: None,
+        })
     }
 
     #[inline]

@@ -282,12 +282,9 @@ impl ProUpRegTx {
             .as_slice()
             .try_into()
             .map_err(|_| EvoError::InvalidPayload("ProUpRegTx signature must be 65 bytes"))?;
-        let header = sig_bytes[0];
-        if !(27..=34).contains(&header) {
-            return Ok(false);
-        }
-        let compressed = header >= 31;
-        let recid = (header - 27) & 3;
+        let flags = sig_bytes[0].wrapping_sub(27);
+        let compressed = (flags & 4) != 0;
+        let recid = flags & 3;
         let compact: [u8; 64] = sig_bytes[1..65].try_into().unwrap();
         let sig = firo_crypto::EcdsaSignature::from_compact(&compact)?;
         let hash = self.payload_hash_without_sig();
@@ -468,22 +465,22 @@ impl Decodable for CbTx {
     }
 }
 
-/// Spork action kind (`CSporkAction::ActionType`).
+/// Spork action kind (`CSporkAction::ActionType` in Firo Core `src/evo/spork.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i16)]
 pub enum SporkActionType {
-    /// Disable a feature (`sporkDisable = 0`).
-    Disable = 0,
-    /// Re-enable a feature (`sporkEnable = 1`).
-    Enable = 1,
-    /// Limit a feature with a numeric parameter (`sporkLimit = 2`).
-    Limit = 2,
+    /// Disable a feature (`sporkDisable = 1`).
+    Disable = 1,
+    /// Re-enable a feature (`sporkEnable = 2`).
+    Enable = 2,
+    /// Limit a feature with a numeric parameter (`sporkLimit = 3`).
+    Limit = 3,
 }
 
 /// Single action within a Firo on-chain [`SporkTx`] (`CSporkAction`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SporkAction {
-    /// Action type (`0` disable, `1` enable, `2` limit).
+    /// Action type (`1` disable, `2` enable, `3` limit).
     pub action_type: SporkActionType,
     /// Feature name string.
     pub feature: String,
@@ -507,9 +504,9 @@ impl Decodable for SporkAction {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         let raw_type = i16::consensus_decode(reader)?;
         let action_type = match raw_type {
-            0 => SporkActionType::Disable,
-            1 => SporkActionType::Enable,
-            2 => SporkActionType::Limit,
+            1 => SporkActionType::Disable,
+            2 => SporkActionType::Enable,
+            3 => SporkActionType::Limit,
             _ => return Err(EncodeError::InvalidData("invalid SporkAction type")),
         };
         Ok(Self {
