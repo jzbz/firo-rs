@@ -2,18 +2,18 @@
 
 [![CI](https://github.com/jzbz/firo-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jzbz/firo-rs/actions/workflows/ci.yml)
 
-Pure-Rust library suite for the **Firo** cryptocurrency: consensus primitives,
+Pure-Rust library for the **Firo** cryptocurrency: consensus primitives,
 addresses (P2PKH, P2SH, Exchange, and Bech32m Spark), BIP32/39/44 HD keys,
 low-S ECDSA, Dash/Firo BLS12-381, FiroPoW verification, the **Spark** privacy
-protocol (`V1` & `V2`), air-gapped hardware-wallet interchange (`firo-airgap`),
+protocol (`V1` & `V2`), air-gapped hardware-wallet interchange (`airgap`),
 Evolution special transactions and LLMQ/ChainLock verification, P2P wire
 networking, a typed `firod` JSON-RPC client, and a unified transparent + Spark
 HD wallet.
 
 Built from scratch against [`firoorg/firo`](https://github.com/firoorg/firo)
-as the specification, with `#![forbid(unsafe_code)]` across every crate and
-`no_std + alloc` support across all core consensus, cryptography, PoW, Spark,
-air-gap, and Evolution crates. MIT licensed.
+as the specification, with `#![forbid(unsafe_code)]` across the entire crate
+and `no_std + alloc` support across all core consensus, cryptography, PoW,
+Spark, air-gap, and Evolution modules. MIT licensed.
 
 > **Not audited.** `firo-rs` has not undergone an independent security audit.
 > Wire formats and cryptographic primitives are pinned against `firoorg/firo`
@@ -21,21 +21,20 @@ air-gap, and Evolution crates. MIT licensed.
 > memory-handling bugs. Read [SECURITY.md](SECURITY.md) and test on
 > regtest/testnet before trusting it with mainnet funds.
 
-## Workspace Crates
+## Modules
 
-| Crate | `no_std` | Responsibility |
-| --- | :---: | --- |
-| [`firo-hashes`](crates/firo-hashes) | Yes | `Sha256`, `Sha256d`, `Hash160`, `Uint256`, and typed digests (`BlockHash`, `Txid`, `Wtxid`, `MerkleRoot`, `MixHash`, `PubkeyHash`, `ScriptHash`) with Firo Core reversed-hex formatting |
-| [`firo-primitives`](crates/firo-primitives) | Yes | Canonical `CompactSize` / `CDataStream` codec, Mainnet/Testnet/Devnet/Regtest `ChainParams`, `Amount`/`FeeRate`, `BlockHeader` (Legacy / MTP / ProgPoW), `Block`, v1/v2/v3 `Transaction` + `TxType`, `ScriptBuf` & Firo opcodes, transparent & Exchange addresses |
-| [`firo-crypto`](crates/firo-crypto) | Yes | secp256k1 keys & WIF, RFC 6979 low-S ECDSA, BIP32/39/44 (`136'`), `"Zcoin Signed Message:\n"`, legacy/v3/SegWit-v0 sighash, and Dash/Firo BLS12-381 (`Legacy` & IETF `Basic` with threshold Lagrange recovery) |
-| [`firo-pow`](crates/firo-pow) | Yes | FiroPoW (ProgPoW 0.9.4) Keccak-f[800], Ethash light-cache/dataset item generation, per-network epoch clamping, and header verifier |
-| [`firo-spark`](crates/firo-spark) | Yes | Pure-Rust `libspark`: 34-byte `SparkPoint` + Pippenger MSM, `SparkHash`/`SparkKdf`, `F4Grumble`, key-committing ChaCha20-Poly1305 AEAD, `SpendKey`/`FullViewKey`/`IncomingViewKey`, Bech32m `SparkAddress`, `OwnershipProof`, `Coin`, `MintTransaction`, Schnorr / Chaum (`V1` & `V2`) / Grootle / Bulletproofs+, `SpendTransaction` (`V1` & `V2`), and `SparkNameTxData` (`TRANSACTION_ALIAS`) |
-| [`firo-airgap`](crates/firo-airgap) | Yes | Air-gapped hardware-wallet interchange protocol: KeyOS `GetAppSeed` derivation, depth-4 watch-only `firoview1...` bundles, CBOR/UR 2.0 envelopes, trustless Transparent / Spark Mint / split Spark V2 Spend review & signing, and Transparent / Exchange / Spark message signing |
-| [`firo-evo`](crates/firo-evo) | Yes | DIP2/DIP3 special transactions (`ProRegTx`, `ProUpServTx`, `ProUpRegTx`, `ProUpRevTx`, `CbTx` v1/v2, `SporkTx`), `ServiceAddr` (`CService`) & canonical `DynBitSet`, Deterministic Masternode Lists (`SimplifiedMnList`, `MnListDiff`), LLMQ `FinalCommitment`, `ChainLockSig` (`CLSIG`), and `InstantSendLock` (`ISLOCK`) |
-| [`firo-p2p`](crates/firo-p2p) | `std` | 24-byte `CMessageHeader` wire framing, Firo protocol messages (`PROTOCOL_VERSION = 90031`, `mnauth` challenge, Dandelion++, `getmnlistd`/`mnlistdiff`, `qfcommit`, `clsig`, `islock`), and async `tokio` TCP `PeerConnection` |
-| [`firo-rpc`](crates/firo-rpc) | `std` | Async `firod` JSON-RPC client with HTTP Basic and `.cookie` authentication, request batching, raw block/tx decoding, and typed methods for blockchain, mining, Evo/LLMQ, Spark, and Spark Names |
-| [`firo-wallet`](crates/firo-wallet) | `std` | Unified BIP44 transparent + Spark HD keyring, `Wallet` & watch-only `ViewWallet`, pluggable `WalletStore` (`MemoryStore`, atomic `JsonFileStore`, & `EncryptedFileStore`), coin selection, transparent P2PKH / Spark Mint / Spark Spend (`V1` & `V2`) builders, block/tx scanner, and the Exchange-address guardrail |
-| [`firo`](crates/firo) | Optional | Top-level umbrella crate re-exporting every workspace crate behind Cargo feature flags |
+| Module | Feature | `no_std` | Responsibility |
+| --- | --- | :---: | --- |
+| [`firo_rs::hashes`](src/hashes) | *(always)* | Yes | `Sha256`, `Sha256d`, `Hash160`, `Uint256`, and typed digests (`BlockHash`, `Txid`, `Wtxid`, `MerkleRoot`, `MixHash`, `PubkeyHash`, `ScriptHash`) with Firo Core reversed-hex formatting |
+| [`firo_rs::primitives`](src/primitives) | *(always)* | Yes | Canonical `CompactSize` / `CDataStream` codec, Mainnet/Testnet/Devnet/Regtest `ChainParams`, `Amount`/`FeeRate`, `BlockHeader` (Legacy / MTP / ProgPoW), `Block`, v1/v2/v3 `Transaction` + `TxType`, `ScriptBuf` & Firo opcodes, transparent & Exchange addresses |
+| [`firo_rs::crypto`](src/crypto) | `crypto` (+ `bls`) | Yes | secp256k1 keys & WIF, RFC 6979 low-S ECDSA, BIP32/39/44 (`136'`), `"Zcoin Signed Message:\n"`, legacy/v3/SegWit-v0 sighash, and Dash/Firo BLS12-381 (`Legacy` & IETF `Basic` with threshold Lagrange recovery) |
+| [`firo_rs::pow`](src/pow) | `pow` | Yes | FiroPoW (ProgPoW 0.9.4) Keccak-f[800], Ethash light-cache/dataset item generation, per-network epoch clamping, and header verifier |
+| [`firo_rs::spark`](src/spark) | `spark` | Yes | Pure-Rust `libspark`: 34-byte `SparkPoint` + Pippenger MSM, `SparkHash`/`SparkKdf`, `F4Grumble`, key-committing ChaCha20-Poly1305 AEAD, `SpendKey`/`FullViewKey`/`IncomingViewKey`, Bech32m `SparkAddress`, `OwnershipProof`, `Coin`, `MintTransaction`, Schnorr / Chaum (`V1` & `V2`) / Grootle / Bulletproofs+, `SpendTransaction` (`V1` & `V2`), and `SparkNameTxData` (`TRANSACTION_ALIAS`) |
+| [`firo_rs::airgap`](src/airgap) | `airgap` (+ `ur`) | Yes | Air-gapped hardware-wallet interchange protocol: KeyOS `GetAppSeed` derivation, depth-4 watch-only `firoview1...` bundles, CBOR/UR 2.0 envelopes, trustless Transparent / Spark Mint / split Spark V2 Spend review & signing, and Transparent / Exchange / Spark message signing |
+| [`firo_rs::evo`](src/evo) | `evo` | Yes | DIP2/DIP3 special transactions (`ProRegTx`, `ProUpServTx`, `ProUpRegTx`, `ProUpRevTx`, `CbTx` v1/v2, `SporkTx`), `ServiceAddr` (`CService`) & canonical `DynBitSet`, Deterministic Masternode Lists (`SimplifiedMnList`, `MnListDiff`), LLMQ `FinalCommitment`, `ChainLockSig` (`CLSIG`), and `InstantSendLock` (`ISLOCK`) |
+| [`firo_rs::p2p`](src/p2p) | `p2p` | `std` | 24-byte `CMessageHeader` wire framing, Firo protocol messages (`PROTOCOL_VERSION = 90031`, `mnauth` challenge, Dandelion++, `getmnlistd`/`mnlistdiff`, `qfcommit`, `clsig`, `islock`), and async `tokio` TCP `PeerConnection` |
+| [`firo_rs::rpc`](src/rpc) | `rpc` (+ `rustls-tls`) | `std` | Async `firod` JSON-RPC client with HTTP Basic and `.cookie` authentication, request batching, raw block/tx decoding, and typed methods for blockchain, mining, Evo/LLMQ, Spark, and Spark Names |
+| [`firo_rs::wallet`](src/wallet) | `wallet` | `std` | Unified BIP44 transparent + Spark HD keyring, `Wallet` & watch-only `ViewWallet`, pluggable `WalletStore` (`MemoryStore`, atomic `JsonFileStore`, & `EncryptedFileStore`), coin selection, transparent P2PKH / Spark Mint / Spark Spend (`V1` & `V2`) builders, block/tx scanner, and the Exchange-address guardrail |
 
 ## Scope & Design
 
@@ -43,13 +42,13 @@ Low-level elliptic-curve arithmetic, standard hashes, symmetric ciphers, and
 BIP39/Bech32/Base58 codecs are delegated to audited or widely deployed Rust
 crates ([`k256`], [`ark-bls12-381`], [`sha2`], [`sha3`], [`ripemd`],
 [`hmac`], [`aes`], [`chacha20poly1305`], [`bip39`], [`bech32`], [`bs58`]);
-this workspace owns the Firo-specific protocol logic, zero-knowledge proofs
+this crate owns the Firo-specific protocol logic, zero-knowledge proofs
 over `k256`, FiroPoW, Dash/Firo BLS mapping, Evolution consensus types, P2P,
-RPC, and wallet orchestration.
+RPC, air-gap signing, and wallet orchestration.
 
 **Out of scope:** Legacy privacy proof systems (Zerocoin, Sigma, Lelantus) are
 not implemented for proving or verification. Their script opcodes and `TxType`
-discriminants (`0..=11`) are preserved in `firo-primitives` so historical
+discriminants (`0..=11`) are preserved in `firo_rs::primitives` so historical
 blocks and transactions parse cleanly.
 
 [`k256`]: https://crates.io/crates/k256
@@ -136,20 +135,38 @@ Both schemes are implemented in pure Rust over `ark-bls12-381` in
 
 ## Usage
 
-Add the umbrella crate with only the feature flags you need:
+Add `firo-rs` with only the feature flags you need:
 
 ```toml
 [dependencies]
-firo = { version = "0.1", features = ["full"] }
+firo-rs = { version = "0.1", features = ["full"] }
 ```
 
-Or depend directly on individual sub-crates (for example `firo-primitives` and
-`firo-spark` with `default-features = false` in a `no_std` target).
+For bare-metal / embedded `no_std` targets (e.g. hardware signers without
+BLS12-381 or `std`):
+
+```toml
+[dependencies]
+firo-rs = { version = "0.1", default-features = false, features = ["airgap"] }
+```
+
+Every published version is cut from a signed tag, and the `.crate` records the
+commit it was packaged from in `.cargo_vcs_info.json`. The tag's GitHub release
+carries a `SHA256SUMS` covering the published `.crate`, signed with PGP key
+`252B 901C 8885 3CF9 F939  2559 2497 38C8 641C 3359`, so the bytes crates.io
+serves can be checked against that key rather than only the registry's word.
+
+To depend on the signed tag directly instead:
+
+```toml
+[dependencies]
+firo-rs = { git = "https://github.com/jzbz/firo-rs", tag = "v0.1.0", features = ["full"] }
+```
 
 ### Addresses & Scripts
 
 ```rust
-use firo::{Network, TransparentAddress};
+use firo_rs::{Network, TransparentAddress};
 
 let addr = TransparentAddress::parse_for_network(
     "aFrAVZFr8pva5mG8XKaUH8EXcFVVNxLiuB",
@@ -167,10 +184,10 @@ known.
 ### Unified HD Wallet (Transparent + Spark V2)
 
 ```rust
-use firo::crypto::mnemonic::Mnemonic;
-use firo::spark::SpendTransactionVersion;
-use firo::wallet::{SparkRecipient, TransparentRecipient, Wallet};
-use firo::{Amount, FeeRate, Network};
+use firo_rs::crypto::mnemonic::Mnemonic;
+use firo_rs::spark::SpendTransactionVersion;
+use firo_rs::wallet::{SparkRecipient, TransparentRecipient, Wallet};
+use firo_rs::{Amount, FeeRate, Network};
 
 let mnemonic = Mnemonic::parse("abandon abandon ... about")?;
 let mut wallet = Wallet::from_mnemonic_in_memory(&mnemonic, "", Network::Mainnet)?;
@@ -206,17 +223,17 @@ let (spend_tx, _spend_proof) = wallet.create_spark_spend_tx(
 ```
 
 A complete, self-contained demo is bundled in
-[crates/firo/examples/wallet_spark_flow.rs](crates/firo/examples/wallet_spark_flow.rs):
+[examples/wallet_spark_flow.rs](examples/wallet_spark_flow.rs):
 
 ```bash
-cargo run -p firo --features wallet --example wallet_spark_flow --release
+cargo run --features wallet --example wallet_spark_flow --release
 ```
 
 ### FiroPoW Header Verification
 
 ```rust
-use firo::pow::{EpochContext, PowError, clamped_epoch_number, verify_header};
-use firo::{BlockHeader, HeaderPow, Network};
+use firo_rs::pow::{EpochContext, PowError, clamped_epoch_number, verify_header};
+use firo_rs::{BlockHeader, HeaderPow, Network};
 
 fn check_progpow_header(header: &BlockHeader, network: Network) -> Result<(), PowError> {
     let HeaderPow::ProgPow { height, .. } = header.pow else {
@@ -232,15 +249,15 @@ fn check_progpow_header(header: &BlockHeader, network: Network) -> Result<(), Po
 ### Evolution / ChainLock Verification
 
 ```rust
-use firo::crypto::bls::{BlsPublicKey, BlsScheme};
-use firo::evo::{ChainLockSig, LlmqType};
-use firo::BlockHash;
+use firo_rs::crypto::bls::{BlsPublicKey, BlsScheme};
+use firo_rs::evo::{ChainLockSig, LlmqType};
+use firo_rs::BlockHash;
 
 fn verify_clsig(
     clsig: &ChainLockSig,
     quorum_hash: &BlockHash,
     quorum_pubkey: &BlsPublicKey,
-) -> Result<bool, firo::evo::EvoError> {
+) -> Result<bool, firo_rs::evo::EvoError> {
     clsig.verify(LlmqType::Llmq400_60, quorum_hash, quorum_pubkey, BlsScheme::Legacy)
 }
 ```
@@ -248,9 +265,9 @@ fn verify_clsig(
 ### P2P & `firod` JSON-RPC Clients
 
 ```rust
-use firo::p2p::{PeerConfig, PeerConnection};
-use firo::rpc::{FiroRpcClient, RpcAuth};
-use firo::Network;
+use firo_rs::p2p::{PeerConfig, PeerConnection};
+use firo_rs::rpc::{FiroRpcClient, RpcAuth};
+use firo_rs::Network;
 
 async fn query_node() -> Result<(), Box<dyn std::error::Error>> {
     // Async P2P handshake + ping
@@ -270,30 +287,29 @@ async fn query_node() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Feature Flags (`firo` umbrella crate)
+## Feature Flags
 
 | Feature | Default | Effect |
 | --- | :---: | --- |
 | `std` | yes | Enables `std` across dependencies and `std::error::Error` impls |
-| `crypto` | yes | Re-exports `firo-crypto` as `firo::crypto` |
-| `pow` | yes | Re-exports `firo-pow` as `firo::pow` |
-| `spark` | yes | Re-exports `firo-spark` as `firo::spark` |
-| `airgap` | no | Enables `crypto`, `spark`, and re-exports `firo-airgap` as `firo::airgap` |
-| `evo` | yes | Re-exports `firo-evo` as `firo::evo` |
-| `p2p` | no | Enables `std` and re-exports `firo-p2p` as `firo::p2p` |
-| `rpc` | no | Enables `std` and re-exports `firo-rpc` as `firo::rpc` |
-| `wallet` | no | Enables `std`, `crypto`, `spark`, and re-exports `firo-wallet` as `firo::wallet` |
-| `serde` | no | Enables `serde` serialization across core (`firo-hashes`/`firo-primitives`), `firo-evo`, and `firo-p2p` types |
-| `parallel` | no | Enables `rayon` multi-core Spark coin scanning and batch mint verification |
+| `crypto` | yes | Enables `firo_rs::crypto` (secp256k1 ECDSA, WIF, BIP32/39/44, messages, sighash) |
+| `bls` | yes | Enables `firo_rs::crypto::bls` (Dash/Firo BLS12-381 via `ark-bls12-381`) |
+| `pow` | yes | Enables `firo_rs::pow` (FiroPoW / ProgPoW 0.9.4) |
+| `spark` | yes | Enables `firo_rs::spark` (pure-Rust Spark `V1`/`V2` and Spark Names) |
+| `airgap` | no | Enables `crypto`, `spark`, `serde`, and `firo_rs::airgap` (`no_std` hardware-signer protocol, without BLS12-381) |
+| `ur` | no | Enables `std`, `airgap`, `firo_rs::airgap::ur` (UR 2.0 QR framing), and `.firoacct` JSON serialization |
+| `evo` | yes | Enables `crypto`, `bls`, and `firo_rs::evo` (DIP2/DIP3, DML, LLMQ, ChainLocks, InstantSend) |
+| `p2p` | no | Enables `std`, `evo`, and `firo_rs::p2p` |
+| `rpc` | no | Enables `std`, `serde`, and HTTP `firo_rs::rpc` (`firod` JSON-RPC client) |
+| `rustls-tls` | no | Enables `rpc` with `rustls` HTTPS support (zero OpenSSL dependency) |
+| `wallet` | no | Enables `std`, `crypto`, `spark`, `serde`, and `firo_rs::wallet` |
+| `serde` | no | Enables `serde` serialization across `hashes`, `primitives`, `crypto`, `evo`, and `p2p` types |
+| `parallel` | no | Enables `rayon` multi-core Spark coin scanning, Grootle MSMs, and batch verification |
 | `full` | no | Enables all features above |
 
-With `default-features = false`, `firo`, `firo-hashes`, `firo-primitives`,
-`firo-crypto`, `firo-pow`, `firo-spark`, `firo-airgap`, and `firo-evo` compile
-as `#![no_std]` requiring only `alloc`.
-
-In `firo-rpc`, `rustls-tls` is enabled by default for HTTPS endpoints without
-system OpenSSL dependencies; disabling default features builds an HTTP-only
-client.
+With `default-features = false`, `firo-rs` compiles as `#![no_std]` requiring
+only `alloc` across `hashes`, `primitives`, `crypto`, `bls`, `pow`, `spark`,
+`airgap`, `evo`, and `serde`.
 
 ## Correctness & Verification Status
 
@@ -301,7 +317,7 @@ Every consensus parser, hash, and proof system was written directly against
 `firoorg/firo` and pinned by unit, vector, adversarial, and real-mainnet
 integration tests:
 
-- **Real mainnet on-chain fixtures** ([mainnet_onchain.rs](crates/firo/tests/mainnet_onchain.rs)):
+- **Real mainnet on-chain fixtures** ([mainnet_onchain.rs](tests/mainnet_onchain.rs)):
   - Mainnet Legacy block `1` and stripped MTP block `120,000`: byte-exact
     decode, header hash, merkle root, and re-serialization.
   - Mainnet FiroPoW block `1,426,174`: real mainnet FiroPoW proof-of-work
@@ -335,7 +351,7 @@ integration tests:
   boundary tests, TCP loopback P2P handshake + Evo message exchange, and local
   mock HTTP JSON-RPC single/batch/`.cookie`/raw-block tests.
 
-- **Live `firod -regtest` interoperability** ([regtest_interop.rs](crates/firo/tests/regtest_interop.rs)):
+- **Live `firod -regtest` interoperability** ([regtest_interop.rs](tests/regtest_interop.rs)):
   - Verified against official `firod v0.14.18.2` in `-regtest -mobile=1 -txindex=1`:
     live `.cookie` JSON-RPC (`getblockchaininfo`, `getblock`, `generatetoaddress`,
     `sendrawtransaction`, `getsparklatestcoinid`, `getsparkanonymityset`,
@@ -346,13 +362,13 @@ integration tests:
     `ChaumProofV2` + Schnorr + 64-bit Bulletproofs+), chained spend-of-a-spend
     (`OP_SPARKSMINT` recovery & re-spend), Exchange-address guardrail, and live
     `invalidateblock` reorg rollback (`Wallet::revert_to_height`).
-- **Opt-in live Mainnet P2P smoke test** ([mainnet_p2p_smoke.rs](crates/firo/tests/mainnet_p2p_smoke.rs)):
+- **Opt-in live Mainnet P2P smoke test** ([mainnet_p2p_smoke.rs](tests/mainnet_p2p_smoke.rs)):
   - Exercises DNS seed resolution, outbound `version`/`verack`/`sendaddrv2`
     handshake, `getaddr`, `getheaders` (2,000 headers from genesis), `getdata`
     across Legacy/MTP/FiroPoW blocks, DIP4 `getmnlistd`/`mnlistdiff` verified
     against `CbTx.merkle_root_mn_list`, and BIP35 `mempool` streaming against
     live mainnet peers.
-- **Property-based fuzz/round-trip tests** ([proptests.rs](crates/firo/tests/proptests.rs)):
+- **Property-based fuzz/round-trip tests** ([proptests.rs](tests/proptests.rs)):
   - `proptest` panic-freedom suites over arbitrary byte slices and strings for
     every consensus, address, Spark, air-gap, Evolution, and P2P decoder, plus
     round-trip properties for `CompactSize`, `Amount`, `FeeRate`,
@@ -394,16 +410,16 @@ Requires Rust 1.89+ (edition 2024). See [CHANGELOG.md](CHANGELOG.md) for
 release notes.
 
 ```bash
-cargo test --workspace --release --all-features
-cargo check -p firo-hashes -p firo-primitives -p firo-crypto -p firo-pow -p firo-spark -p firo-airgap -p firo-evo -p firo --no-default-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo test --release --all-features
+cargo check --no-default-features --features crypto,bls,pow,spark,airgap,evo
+cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
 # Optional: live firod -regtest two-way interoperability suite
-FIROD_BIN=/path/to/firod cargo test -p firo --features full --test regtest_interop --release -- --ignored --nocapture
+FIROD_BIN=/path/to/firod cargo test --features full --test regtest_interop --release -- --ignored --nocapture
 
 # Criterion benchmarks (FiroPoW header verification & deployed Spark V2 proving/verification)
-cargo bench -p firo --features full --bench spark_and_pow
+cargo bench --features full --bench spark_and_pow
 ```
 
 ## License

@@ -776,9 +776,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -886,167 +886,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
-name = "firo"
-version = "0.1.0"
-dependencies = [
- "base64",
- "criterion",
- "firo-airgap",
- "firo-crypto",
- "firo-evo",
- "firo-hashes",
- "firo-p2p",
- "firo-pow",
- "firo-primitives",
- "firo-rpc",
- "firo-spark",
- "firo-wallet",
- "getrandom 0.4.4",
- "proptest",
- "rand_core 0.10.1",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "firo-airgap"
-version = "0.1.0"
-dependencies = [
- "base64",
- "bech32",
- "firo-crypto",
- "firo-hashes",
- "firo-primitives",
- "firo-spark",
- "foundation-ur",
- "getrandom 0.4.4",
- "hmac",
- "minicbor",
- "rand_core 0.10.1",
- "serde",
- "serde_json",
- "sha2",
- "sha3",
- "zeroize",
-]
-
-[[package]]
-name = "firo-crypto"
-version = "0.1.0"
-dependencies = [
- "ark-bls12-381",
- "ark-ec",
- "ark-ff",
- "bip39",
- "firo-hashes",
- "firo-primitives",
- "hmac",
- "k256",
- "serde",
- "sha2",
- "zeroize",
-]
-
-[[package]]
-name = "firo-evo"
-version = "0.1.0"
-dependencies = [
- "firo-crypto",
- "firo-hashes",
- "firo-primitives",
- "serde",
-]
-
-[[package]]
-name = "firo-hashes"
-version = "0.1.0"
-dependencies = [
- "ripemd",
- "serde",
- "sha2",
-]
-
-[[package]]
-name = "firo-p2p"
-version = "0.1.0"
-dependencies = [
- "firo-crypto",
- "firo-evo",
- "firo-hashes",
- "firo-primitives",
- "getrandom 0.4.4",
- "serde",
- "sha3",
- "tokio",
-]
-
-[[package]]
-name = "firo-pow"
-version = "0.1.0"
-dependencies = [
- "firo-hashes",
- "firo-primitives",
- "keccak",
- "sha3",
-]
-
-[[package]]
-name = "firo-primitives"
-version = "0.1.0"
-dependencies = [
- "bs58",
- "firo-hashes",
- "serde",
- "zeroize",
-]
-
-[[package]]
-name = "firo-rpc"
-version = "0.1.0"
-dependencies = [
- "base64",
- "firo-hashes",
- "firo-primitives",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "zeroize",
-]
-
-[[package]]
-name = "firo-spark"
+name = "firo-rs"
 version = "0.1.0"
 dependencies = [
  "aes",
- "bech32",
- "chacha20poly1305",
- "firo-hashes",
- "firo-primitives",
- "getrandom 0.4.4",
- "k256",
- "rand_core 0.10.1",
- "rayon",
- "sha2",
- "zeroize",
-]
-
-[[package]]
-name = "firo-wallet"
-version = "0.1.0"
-dependencies = [
+ "ark-bls12-381",
+ "ark-ec",
+ "ark-ff",
  "base64",
+ "bech32",
+ "bip39",
+ "bs58",
  "chacha20poly1305",
- "firo-crypto",
- "firo-hashes",
- "firo-primitives",
- "firo-spark",
+ "criterion",
+ "foundation-ur",
  "getrandom 0.4.4",
  "hmac",
+ "k256",
+ "keccak",
+ "minicbor",
+ "proptest",
  "rand_core 0.10.1",
+ "rayon",
+ "reqwest",
+ "ripemd",
  "serde",
  "serde_json",
  "sha2",
+ "sha3",
+ "tokio",
  "zeroize",
 ]
 

@@ -59,4 +59,4 @@ jobs:
           echo "FIROD_BIN=$FIROD_BIN" >> "$GITHUB_ENV"
           "$FIROD_BIN" --version | head -n 2
       - name: Run live firod -regtest interoperability test
-        run: cargo test --locked -p firo --features full --test regtest_interop --release -- --ignored --nocapture
+        run: cargo test --locked --features full --test regtest_interop --release -- --ignored --nocapture

@@ -90,19 +90,19 @@ written to be constant-time.
 
 ### Exchange-address guardrail
 
-`firo-wallet` and `firo-airgap` refuse to build or sign a Spark Mint or Spark
-Spend with any transparent output targeting an Exchange address
+`firo_rs::wallet` and `firo_rs::airgap` refuse to build or sign a Spark Mint or
+Spark Spend with any transparent output targeting an Exchange address
 (`EXX`/`EXT`/`EXD`/`EXR` or any `OP_EXCHANGEADDR`-prefixed script), returning
 `WalletError::ExchangeAddressForbidden` / `AirgapError::ExchangeAddressForbidden`.
-Callers constructing raw `SpendTransaction` payloads directly via `firo-spark`
-bypass these layers and must enforce this rule themselves.
+Callers constructing raw `SpendTransaction` payloads directly via
+`firo_rs::spark` bypass these layers and must enforce this rule themselves.
 
 ### Live `firod` interoperability
 
-The opt-in integration suites `crates/firo/tests/regtest_interop.rs` and
-`crates/firo/tests/mainnet_p2p_smoke.rs` verify live P2P handshake/`getheaders`/
+The opt-in integration suites `tests/regtest_interop.rs` and
+`tests/mainnet_p2p_smoke.rs` verify live P2P handshake/`getheaders`/
 block downloads/DIP4 `mnlistdiff`, `.cookie` JSON-RPC, and `firod` mempool/block
-acceptance of `firo-wallet`-constructed transparent P2PKH, Spark Mint, and
+acceptance of `firo_rs::wallet`-constructed transparent P2PKH, Spark Mint, and
 deployed-size Spark V2 Spend transactions against `firod v0.14.18.2`. Live
 mainnet broadcasts and live LLMQ `clsig`/`islock` signature verification against
 a running masternode network have not yet been exercised.
