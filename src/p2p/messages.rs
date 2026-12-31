@@ -37,7 +37,7 @@ pub const DMN_PROTO_VERSION: i32 = 90_030;
 /// Protocol version introducing LLMQ messages (`LLMQS_PROTO_VERSION`).
 pub const LLMQS_PROTO_VERSION: i32 = 90_030;
 
-/// Default user-agent string advertised by `firo-p2p`.
+/// Default user-agent string advertised by [`crate::p2p`].
 pub const DEFAULT_USER_AGENT: &str = "/firo-rs:0.1.0/";
 
 /// Maximum number of entries allowed in a single `inv` / `getdata` / `notfound` message.

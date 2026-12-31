@@ -88,7 +88,7 @@ match `src/crypto/progpow.cpp` on Mainnet, Testnet, Devnet, and Regtest.
 
 Firo transparent-only Exchange addresses use a 3-byte Base58Check version
 prefix and prepend `OP_EXCHANGEADDR` (`0xe0`) ahead of standard P2PKH (26
-bytes total). `firo-wallet` enforces a hard guardrail refusing to construct a
+bytes total). `firo_rs::wallet` enforces a hard guardrail refusing to construct a
 Spark spend that pays any transparent output to an Exchange address
 (`WalletError::ExchangeAddressForbidden`).
 
@@ -106,7 +106,7 @@ They differ in both wire layout and hash-to-curve:
 | Message input | 32-byte hash (note: `uint256` hex in Dash vectors is reversed) | Arbitrary bytes |
 
 Both schemes are implemented in pure Rust over `ark-bls12-381` in
-`firo-crypto::bls`.
+`firo_rs::crypto::bls`.
 
 ### Spark Wire & Derivation Specifics
 
@@ -126,7 +126,7 @@ Both schemes are implemented in pure Rust over `ark-bls12-381` in
 - **Two `serial_context` formats**: `OP_SPARKMINT` coins bind to the
   concatenation of serialized unsigned `TxIn`s (empty `script_sig`, no leading
   `CompactSize`); `OP_SPARKSMINT` coins in a spend bind to
-  `encode_vec(&spend.tags)`. Both are computed automatically by `firo-wallet`.
+  `encode_vec(&spend.tags)`. Both are computed automatically by `firo_rs::wallet`.
 - **Spark V2 (`TRANSACTION_SPARK_V2 = 11`)**: Uses fixed-length wire vectors
   without inner `CompactSize` prefixes and binds componentwise `ChaumProofV2`
   to serialized output coins, fee, transparent value, and extension commitment.
@@ -356,7 +356,7 @@ integration tests:
     live `.cookie` JSON-RPC (`getblockchaininfo`, `getblock`, `generatetoaddress`,
     `sendrawtransaction`, `getsparklatestcoinid`, `getsparkanonymityset`,
     `invalidateblock`, `reconsiderblock`), live P2P `version`/`verack` handshake,
-    `ping`/`pong`, and `getheaders` (705 headers), plus `firo-wallet`-built
+    `ping`/`pong`, and `getheaders` (705 headers), plus `firo_rs::wallet`-built
     transparent P2PKH, `OP_SPARKMINT`, single-input and multi-input (`w >= 2`)
     deployed-size `TRANSACTION_SPARK_V2` spends (`n=8, m=5` Grootle +
     `ChaumProofV2` + Schnorr + 64-bit Bulletproofs+), chained spend-of-a-spend
@@ -391,11 +391,11 @@ model, and known limits. Highlights:
   nonces with low-S normalization.
 - **Bounded deserialization**: `CompactSize` rejects non-minimal encodings,
   consensus vector decoding enforces a 32 MiB allocation ceiling before
-  allocating, and `firo-p2p` validates magic, ASCII command framing, payload
+  allocating, and `firo_rs::p2p` validates magic, ASCII command framing, payload
   size (32 MiB cap), and `SHA256d` checksums before decoding.
-- **Exchange-address guardrail**: `firo-wallet` refuses to build a Spark spend
+- **Exchange-address guardrail**: `firo_rs::wallet` refuses to build a Spark spend
   with any transparent output targeting an Exchange address.
-- **Memory safety**: `#![forbid(unsafe_code)]` is enabled workspace-wide.
+- **Memory safety**: `#![forbid(unsafe_code)]` is enabled crate-wide.
 - **Release overflow checks**: Cargo ignores `[profile]` in library crates;
   consuming wallet binaries should enable overflow checks in release builds:
 

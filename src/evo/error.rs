@@ -1,4 +1,4 @@
-//! Error types for `firo-evo`.
+//! Error types for [`crate::evo`].
 
 use core::fmt;
 

@@ -6,7 +6,7 @@
 //! and `signmessagewithsparkaddress` / `verifymessagewithsparkaddress` using
 //! `OwnershipProof`), `firo-purse`, and Firo Embers. Exchange-address (`EXX`/`EXT`)
 //! signing uses the same `"Zcoin Signed Message:\n"` digest and 65-byte compact
-//! recoverable ECDSA format as a `firo-rs` / `firo-airgap` extension (`firod`'s
+//! recoverable ECDSA format as a `firo-rs` air-gap extension (`firod`'s
 //! `verifymessage` RPC accepts standard P2PKH addresses only).
 
 use alloc::format;

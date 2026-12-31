@@ -1,10 +1,10 @@
-//! Error types for `firo-crypto`.
+//! Error types for [`crate::crypto`].
 
 use core::fmt;
 
 use crate::primitives::AddressError;
 
-/// Unified error type for cryptographic operations in `firo-crypto`.
+/// Unified error type for cryptographic operations in [`crate::crypto`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CryptoError {

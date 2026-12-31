@@ -274,7 +274,7 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 /// Decodes an even-length ASCII hex string into raw bytes.
 pub fn decode_hex(s: &str) -> Result<Vec<u8>, AirgapError> {
     let trimmed = s.trim();
-    if trimmed.len() % 2 != 0 {
+    if !trimmed.len().is_multiple_of(2) {
         return Err(AirgapError::Decode("hex string has odd length".to_string()));
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);

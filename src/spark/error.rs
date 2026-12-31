@@ -1,4 +1,4 @@
-//! Error types for `firo-spark`.
+//! Error types for [`crate::spark`].
 
 use core::fmt;
 

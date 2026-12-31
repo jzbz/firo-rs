@@ -55,7 +55,7 @@ This shrinks the exposure window; it does not close it:
 - Values copied by-value before dropping, temporary stack frames inside hash /
   KDF / elliptic-curve crates, and caller-held serialized strings (such as WIF
   or `xprv`) remain the caller's responsibility.
-- `JsonFileStore` in `firo-wallet` writes plaintext JSON for convenience in
+- `JsonFileStore` in `firo_rs::wallet` writes plaintext JSON for convenience in
   testing/debugging. For production disk storage, use `EncryptedFileStore`
   (PBKDF2-HMAC-SHA512 + ChaCha20-Poly1305 AEAD with authenticated header and
   atomic persistence) or a custom encrypted `WalletStore`.
@@ -71,7 +71,7 @@ This shrinks the exposure window; it does not close it:
 
 Low-level secp256k1 and BLS12-381 arithmetic is delegated to `k256` and
 `ark-bls12-381`, which document their own side-channel properties. Firo-specific
-glue across this workspace — including Base58Check (`bs58`), Bech32m (`bech32`),
+glue across this crate — including Base58Check (`bs58`), Bech32m (`bech32`),
 consensus serialization, Spark proof orchestration (Pippenger MSM bucket
 indexing, Grootle/Bulletproofs+ loops), and wallet coin selection — is **not**
 written to be constant-time.
@@ -82,7 +82,7 @@ written to be constant-time.
   of quadratic Base58 decoding and wipes its intermediate buffer on every exit.
 - `CompactSize` rejects non-minimal encodings; consensus vector decoding caps
   allocations at 32 MiB (`MAX_VEC_SIZE`), and trailing bytes are rejected.
-- `firo-p2p` validates 4-byte network magic, null-padded ASCII command framing,
+- `firo_rs::p2p` validates 4-byte network magic, null-padded ASCII command framing,
   payload length (32 MiB cap matching Firo Core), and 4-byte `SHA256d` checksums
   before decoding message payloads.
 - Constrained or embedded devices should enforce tighter application-level size
