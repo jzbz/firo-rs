@@ -183,6 +183,18 @@ impl Network {
             Self::Regtest => 2_700,
         }
     }
+
+    /// Consensus Stage-3 Community Fund P2PKH address receiving Spark Name V2.1 registration
+    /// and renewal fees (`stage3CommunityFundAddress` in `src/chainparams.cpp`).
+    #[inline]
+    pub const fn community_fund_address(self) -> &'static str {
+        match self {
+            Self::Mainnet => "aFA2TbqG9cnhhzX5Yny2pBJRK5EaEqLCH7",
+            Self::Testnet => "TCkC4uoErEyCB4MK3d6ouyJELoXnuyqe9L",
+            Self::Devnet => "TgoL9nh8vDTz7UB5WkBbknBksBdUaD9qbT",
+            Self::Regtest => "TJmPzeJF4DECrBwUftc265U7rTPxKmpa4F",
+        }
+    }
 }
 
 impl fmt::Display for Network {

@@ -67,7 +67,10 @@ pub use schnorr::{Schnorr, SchnorrProof};
 pub use spark_name::{
     MAX_ADDITIONAL_INFO_LEN, MAX_SPARK_NAME_ADDRESS_LEN, MAX_SPARK_NAME_LEN,
     MAX_SPARK_NAME_PROOF_LEN, MAX_SPARK_NAME_VALIDITY_BLOCKS,
-    MAX_SPARK_NAME_VALIDITY_BLOCKS_PRE_V21, SparkNameOperation, SparkNameTxData,
+    MAX_SPARK_NAME_VALIDITY_BLOCKS_PRE_V21, SPARK_NAME_BLOCKS_PER_YEAR,
+    STANDARD_SPARK_NAMES_FEE_FIRO, SparkNameOperation, SparkNameTxData, is_spark_name_valid,
+    spark_name_commitment, spark_name_fee_sat, spark_name_ownership_message,
+    spark_name_transfer_inputs_hash, spark_name_transfer_message,
 };
 pub use spend::{
     CoverSetData, InputCoinData, MAX_SPARK_V2_OUTPUTS, MAX_V1_SPEND_INPUTS, OutputCoinData,

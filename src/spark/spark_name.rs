@@ -7,20 +7,30 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::hashes::Uint256;
-use crate::primitives::Network;
+use crate::hashes::{Sha256d, Uint256};
+use crate::primitives::{COIN, Network};
 use crate::primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_bytes_bounded, encode_bytes, serialize,
 };
 
 use crate::spark::error::SparkError;
 use crate::spark::keys::{OwnershipProof, SparkAddress};
+use crate::spark::scalar::SparkScalar;
 
 /// Maximum Spark Name length in characters (`1..=20`, ASCII alphanumeric, `'-'`, or `'.'`).
 pub const MAX_SPARK_NAME_LEN: usize = 20;
 
 /// Maximum `additional_info` length in bytes (`1024`).
 pub const MAX_ADDITIONAL_INFO_LEN: usize = 1024;
+
+/// Nominal blocks per year used by Spark Names (`365 * 24 * 24 = 210_240`).
+pub const SPARK_NAME_BLOCKS_PER_YEAR: u32 = 365 * 24 * 24;
+
+/// Standard annual Spark Names registration/renewal fee in whole FIRO indexed by name length
+/// `0..=20` (`standardSparkNamesFee` in `src/chainparams.cpp`).
+pub const STANDARD_SPARK_NAMES_FEE_FIRO: [u64; 21] = [
+    0, 1000, 100, 10, 10, 10, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];
 
 /// Maximum Spark Name validity duration in blocks before Spark Names v2.1 (`10` years = `2_102_400`).
 pub const MAX_SPARK_NAME_VALIDITY_BLOCKS_PRE_V21: u32 = 2_102_400;
@@ -302,6 +312,96 @@ fn decode_canonical_ownership_proof(raw: &[u8]) -> Result<OwnershipProof, SparkE
         return Err(SparkError::InvalidProof("non-canonical ownership proof"));
     }
     Ok(proof)
+}
+
+/// Validates Spark Name syntax (`CSparkNameManager::IsSparkNameValid`):
+/// `1..=20` ASCII bytes in `[0-9A-Za-z.-]`.
+pub fn is_spark_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SPARK_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
+/// Computes the mandatory Spark Name registration/renewal fee in satoshis for `name_len`
+/// (`1..=20`) and `validity_blocks` (`1..=MAX_SPARK_NAME_VALIDITY_BLOCKS`).
+pub fn spark_name_fee_sat(name_len: usize, validity_blocks: u32) -> Result<u64, SparkError> {
+    if name_len == 0
+        || name_len > MAX_SPARK_NAME_LEN
+        || validity_blocks == 0
+        || validity_blocks > MAX_SPARK_NAME_VALIDITY_BLOCKS
+    {
+        return Err(SparkError::InvalidSparkName(
+            "invalid Spark Name length or validity duration",
+        ));
+    }
+    let years = u64::from(validity_blocks).div_ceil(u64::from(SPARK_NAME_BLOCKS_PER_YEAR));
+    let annual_firo = STANDARD_SPARK_NAMES_FEE_FIRO[name_len];
+    annual_firo
+        .checked_mul(COIN)
+        .and_then(|v| v.checked_mul(years))
+        .ok_or(SparkError::InvalidSparkName("Spark Name fee overflow"))
+}
+
+/// Computes `CSparkNameManager::GetSparkNameCommitment` (`src/sparkname.cpp`):
+/// `SHA256d(CompactSize(24) || "FiroSparkNameExtensionV1" || ser(committed))`,
+/// where both ownership proof vectors are cleared.
+pub fn spark_name_commitment(data: &SparkNameTxData) -> Uint256 {
+    let mut committed = data.clone();
+    committed.address_ownership_proof.clear();
+    committed.transfer_ownership_proof.clear();
+
+    let mut buf = Vec::with_capacity(256);
+    let _ = encode_bytes(b"FiroSparkNameExtensionV1", &mut buf);
+    let _ = committed.consensus_encode(&mut buf);
+    Uint256::from_bytes(*Sha256d::hash(&buf).as_bytes())
+}
+
+/// Computes `CSparkNameManager::GetSparkNameOwnershipMessage` (`src/sparkname.cpp`):
+/// - V1 (`is_v2_spend == false`): `Scalar::SetHex(digest.ToString())` (reversed display bytes `< N`).
+/// - V2 (`is_v2_spend == true`): `memberFromSeed(SHA256d(CompactSize(27) || "SparkNameOwnershipMessageV2" || digest))`.
+pub fn spark_name_ownership_message(
+    digest: &Uint256,
+    is_v2_spend: bool,
+) -> Result<SparkScalar, SparkError> {
+    if !is_v2_spend {
+        let mut be = *digest.as_bytes();
+        be.reverse();
+        return SparkScalar::from_bytes(&be);
+    }
+    let mut buf = Vec::with_capacity(1 + 27 + 32);
+    let _ = encode_bytes(b"SparkNameOwnershipMessageV2", &mut buf);
+    buf.extend_from_slice(digest.as_bytes());
+    let seed = Sha256d::hash(&buf);
+    SparkScalar::member_from_seed(seed.as_bytes())
+}
+
+/// Computes the Spark Name transfer ownership proof message (`src/sparkname.cpp`):
+/// `Scalar::SetHex(SHA256d("SparkNameTransferProof\0" || ser(old_addr) || ser(new_addr) || SHA256d(ser(cleared))).ToString())`.
+pub fn spark_name_transfer_message(data: &SparkNameTxData) -> Result<SparkScalar, SparkError> {
+    let mut cleared = data.clone();
+    cleared.address_ownership_proof.clear();
+    cleared.transfer_ownership_proof.clear();
+
+    let mut cleared_bytes = Vec::with_capacity(256);
+    let _ = cleared.consensus_encode(&mut cleared_bytes);
+    let data_hash = Sha256d::hash(&cleared_bytes);
+
+    let mut buf = Vec::with_capacity(23 + 320 + 32);
+    buf.extend_from_slice(b"SparkNameTransferProof\0");
+    let _ = data.old_spark_address.consensus_encode(&mut buf);
+    let _ = data.spark_address.consensus_encode(&mut buf);
+    buf.extend_from_slice(data_hash.as_bytes());
+    let mut be = *Sha256d::hash(&buf).as_bytes();
+    be.reverse();
+    SparkScalar::from_bytes(&be)
+}
+
+/// Computes the V2.1 transfer `inputsHash = SHA256d(u64_le(existing_expiration_height))`.
+pub fn spark_name_transfer_inputs_hash(existing_expiration_height: u32) -> Uint256 {
+    let le = u64::from(existing_expiration_height).to_le_bytes();
+    Uint256::from_bytes(*Sha256d::hash(&le).as_bytes())
 }
 
 impl Encodable for SparkNameTxData {

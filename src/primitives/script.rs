@@ -5,6 +5,7 @@
 //! `OP_SPARKMINT (0xd1)`, `OP_SPARKSMINT (0xd2)`, `OP_SPARKSPEND (0xd3)`,
 //! `OP_SPARKNAMEID (0xe1)`, and legacy privacy opcodes (`0xc1..=0xc9`).
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -285,6 +286,22 @@ impl ScriptBuf {
         Self(alloc::vec![Opcode::OP_SPARKSPEND.to_u8()])
     }
 
+    /// Builds a Spark Name V2.1 fee locking script (`GetScriptForSparkNameFee`):
+    /// `P2PKH(pubkey_hash) || OP_SPARKNAMEID <spark_name> OP_DROP <spark_address> OP_DROP`.
+    pub fn new_spark_name_fee(
+        pubkey_hash: &PubkeyHash,
+        spark_name: &str,
+        spark_address: &str,
+    ) -> Self {
+        let mut s = Self::new_p2pkh(pubkey_hash);
+        s.push_opcode(Opcode::OP_SPARKNAMEID);
+        s.push_slice(spark_name.as_bytes());
+        s.push_opcode(Opcode::OP_DROP);
+        s.push_slice(spark_address.as_bytes());
+        s.push_opcode(Opcode::OP_DROP);
+        s
+    }
+
     /// Appends a single opcode byte.
     #[inline]
     pub fn push_opcode(&mut self, op: Opcode) {
@@ -423,6 +440,20 @@ impl ScriptBuf {
         self.0.first() == Some(&Opcode::OP_SPARKSPEND.to_u8())
     }
 
+    /// Returns `true` if the script is a Spark Name V2.1 fee script (`CScript::IsSparkNameFee`).
+    pub fn is_spark_name_fee(&self) -> bool {
+        parse_spark_name_fee_parts(&self.0).is_some()
+    }
+
+    /// Extracts `(pubkey_hash, spark_name, spark_address)` from a Spark Name V2.1 fee script
+    /// (`P2PKH(pkh) || OP_SPARKNAMEID <name> OP_DROP <spark_address> OP_DROP`).
+    pub fn extract_spark_name_fee(&self) -> Option<(PubkeyHash, String, String)> {
+        let (pkh, name_bytes, addr_bytes) = parse_spark_name_fee_parts(&self.0)?;
+        let name = String::from_utf8(name_bytes.to_vec()).ok()?;
+        let addr = String::from_utf8(addr_bytes.to_vec()).ok()?;
+        Some((pkh, name, addr))
+    }
+
     /// Returns `true` if the script begins with a legacy Firo privacy spend/remint
     /// opcode (`OP_ZEROCOINSPEND`, `OP_SIGMASPEND`, `OP_ZEROCOINTOSIGMAREMINT`,
     /// `OP_LELANTUSJOINSPLIT`, or `OP_LELANTUSJOINSPLITPAYLOAD`).
@@ -484,6 +515,65 @@ impl Decodable for ScriptBuf {
     }
 }
 
+fn read_script_push<'a>(script: &'a [u8], pc: &mut usize) -> Option<&'a [u8]> {
+    let op = *script.get(*pc)?;
+    *pc += 1;
+    let len = if (1..Opcode::OP_PUSHDATA1.to_u8()).contains(&op) {
+        usize::from(op)
+    } else if op == Opcode::OP_PUSHDATA1.to_u8() {
+        let l = usize::from(*script.get(*pc)?);
+        *pc += 1;
+        l
+    } else if op == Opcode::OP_PUSHDATA2.to_u8() {
+        let lo = *script.get(*pc)?;
+        let hi = *script.get(*pc + 1)?;
+        *pc += 2;
+        usize::from(u16::from_le_bytes([lo, hi]))
+    } else if op == Opcode::OP_PUSHDATA4.to_u8() {
+        let b: [u8; 4] = script.get(*pc..*pc + 4)?.try_into().ok()?;
+        *pc += 4;
+        usize::try_from(u32::from_le_bytes(b)).ok()?
+    } else {
+        return None;
+    };
+    let end = pc.checked_add(len)?;
+    let slice = script.get(*pc..end)?;
+    *pc = end;
+    Some(slice)
+}
+
+fn parse_spark_name_fee_parts(script: &[u8]) -> Option<(PubkeyHash, &[u8], &[u8])> {
+    if script.len() < 30 {
+        return None;
+    }
+    if !(script[0] == Opcode::OP_DUP.to_u8()
+        && script[1] == Opcode::OP_HASH160.to_u8()
+        && script[2] == 20
+        && script[23] == Opcode::OP_EQUALVERIFY.to_u8()
+        && script[24] == Opcode::OP_CHECKSIG.to_u8()
+        && script[25] == Opcode::OP_SPARKNAMEID.to_u8())
+    {
+        return None;
+    }
+    let mut pc = 26usize;
+    let name_bytes = read_script_push(script, &mut pc)?;
+    if name_bytes.is_empty() || script.get(pc) != Some(&Opcode::OP_DROP.to_u8()) {
+        return None;
+    }
+    pc += 1;
+    let addr_bytes = read_script_push(script, &mut pc)?;
+    if addr_bytes.is_empty() || script.get(pc) != Some(&Opcode::OP_DROP.to_u8()) {
+        return None;
+    }
+    pc += 1;
+    if pc != script.len() {
+        return None;
+    }
+    let mut pkh = [0u8; 20];
+    pkh.copy_from_slice(&script[3..23]);
+    Some((PubkeyHash::from_bytes(pkh), name_bytes, addr_bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +605,13 @@ mod tests {
         let sm = ScriptBuf::new_spark_mint(&[1, 2, 3]);
         assert!(sm.is_spark_mint());
         assert_eq!(sm.as_bytes(), &[0xd1, 1, 2, 3]);
+
+        let long_addr = alloc::format!("sm1{}", "q".repeat(142));
+        let sn_fee = ScriptBuf::new_spark_name_fee(&pkh, "alice-1.firo", &long_addr);
+        assert!(sn_fee.is_spark_name_fee());
+        assert_eq!(
+            sn_fee.extract_spark_name_fee(),
+            Some((pkh, String::from("alice-1.firo"), long_addr))
+        );
     }
 }

@@ -434,6 +434,7 @@ fn split_spark_v2_spend_end_to_end_and_exchange_guardrail() {
         balance_proof_bytes: serialize(&unsigned.balance_proof),
         range_proof_bytes: serialize(&unsigned.range_proof),
         extension_commitment: [0u8; 32],
+        spark_name: None,
     };
 
     // CBOR roundtrip + hardware trustless review using Params::minimal().
@@ -893,4 +894,526 @@ fn security_hardening_regression_checks() {
         review_sign_request(&bad_mint_ex, &view, &params),
         Err(AirgapError::ExchangeAddressForbidden(_))
     ));
+}
+
+#[test]
+fn split_spark_name_v21_register_and_transfer_end_to_end() {
+    use firo_rs::primitives::encoding::Encodable;
+    use firo_rs::primitives::{TransparentAddress, TransparentAddressKind};
+    use firo_rs::spark::{
+        Coin, CoinType, OwnershipProof, SPARK_NAME_BLOCKS_PER_YEAR, SparkNameOperation,
+        SparkNameTxData, SparkScalar, spark_name_commitment, spark_name_fee_sat,
+        spark_name_ownership_message, spark_name_transfer_inputs_hash, spark_name_transfer_message,
+    };
+
+    let companion_params = firo_rs::spark::PreparedParams::default_cached().params().clone();
+    let hw_params = Params::minimal();
+    let mut rng = UnwrapErr(SysRng);
+
+    let app_seed = derive_passport_app_seed(&[0x77; 32]);
+    let master = master_xprv_from_app_seed(&app_seed, "", Network::Mainnet).unwrap();
+    let alice_keys = FiroAccountKeys::derive(&master, 0).unwrap();
+    let alice_view = alice_keys.to_account_view(&hw_params).unwrap();
+    let alice_fvk = alice_keys.spark_full_view_key(&companion_params);
+    let alice_ivk = alice_fvk.incoming_view_key();
+
+    // Mint an owned Spark coin worth 5.0 FIRO + a decoy coin.
+    let alice_recv = alice_view.derive_spark_address(1, &companion_params);
+    let spent_coin = Coin::new(
+        &companion_params,
+        CoinType::Mint,
+        SparkScalar::random(&mut rng),
+        &alice_recv,
+        500_000_000,
+        "fund",
+        b"sn-ctx".to_vec(),
+    )
+    .unwrap();
+    let decoy_coin = Coin::new(
+        &companion_params,
+        CoinType::Mint,
+        SparkScalar::random(&mut rng),
+        &alice_view.derive_spark_address(2, &companion_params),
+        100_000_000,
+        "",
+        b"sn-decoy".to_vec(),
+    )
+    .unwrap();
+    let mut cover_sets = BTreeMap::new();
+    cover_sets.insert(1u64, vec![spent_coin.clone(), decoy_coin]);
+    let set_hash = [0x33u8; 32];
+    let block_hash = [0x44u8; 32];
+    let mut block_hashes = BTreeMap::new();
+    block_hashes.insert(1u64, Uint256::from_bytes(block_hash));
+
+    let id = spent_coin.identify(&companion_params, &alice_ivk).unwrap();
+    let rec = spent_coin
+        .recover(&companion_params, &alice_fvk, &id)
+        .unwrap();
+
+    let comm_fund = TransparentAddress::parse_for_network(
+        Network::Mainnet.community_fund_address(),
+        Network::Mainnet,
+    )
+    .unwrap();
+    let TransparentAddressKind::P2pkh(comm_pkh) = comm_fund.kind() else {
+        panic!("expected P2PKH community fund");
+    };
+
+    // ---------------- 1. REGISTER @firo-hw (1 year = 1 FIRO fee) ----------------
+    let name = "firo-hw".to_string();
+    let target_div = 5u64;
+    let validity_blocks = SPARK_NAME_BLOCKS_PER_YEAR;
+    let name_fee_sat = spark_name_fee_sat(name.len(), validity_blocks).unwrap();
+    assert_eq!(name_fee_sat, 100_000_000);
+    let target_addr = alice_view.derive_spark_address(target_div, &hw_params);
+    let target_addr_str = target_addr.encode(Network::Mainnet);
+    let info = "https://firo.org".to_string();
+
+    let reg_data = SparkNameTxData {
+        version: SparkNameTxData::CURRENT_VERSION,
+        inputs_hash: Uint256::ZERO,
+        name: name.clone(),
+        spark_address: target_addr_str.clone(),
+        address_ownership_proof: Vec::new(),
+        validity_blocks,
+        additional_info: info.as_bytes().to_vec(),
+        hash_failsafe: 0,
+        operation: SparkNameOperation::Register,
+        old_spark_address: String::new(),
+        transfer_ownership_proof: Vec::new(),
+    };
+    let reg_comm = spark_name_commitment(&reg_data);
+    let fee_script = ScriptBuf::new_spark_name_fee(&comm_pkh, &name, &target_addr_str);
+
+    let spend_fee_sat = 50_000u64;
+    let change_sat = 500_000_000 - name_fee_sat - spend_fee_sat;
+    let change_addr = alice_view.derive_spark_address(SPARK_CHANGE_DIVERSIFIER, &companion_params);
+
+    let pre_tx = Transaction {
+        version: 3,
+        tx_type: TxType::SparkV2,
+        inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new_spark_spend())],
+        outputs: vec![TxOut::new(Amount::from_sat(name_fee_sat), fee_script.clone())],
+        lock_time: 0,
+        extra_payload: Vec::new(),
+    };
+    let tx_sig_hash = *pre_tx.txid().as_bytes();
+    let mut rep = Vec::with_capacity(64);
+    rep.extend_from_slice(&set_hash);
+    rep.extend_from_slice(&tx_sig_hash);
+    let mut cover_set_data = BTreeMap::new();
+    cover_set_data.insert(
+        1u64,
+        CoverSetData {
+            cover_set_size: 2,
+            cover_set_representation: rep,
+        },
+    );
+
+    let unsigned = SpendTransaction::prepare_unsigned_v2(
+        &companion_params,
+        &alice_fvk,
+        &[InputCoinData {
+            s: rec.s,
+            v: id.v,
+            k: id.k,
+            tag: rec.tag,
+            cover_set_id: 1,
+            index: 0,
+        }],
+        &cover_set_data,
+        &cover_sets,
+        spend_fee_sat,
+        name_fee_sat,
+        &[OutputCoinData {
+            address: change_addr,
+            v: change_sat,
+            memo: String::new(),
+        }],
+        reg_comm,
+        block_hashes.clone(),
+        &mut rng,
+    )
+    .unwrap();
+
+    let reg_req = SparkSpendSignRequest {
+        version: TX_FORMAT_VERSION,
+        network: network_to_wire_id(Network::Mainnet),
+        account: 0,
+        account_fp: Some(alice_view.account_fp),
+        lock_time: 0,
+        fee_sat: spend_fee_sat,
+        inputs: vec![SparkSpendInputMeta {
+            cover_set_id: 1,
+            coin_bytes: serialize(&spent_coin),
+            serial_context: b"sn-ctx".to_vec(),
+        }],
+        cover_set_anchors: vec![CoverSetAnchor {
+            cover_set_id: 1,
+            set_hash,
+            block_hash,
+        }],
+        transparent_outputs: vec![SparkTransparentOutputMeta {
+            value_sat: name_fee_sat,
+            script_pubkey: fee_script.as_bytes().to_vec(),
+            is_own_transparent: false,
+            branch: None,
+            index: None,
+        }],
+        spark_outputs: vec![SparkSpendOutputMeta {
+            spark_address: change_addr.encode(Network::Mainnet),
+            value_sat: change_sat,
+            memo: String::new(),
+            nonce_k: unsigned.output_nonces[0].to_bytes(),
+            is_change: true,
+            change_diversifier: Some(SPARK_CHANGE_DIVERSIFIER),
+        }],
+        grootle_proofs_bytes: unsigned.grootle_proofs.iter().map(serialize).collect(),
+        balance_proof_bytes: serialize(&unsigned.balance_proof),
+        range_proof_bytes: serialize(&unsigned.range_proof),
+        extension_commitment: reg_comm.to_bytes(),
+        spark_name: Some(SparkNameRequestMeta {
+            operation: SparkNameAction::Register,
+            name: name.clone(),
+            validity_blocks,
+            target_diversifier: target_div,
+            additional_info: info.clone(),
+            old_diversifier: None,
+            existing_expiration_height: None,
+            is_renewal: false,
+        }),
+    };
+
+    // CBOR roundtrip + trustless hardware review & sign with Params::minimal().
+    let req_bytes = encode_sign_request(&FiroSignRequest::SparkSpendV2(reg_req.clone())).unwrap();
+    let decoded_req = decode_sign_request(&req_bytes).unwrap();
+    let verified = review_sign_request_verified(decoded_req, &alice_view, &hw_params).unwrap();
+    assert_eq!(verified.summary().tx_kind, TxKindDisplay::SparkName);
+    let sn_rev = verified.summary().spark_name.as_ref().unwrap();
+    assert_eq!(sn_rev.name, name);
+    assert_eq!(sn_rev.name_fee_sat, name_fee_sat);
+    assert_eq!(sn_rev.validity_years(), 1);
+    assert_eq!(sn_rev.target_address, target_addr_str);
+
+    let signed = sign_verified_request(&verified, &alice_keys, &hw_params, &mut rng).unwrap();
+    let signed_bytes = encode_signed_tx(&signed).unwrap();
+    let FiroSignedTx::SparkSpendSignature(sig) = decode_signed_tx(&signed_bytes).unwrap() else {
+        panic!("expected SparkSpendSignature");
+    };
+    assert!(sig.spark_name_transfer_proof.is_none());
+    let own_proof_bytes = sig.spark_name_ownership_proof.as_ref().unwrap();
+    assert_eq!(own_proof_bytes.len(), 130);
+
+    // Companion assembles SpendTransaction + SparkNameTxData and verifies BOTH ChaumV2 AND OwnershipProof!
+    let mut cur = sig.chaum_proof_v2_bytes.as_slice();
+    let chaum_proof = ChaumProofV2::consensus_decode(&mut cur).unwrap();
+    assert_eq!(cur, b"");
+    let final_spend = unsigned.finish(chaum_proof, &companion_params).unwrap();
+    assert!(
+        final_spend
+            .verify(&companion_params, &cover_sets, false, &mut rng)
+            .unwrap()
+    );
+
+    let mut assembled_for_hash = pre_tx;
+    final_spend
+        .encode_payload(&mut assembled_for_hash.extra_payload)
+        .unwrap();
+    for coin in &final_spend.out_coins {
+        assembled_for_hash.outputs.push(TxOut::new(
+            Amount::ZERO,
+            ScriptBuf::new_spark_smint(&serialize(coin)),
+        ));
+    }
+    reg_data
+        .consensus_encode(&mut assembled_for_hash.extra_payload)
+        .unwrap();
+    let tx_digest = Uint256::from_bytes(*assembled_for_hash.txid().as_bytes());
+    let m_own = spark_name_ownership_message(&tx_digest, true).unwrap();
+    let own_proof: OwnershipProof = firo_rs::primitives::deserialize(own_proof_bytes).unwrap();
+    assert!(
+        target_addr
+            .verify_ownership(&companion_params, m_own, &own_proof)
+            .unwrap()
+    );
+
+    // Tamper checks: redirected Community Fund pkh, underpaid fee, or bad commitment MUST be rejected!
+    let mut bad_fund = reg_req.clone();
+    let (_, attacker_addr) = alice_view.derive_transparent_pubkey(0, 0).unwrap();
+    let TransparentAddressKind::P2pkh(att_pkh) = attacker_addr.kind() else {
+        panic!("p2pkh");
+    };
+    bad_fund.transparent_outputs[0].script_pubkey =
+        ScriptBuf::new_spark_name_fee(&att_pkh, &name, &target_addr_str).into_bytes();
+    assert!(matches!(
+        review_sign_request(&FiroSignRequest::SparkSpendV2(bad_fund), &alice_view, &hw_params),
+        Err(AirgapError::ScriptMismatch(_))
+    ));
+
+    let mut bad_fee = reg_req.clone();
+    bad_fee.transparent_outputs[0].value_sat -= 1;
+    assert!(
+        review_sign_request(&FiroSignRequest::SparkSpendV2(bad_fee), &alice_view, &hw_params)
+            .is_err()
+    );
+
+    let mut bad_comm = reg_req;
+    bad_comm.extension_commitment[0] ^= 0xff;
+    assert!(
+        review_sign_request(&FiroSignRequest::SparkSpendV2(bad_comm), &alice_view, &hw_params)
+            .is_err()
+    );
+
+    // ---------------- 2. TRANSFER @firo-hw (div 5 -> div 6) ----------------
+    let new_div = 6u64;
+    let new_addr = alice_view.derive_spark_address(new_div, &hw_params);
+    let new_addr_str = new_addr.encode(Network::Mainnet);
+    let existing_exp = 1_600_000u32;
+    let xfer_data = SparkNameTxData {
+        version: SparkNameTxData::CURRENT_VERSION,
+        inputs_hash: spark_name_transfer_inputs_hash(existing_exp),
+        name: name.clone(),
+        spark_address: new_addr_str.clone(),
+        address_ownership_proof: Vec::new(),
+        validity_blocks,
+        additional_info: info.as_bytes().to_vec(),
+        hash_failsafe: 0,
+        operation: SparkNameOperation::Transfer,
+        old_spark_address: target_addr_str,
+        transfer_ownership_proof: Vec::new(),
+    };
+    let xfer_comm = spark_name_commitment(&xfer_data);
+    let xfer_fee_script = ScriptBuf::new_spark_name_fee(&comm_pkh, &name, &new_addr_str);
+    let xfer_pre_tx = Transaction {
+        version: 3,
+        tx_type: TxType::SparkV2,
+        inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new_spark_spend())],
+        outputs: vec![TxOut::new(
+            Amount::from_sat(name_fee_sat),
+            xfer_fee_script.clone(),
+        )],
+        lock_time: 0,
+        extra_payload: Vec::new(),
+    };
+    let xfer_tx_sig_hash = *xfer_pre_tx.txid().as_bytes();
+    let mut xfer_rep = Vec::with_capacity(64);
+    xfer_rep.extend_from_slice(&set_hash);
+    xfer_rep.extend_from_slice(&xfer_tx_sig_hash);
+    let mut xfer_cs_data = BTreeMap::new();
+    xfer_cs_data.insert(
+        1u64,
+        CoverSetData {
+            cover_set_size: 2,
+            cover_set_representation: xfer_rep,
+        },
+    );
+    let xfer_unsigned = SpendTransaction::prepare_unsigned_v2(
+        &companion_params,
+        &alice_fvk,
+        &[InputCoinData {
+            s: rec.s,
+            v: id.v,
+            k: id.k,
+            tag: rec.tag,
+            cover_set_id: 1,
+            index: 0,
+        }],
+        &xfer_cs_data,
+        &cover_sets,
+        spend_fee_sat,
+        name_fee_sat,
+        &[OutputCoinData {
+            address: change_addr,
+            v: change_sat,
+            memo: String::new(),
+        }],
+        xfer_comm,
+        block_hashes,
+        &mut rng,
+    )
+    .unwrap();
+
+    let xfer_req = SparkSpendSignRequest {
+        version: TX_FORMAT_VERSION,
+        network: network_to_wire_id(Network::Mainnet),
+        account: 0,
+        account_fp: Some(alice_view.account_fp),
+        lock_time: 0,
+        fee_sat: spend_fee_sat,
+        inputs: vec![SparkSpendInputMeta {
+            cover_set_id: 1,
+            coin_bytes: serialize(&spent_coin),
+            serial_context: b"sn-ctx".to_vec(),
+        }],
+        cover_set_anchors: vec![CoverSetAnchor {
+            cover_set_id: 1,
+            set_hash,
+            block_hash,
+        }],
+        transparent_outputs: vec![SparkTransparentOutputMeta {
+            value_sat: name_fee_sat,
+            script_pubkey: xfer_fee_script.as_bytes().to_vec(),
+            is_own_transparent: false,
+            branch: None,
+            index: None,
+        }],
+        spark_outputs: vec![SparkSpendOutputMeta {
+            spark_address: change_addr.encode(Network::Mainnet),
+            value_sat: change_sat,
+            memo: String::new(),
+            nonce_k: xfer_unsigned.output_nonces[0].to_bytes(),
+            is_change: true,
+            change_diversifier: Some(SPARK_CHANGE_DIVERSIFIER),
+        }],
+        grootle_proofs_bytes: xfer_unsigned.grootle_proofs.iter().map(serialize).collect(),
+        balance_proof_bytes: serialize(&xfer_unsigned.balance_proof),
+        range_proof_bytes: serialize(&xfer_unsigned.range_proof),
+        extension_commitment: xfer_comm.to_bytes(),
+        spark_name: Some(SparkNameRequestMeta {
+            operation: SparkNameAction::Transfer,
+            name,
+            validity_blocks,
+            target_diversifier: new_div,
+            additional_info: info,
+            old_diversifier: Some(target_div),
+            existing_expiration_height: Some(existing_exp),
+            is_renewal: false,
+        }),
+    };
+
+    let xfer_verified = review_sign_request_verified(
+        decode_sign_request(
+            &encode_sign_request(&FiroSignRequest::SparkSpendV2(xfer_req)).unwrap(),
+        )
+        .unwrap(),
+        &alice_view,
+        &hw_params,
+    )
+    .unwrap();
+    let xfer_signed =
+        sign_verified_request(&xfer_verified, &alice_keys, &hw_params, &mut rng).unwrap();
+    let FiroSignedTx::SparkSpendSignature(xsig) =
+        decode_signed_tx(&encode_signed_tx(&xfer_signed).unwrap()).unwrap()
+    else {
+        panic!("expected SparkSpendSignature");
+    };
+    let xfer_proof_bytes = xsig.spark_name_transfer_proof.as_ref().unwrap();
+    let new_own_proof_bytes = xsig.spark_name_ownership_proof.as_ref().unwrap();
+    assert_eq!(xfer_proof_bytes.len(), 130);
+    assert_eq!(new_own_proof_bytes.len(), 130);
+
+    // Verify transfer_ownership_proof against old owner address.
+    let m_xfer = spark_name_transfer_message(&xfer_data).unwrap();
+    let xfer_proof: OwnershipProof = firo_rs::primitives::deserialize(xfer_proof_bytes).unwrap();
+    assert!(
+        target_addr
+            .verify_ownership(&companion_params, m_xfer, &xfer_proof)
+            .unwrap()
+    );
+
+    // Verify new owner's address_ownership_proof against txid with transfer_ownership_proof populated!
+    let mut cur = xsig.chaum_proof_v2_bytes.as_slice();
+    let xchaum = ChaumProofV2::consensus_decode(&mut cur).unwrap();
+    let xfinal_spend = xfer_unsigned.finish(xchaum, &companion_params).unwrap();
+    assert!(
+        xfinal_spend
+            .verify(&companion_params, &cover_sets, false, &mut rng)
+            .unwrap()
+    );
+
+    let mut xtx = xfer_pre_tx;
+    xfinal_spend.encode_payload(&mut xtx.extra_payload).unwrap();
+    for coin in &xfinal_spend.out_coins {
+        xtx.outputs.push(TxOut::new(
+            Amount::ZERO,
+            ScriptBuf::new_spark_smint(&serialize(coin)),
+        ));
+    }
+    let mut xfer_data_with_old_proof = xfer_data;
+    xfer_data_with_old_proof.transfer_ownership_proof = xfer_proof_bytes.clone();
+    xfer_data_with_old_proof
+        .consensus_encode(&mut xtx.extra_payload)
+        .unwrap();
+    let xdigest = Uint256::from_bytes(*xtx.txid().as_bytes());
+    let xm_own = spark_name_ownership_message(&xdigest, true).unwrap();
+    let new_own_proof: OwnershipProof =
+        firo_rs::primitives::deserialize(new_own_proof_bytes).unwrap();
+    assert!(
+        new_addr
+            .verify_ownership(&companion_params, xm_own, &new_own_proof)
+            .unwrap()
+    );
+}
+
+#[test]
+fn legacy_v1_spark_spend_cbor_without_spark_name_fields_decodes() {
+    // Legacy 14-element SparkSpendSignRequest array (pre-Spark-Name field 14 absent).
+    let mut legacy_req = Vec::new();
+    {
+        let mut e = minicbor::Encoder::new(&mut legacy_req);
+        e.array(2).unwrap().u32(1).unwrap().array(1).unwrap(); // FiroSignRequest::SparkSpendV2([0])
+        e.array(14)
+            .unwrap()
+            .u8(TX_FORMAT_VERSION)
+            .unwrap()
+            .u8(0)
+            .unwrap()
+            .u32(0)
+            .unwrap()
+            .null()
+            .unwrap()
+            .u32(0)
+            .unwrap()
+            .u64(10_000)
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .bytes(&[])
+            .unwrap()
+            .bytes(&[])
+            .unwrap()
+            .bytes(&[0u8; 32])
+            .unwrap();
+    }
+    let FiroSignRequest::SparkSpendV2(decoded_req) = decode_sign_request(&legacy_req).unwrap()
+    else {
+        panic!("expected SparkSpendV2");
+    };
+    assert!(decoded_req.spark_name.is_none());
+
+    // Legacy 6-element SparkSpendSignature array (pre-Spark-Name fields 6 & 7 absent).
+    let mut legacy_sig = Vec::new();
+    {
+        let mut e = minicbor::Encoder::new(&mut legacy_sig);
+        e.array(2).unwrap().u32(1).unwrap().array(1).unwrap(); // FiroSignedTx::SparkSpendSignature([0])
+        e.array(6)
+            .unwrap()
+            .u8(TX_FORMAT_VERSION)
+            .unwrap()
+            .u8(0)
+            .unwrap()
+            .bytes(&[0xaa; 4])
+            .unwrap()
+            .bytes(&[0xcc; 8])
+            .unwrap()
+            .array(0)
+            .unwrap()
+            .bytes(&[0xbb; 32])
+            .unwrap();
+    }
+    let FiroSignedTx::SparkSpendSignature(decoded_sig) = decode_signed_tx(&legacy_sig).unwrap()
+    else {
+        panic!("expected SparkSpendSignature");
+    };
+    assert!(decoded_sig.spark_name_ownership_proof.is_none());
+    assert!(decoded_sig.spark_name_transfer_proof.is_none());
 }
