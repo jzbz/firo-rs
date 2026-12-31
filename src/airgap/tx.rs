@@ -1729,7 +1729,12 @@ fn verify_spark_spend_v2(
                         "Register Spark Name request must not carry transfer fields".to_string(),
                     ));
                 }
-                (SparkNameOperation::Register, Uint256::ZERO, None, String::new())
+                (
+                    SparkNameOperation::Register,
+                    Uint256::ZERO,
+                    None,
+                    String::new(),
+                )
             }
             SparkNameAction::Transfer => {
                 let old_div = sn.old_diversifier.ok_or_else(|| {
@@ -1805,9 +1810,8 @@ fn verify_spark_spend_v2(
 
         let (info_disp, info_flagged) = format_spark_memo_for_display(&sn.additional_info);
         if info_flagged {
-            warnings.push(
-                "Spark Name metadata contains escaped control/BiDi characters".to_string(),
-            );
+            warnings
+                .push("Spark Name metadata contains escaped control/BiDi characters".to_string());
         }
 
         let review = SparkNameReview {
@@ -2447,101 +2451,97 @@ fn sign_spark_spend_v2_verified(
         ));
     }
 
-    let (spark_name_ownership_proof, spark_name_transfer_proof) =
-        if let Some(ref sn) = verified.spark_name {
-            let mut name_data = sn.name_data.clone();
-            let ivk = keys.spark_full_view_key(params).incoming_view_key();
+    let (spark_name_ownership_proof, spark_name_transfer_proof) = if let Some(ref sn) =
+        verified.spark_name
+    {
+        let mut name_data = sn.name_data.clone();
+        let ivk = keys.spark_full_view_key(params).incoming_view_key();
 
-            let transfer_proof_bytes = if let Some(ref old_addr) = sn.old_addr {
-                let m_xfer = spark_name_transfer_message(&name_data).map_err(|e| {
-                    AirgapError::Crypto(format!("Spark Name transfer message failed: {e}"))
-                })?;
-                let xfer_proof = old_addr
-                    .prove_ownership(params, m_xfer, keys.spark_spend_key(), &ivk, rng)
-                    .map_err(|e| {
-                        AirgapError::Crypto(format!("Spark Name transfer proof failed: {e}"))
-                    })?;
-                if !old_addr
-                    .verify_ownership(params, m_xfer, &xfer_proof)
-                    .map_err(|e| {
-                        AirgapError::Crypto(format!("Spark Name transfer verify error: {e}"))
-                    })?
-                {
-                    return Err(AirgapError::Crypto(
-                        "Spark Name transfer proof self-verification failed".to_string(),
-                    ));
-                }
-                let bytes = serialize(&xfer_proof);
-                name_data.transfer_ownership_proof.clone_from(&bytes);
-                Some(bytes)
-            } else {
-                None
-            };
-
-            // Reconstruct the exact consensus Spark V2 transaction (with ChaumProofV2 attached,
-            // OP_SPARKSMINT outputs appended, and SparkNameTxData with empty address_ownership_proof)
-            // to compute the exact txid bound by Firo Core CheckSparkNameTx.
-            let spend = SpendTransaction {
-                version: SpendTransactionVersion::V2,
-                expected_output_count: verified.out_coins.len(),
-                cover_set_sizes: BTreeMap::new(),
-                cover_set_representations: BTreeMap::new(),
-                out_coins: verified.out_coins.clone(),
-                set_id_block_hash: verified.block_hashes.clone(),
-                cover_set_ids: verified.cover_set_ids.clone(),
-                fee: verified.fee_sat,
-                vout: verified.transparent_total_sat,
-                extension_commitment: verified.extension_commitment,
-                s1: verified.s1.clone(),
-                c1: verified.c1.clone(),
-                tags: verified.tags.clone(),
-                grootle_proofs: verified.grootle_proofs.clone(),
-                chaum_proof_v1: ChaumProofV1::default(),
-                chaum_proof_v2: proof.clone(),
-                balance_proof: verified.balance_proof.clone(),
-                range_proof: verified.range_proof.clone(),
-            };
-            let mut tx_for_hash = verified.pre_tx.clone();
-            spend
-                .encode_payload(&mut tx_for_hash.extra_payload)
-                .map_err(|e| {
-                    AirgapError::Encode(format!("Spark V2 payload encode failed: {e}"))
-                })?;
-            for coin in &verified.out_coins {
-                let coin_bytes = serialize(coin);
-                tx_for_hash
-                    .outputs
-                    .push(TxOut::new(Amount::ZERO, ScriptBuf::new_spark_smint(&coin_bytes)));
-            }
-            name_data
-                .consensus_encode(&mut tx_for_hash.extra_payload)
-                .map_err(|e| AirgapError::Encode(format!("Spark Name encode failed: {e}")))?;
-
-            let tx_digest = Uint256::from_bytes(*tx_for_hash.txid().as_bytes());
-            let m_own = spark_name_ownership_message(&tx_digest, true).map_err(|e| {
-                AirgapError::Crypto(format!("Spark Name ownership message failed: {e}"))
+        let transfer_proof_bytes = if let Some(ref old_addr) = sn.old_addr {
+            let m_xfer = spark_name_transfer_message(&name_data).map_err(|e| {
+                AirgapError::Crypto(format!("Spark Name transfer message failed: {e}"))
             })?;
-            let own_proof = sn
-                .target_addr
-                .prove_ownership(params, m_own, keys.spark_spend_key(), &ivk, rng)
+            let xfer_proof = old_addr
+                .prove_ownership(params, m_xfer, keys.spark_spend_key(), &ivk, rng)
                 .map_err(|e| {
-                    AirgapError::Crypto(format!("Spark Name ownership proof failed: {e}"))
+                    AirgapError::Crypto(format!("Spark Name transfer proof failed: {e}"))
                 })?;
-            if !sn
-                .target_addr
-                .verify_ownership(params, m_own, &own_proof)
+            if !old_addr
+                .verify_ownership(params, m_xfer, &xfer_proof)
                 .map_err(|e| {
-                    AirgapError::Crypto(format!("Spark Name ownership verify error: {e}"))
+                    AirgapError::Crypto(format!("Spark Name transfer verify error: {e}"))
                 })?
             {
                 return Err(AirgapError::Crypto(
-                    "Spark Name ownership proof self-verification failed".to_string(),
+                    "Spark Name transfer proof self-verification failed".to_string(),
                 ));
             }
-            (Some(serialize(&own_proof)), transfer_proof_bytes)
+            let bytes = serialize(&xfer_proof);
+            name_data.transfer_ownership_proof.clone_from(&bytes);
+            Some(bytes)
         } else {
-            (None, None)
+            None
         };
+
+        // Reconstruct the exact consensus Spark V2 transaction (with ChaumProofV2 attached,
+        // OP_SPARKSMINT outputs appended, and SparkNameTxData with empty address_ownership_proof)
+        // to compute the exact txid bound by Firo Core CheckSparkNameTx.
+        let spend = SpendTransaction {
+            version: SpendTransactionVersion::V2,
+            expected_output_count: verified.out_coins.len(),
+            cover_set_sizes: BTreeMap::new(),
+            cover_set_representations: BTreeMap::new(),
+            out_coins: verified.out_coins.clone(),
+            set_id_block_hash: verified.block_hashes.clone(),
+            cover_set_ids: verified.cover_set_ids.clone(),
+            fee: verified.fee_sat,
+            vout: verified.transparent_total_sat,
+            extension_commitment: verified.extension_commitment,
+            s1: verified.s1.clone(),
+            c1: verified.c1.clone(),
+            tags: verified.tags.clone(),
+            grootle_proofs: verified.grootle_proofs.clone(),
+            chaum_proof_v1: ChaumProofV1::default(),
+            chaum_proof_v2: proof.clone(),
+            balance_proof: verified.balance_proof.clone(),
+            range_proof: verified.range_proof.clone(),
+        };
+        let mut tx_for_hash = verified.pre_tx.clone();
+        spend
+            .encode_payload(&mut tx_for_hash.extra_payload)
+            .map_err(|e| AirgapError::Encode(format!("Spark V2 payload encode failed: {e}")))?;
+        for coin in &verified.out_coins {
+            let coin_bytes = serialize(coin);
+            tx_for_hash.outputs.push(TxOut::new(
+                Amount::ZERO,
+                ScriptBuf::new_spark_smint(&coin_bytes),
+            ));
+        }
+        name_data
+            .consensus_encode(&mut tx_for_hash.extra_payload)
+            .map_err(|e| AirgapError::Encode(format!("Spark Name encode failed: {e}")))?;
+
+        let tx_digest = Uint256::from_bytes(*tx_for_hash.txid().as_bytes());
+        let m_own = spark_name_ownership_message(&tx_digest, true).map_err(|e| {
+            AirgapError::Crypto(format!("Spark Name ownership message failed: {e}"))
+        })?;
+        let own_proof = sn
+            .target_addr
+            .prove_ownership(params, m_own, keys.spark_spend_key(), &ivk, rng)
+            .map_err(|e| AirgapError::Crypto(format!("Spark Name ownership proof failed: {e}")))?;
+        if !sn
+            .target_addr
+            .verify_ownership(params, m_own, &own_proof)
+            .map_err(|e| AirgapError::Crypto(format!("Spark Name ownership verify error: {e}")))?
+        {
+            return Err(AirgapError::Crypto(
+                "Spark Name ownership proof self-verification failed".to_string(),
+            ));
+        }
+        (Some(serialize(&own_proof)), transfer_proof_bytes)
+    } else {
+        (None, None)
+    };
 
     let chaum_proof_v2_bytes = serialize(&proof);
     let tags_bytes: Vec<Vec<u8>> = verified

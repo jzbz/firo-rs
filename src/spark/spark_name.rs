@@ -8,10 +8,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::hashes::{Sha256d, Uint256};
-use crate::primitives::{COIN, Network};
 use crate::primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_bytes_bounded, encode_bytes, serialize,
 };
+use crate::primitives::{COIN, Network};
 
 use crate::spark::error::SparkError;
 use crate::spark::keys::{OwnershipProof, SparkAddress};

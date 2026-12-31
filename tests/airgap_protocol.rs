@@ -906,7 +906,9 @@ fn split_spark_name_v21_register_and_transfer_end_to_end() {
         spark_name_ownership_message, spark_name_transfer_inputs_hash, spark_name_transfer_message,
     };
 
-    let companion_params = firo_rs::spark::PreparedParams::default_cached().params().clone();
+    let companion_params = firo_rs::spark::PreparedParams::default_cached()
+        .params()
+        .clone();
     let hw_params = Params::minimal();
     let mut rng = UnwrapErr(SysRng);
 
@@ -994,7 +996,10 @@ fn split_spark_name_v21_register_and_transfer_end_to_end() {
         version: 3,
         tx_type: TxType::SparkV2,
         inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new_spark_spend())],
-        outputs: vec![TxOut::new(Amount::from_sat(name_fee_sat), fee_script.clone())],
+        outputs: vec![TxOut::new(
+            Amount::from_sat(name_fee_sat),
+            fee_script.clone(),
+        )],
         lock_time: 0,
         extra_payload: Vec::new(),
     };
@@ -1147,22 +1152,34 @@ fn split_spark_name_v21_register_and_transfer_end_to_end() {
     bad_fund.transparent_outputs[0].script_pubkey =
         ScriptBuf::new_spark_name_fee(&att_pkh, &name, &target_addr_str).into_bytes();
     assert!(matches!(
-        review_sign_request(&FiroSignRequest::SparkSpendV2(bad_fund), &alice_view, &hw_params),
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(bad_fund),
+            &alice_view,
+            &hw_params
+        ),
         Err(AirgapError::ScriptMismatch(_))
     ));
 
     let mut bad_fee = reg_req.clone();
     bad_fee.transparent_outputs[0].value_sat -= 1;
     assert!(
-        review_sign_request(&FiroSignRequest::SparkSpendV2(bad_fee), &alice_view, &hw_params)
-            .is_err()
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(bad_fee),
+            &alice_view,
+            &hw_params
+        )
+        .is_err()
     );
 
     let mut bad_comm = reg_req;
     bad_comm.extension_commitment[0] ^= 0xff;
     assert!(
-        review_sign_request(&FiroSignRequest::SparkSpendV2(bad_comm), &alice_view, &hw_params)
-            .is_err()
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(bad_comm),
+            &alice_view,
+            &hw_params
+        )
+        .is_err()
     );
 
     // ---------------- 2. TRANSFER @firo-hw (div 5 -> div 6) ----------------
