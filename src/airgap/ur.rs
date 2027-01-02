@@ -171,9 +171,13 @@ impl UrFrameStream {
             self.next_seq = 1;
             return Some((encode_single_ur(self.ur_type, payload), 0, 1));
         }
-        self.next_seq = self.next_seq.wrapping_add(1);
-        if self.next_seq == 0 {
+        // Periodically cycle back to pure single-fragment parts `1..=seq_len` so a scanner
+        // joining mid-stream does not wait indefinitely on mixed Luby frames or wrap u32.
+        let cycle_cap = self.seq_len.saturating_mul(8).max(64);
+        if self.next_seq >= cycle_cap {
             self.next_seq = 1;
+        } else {
+            self.next_seq += 1;
         }
         let indexes: BTreeSet<usize> =
             self.chooser
@@ -214,6 +218,7 @@ pub struct UrFrameCollector {
     expected_type: Option<String>,
     max_message_bytes: usize,
     max_sequence_count: u32,
+    active_session: Option<(String, u32, usize, u32)>,
 }
 
 impl Default for UrFrameCollector {
@@ -223,6 +228,7 @@ impl Default for UrFrameCollector {
             expected_type: None,
             max_message_bytes: MAX_UR_MESSAGE_BYTES,
             max_sequence_count: MAX_UR_SEQUENCE_COUNT,
+            active_session: None,
         }
     }
 }
@@ -246,6 +252,26 @@ impl UrFrameCollector {
             expected_type: Some(expected_type.to_ascii_lowercase()),
             max_message_bytes: max_message_bytes.max(1),
             max_sequence_count: max_sequence_count.max(1),
+            active_session: None,
+        }
+    }
+
+    /// Resets any partial multi-part reassembly state.
+    pub fn reset(&mut self) {
+        self.decoder = foundation_ur::Decoder::default();
+        self.active_session = None;
+    }
+
+    fn sync_session(&mut self, ur_type: &str, part: &foundation_ur::fountain::part::Part<'_>) {
+        let key = (
+            ur_type.to_ascii_lowercase(),
+            part.sequence_count,
+            part.message_length,
+            part.checksum,
+        );
+        if self.active_session.as_ref() != Some(&key) {
+            self.decoder = foundation_ur::Decoder::default();
+            self.active_session = Some(key);
         }
     }
 
@@ -363,6 +389,7 @@ impl UrFrameCollector {
                         self.max_message_bytes
                     )));
                 }
+                self.reset();
                 return Ok(Some(bytes));
             }
             foundation_ur::UR::SinglePartDeserialized { message, .. } => {
@@ -372,6 +399,7 @@ impl UrFrameCollector {
                         self.max_message_bytes
                     )));
                 }
+                self.reset();
                 return Ok(Some(message.to_vec()));
             }
             foundation_ur::UR::MultiPart {
@@ -436,6 +464,7 @@ impl UrFrameCollector {
                     data: part_data,
                 };
                 self.validate_part(&part)?;
+                self.sync_session(ur_type, &part);
                 let validated_ur = foundation_ur::UR::MultiPartDeserialized {
                     ur_type,
                     fragment: part,
@@ -446,6 +475,7 @@ impl UrFrameCollector {
             }
             foundation_ur::UR::MultiPartDeserialized { ur_type, fragment } => {
                 self.validate_part(&fragment)?;
+                self.sync_session(ur_type, &fragment);
                 self.decoder
                     .receive(foundation_ur::UR::MultiPartDeserialized { ur_type, fragment })
                     .map_err(|e| {
@@ -462,11 +492,22 @@ impl UrFrameCollector {
                     AirgapError::Decode("UR decoder complete without message".to_string())
                 })?;
             if msg.len() > self.max_message_bytes {
+                self.reset();
                 return Err(AirgapError::InvalidRequest(
                     "Reassembled UR payload exceeded maximum size".to_string(),
                 ));
             }
-            Ok(Some(msg.to_vec()))
+            if let Some((_, _, expected_len, expected_crc)) = &self.active_session
+                && (msg.len() != *expected_len || crc32_ieee(msg) != *expected_crc)
+            {
+                self.reset();
+                return Err(AirgapError::Decode(
+                    "UR fountain CRC32 checksum mismatch".to_string(),
+                ));
+            }
+            let out = msg.to_vec();
+            self.reset();
+            Ok(Some(out))
         } else {
             Ok(None)
         }

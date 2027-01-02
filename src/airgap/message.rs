@@ -434,8 +434,7 @@ pub fn sign_firo_message(
             sign_message(&sk, req.message.as_bytes(), true).to_vec()
         }
         MessageKeyKind::Spark => {
-            let fvk = keys.spark_full_view_key(params);
-            let ivk = fvk.incoming_view_key();
+            let ivk = view.spark_view.incoming();
             let addr = SparkAddress::from_incoming_view_key(&ivk, req.index, params);
             let msg_scalar = spark_message_scalar(&req.message)?;
             let proof = addr

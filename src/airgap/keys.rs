@@ -106,9 +106,10 @@ pub fn derive_passport_app_seed(master_entropy: &[u8]) -> [u8; 32] {
     let mut mac = <HmacSha256 as KeyInit>::new_from_slice(&PASSPORT_APP_ID_BYTES)
         .expect("16-byte PASSPORT_APP_ID_BYTES is always a valid HMAC key");
     mac.update(master_entropy);
-    let out = mac.finalize().into_bytes();
+    let mut out = mac.finalize().into_bytes();
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&out);
+    out.as_mut_slice().zeroize();
     arr
 }
 

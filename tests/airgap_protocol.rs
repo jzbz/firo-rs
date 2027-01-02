@@ -1171,6 +1171,57 @@ fn split_spark_name_v21_register_and_transfer_end_to_end() {
         .is_err()
     );
 
+    // [AIRGAP-BUG-1] Non-minimal OP_PUSHDATA1 encoding of OP_SPARKNAMEID fee script tag
+    // MUST be rejected with ScriptMismatch even though extract_spark_name_fee() parses the same strings!
+    let mut non_minimal_fee_script = comm_fund.script_pubkey().into_bytes();
+    non_minimal_fee_script.push(firo_rs::primitives::Opcode::OP_SPARKNAMEID.to_u8());
+    non_minimal_fee_script.push(firo_rs::primitives::Opcode::OP_PUSHDATA1.to_u8());
+    non_minimal_fee_script.push(name.len() as u8);
+    non_minimal_fee_script.extend_from_slice(name.as_bytes());
+    non_minimal_fee_script.push(firo_rs::primitives::Opcode::OP_DROP.to_u8());
+    non_minimal_fee_script.push(firo_rs::primitives::Opcode::OP_PUSHDATA1.to_u8());
+    non_minimal_fee_script.push(target_addr_str.len() as u8);
+    non_minimal_fee_script.extend_from_slice(target_addr_str.as_bytes());
+    non_minimal_fee_script.push(firo_rs::primitives::Opcode::OP_DROP.to_u8());
+    assert!(
+        firo_rs::primitives::ScriptBuf::from_bytes(non_minimal_fee_script.clone())
+            .extract_spark_name_fee()
+            .is_some(),
+        "extract_spark_name_fee parses non-minimal OP_PUSHDATA1, so airgap review must enforce canonical bytes"
+    );
+    let mut non_minimal_req = reg_req.clone();
+    non_minimal_req.transparent_outputs[0].script_pubkey = non_minimal_fee_script;
+    assert!(matches!(
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(non_minimal_req),
+            &alice_view,
+            &hw_params
+        ),
+        Err(AirgapError::ScriptMismatch(_))
+    ));
+
+    // Malformed UTF-8 inside an OP_SPARKNAMEID script MUST return ScriptMismatch.
+    let mut bad_utf8_fee = comm_fund.script_pubkey().into_bytes();
+    bad_utf8_fee.extend_from_slice(&[
+        firo_rs::primitives::Opcode::OP_SPARKNAMEID.to_u8(),
+        1,
+        0xff,
+        1,
+        b'a',
+        firo_rs::primitives::Opcode::OP_2DROP.to_u8(),
+        firo_rs::primitives::Opcode::OP_DROP.to_u8(),
+    ]);
+    let mut bad_utf8_req = reg_req.clone();
+    bad_utf8_req.transparent_outputs[0].script_pubkey = bad_utf8_fee;
+    assert!(matches!(
+        review_sign_request(
+            &FiroSignRequest::SparkSpendV2(bad_utf8_req),
+            &alice_view,
+            &hw_params
+        ),
+        Err(AirgapError::ScriptMismatch(_))
+    ));
+
     let mut bad_comm = reg_req;
     bad_comm.extension_commitment[0] ^= 0xff;
     assert!(
@@ -1433,4 +1484,185 @@ fn legacy_v1_spark_spend_cbor_without_spark_name_fields_decodes() {
     };
     assert!(decoded_sig.spark_name_ownership_proof.is_none());
     assert!(decoded_sig.spark_name_transfer_proof.is_none());
+}
+
+#[test]
+fn spark_name_validity_anti_spoofing_ur_session_recovery_and_zero_change_guard() {
+    use firo_rs::spark::SPARK_NAME_BLOCKS_PER_YEAR;
+
+    // 1. SparkNameReview never labels sub-year or non-multiple validity_blocks as "1 year".
+    let mut rev = SparkNameReview {
+        operation: SparkNameAction::Register,
+        is_renewal: false,
+        name: "alice".to_string(),
+        target_address: "sm1example".to_string(),
+        target_diversifier: 1,
+        old_address: None,
+        old_diversifier: None,
+        validity_blocks: 1,
+        name_fee_sat: 1_000_000_000,
+        additional_info: String::new(),
+    };
+    assert!(!rev.is_whole_year_multiple());
+    assert_eq!(rev.format_validity_display(), "< 1 year (1 blocks)");
+
+    rev.validity_blocks = SPARK_NAME_BLOCKS_PER_YEAR;
+    assert!(rev.is_whole_year_multiple());
+    assert_eq!(rev.format_validity_display(), "1 year (210240 blocks)");
+
+    rev.validity_blocks = SPARK_NAME_BLOCKS_PER_YEAR + 10;
+    assert!(!rev.is_whole_year_multiple());
+    assert_eq!(
+        rev.format_validity_display(),
+        "210250 blocks (~1+ yr, 2-yr fee)"
+    );
+
+    // 2. UrFrameCollector self-heals when switching mid-stream to a different payload of the same UR type.
+    let payload_a: Vec<u8> = (0..700).map(|i| (i % 251) as u8).collect();
+    let payload_b: Vec<u8> = (0..820).map(|i| ((i * 3 + 17) % 251) as u8).collect();
+    let frames_a = encode_ur_frames(UR_TYPE_SIGNED_TX, &payload_a, 120);
+    let frames_b = encode_ur_frames(UR_TYPE_SIGNED_TX, &payload_b, 120);
+    let mut collector = UrFrameCollector::new(UR_TYPE_SIGNED_TX);
+    assert!(collector.feed(&frames_a[0]).unwrap().is_none());
+    assert!(collector.feed(&frames_a[1]).unwrap().is_none());
+    let mut got_b = None;
+    for fb in &frames_b {
+        if let Some(done) = collector.feed(fb).unwrap() {
+            got_b = Some(done);
+            break;
+        }
+    }
+    assert_eq!(got_b.as_deref(), Some(payload_b.as_slice()));
+
+    // And the same collector can immediately decode session A cleanly afterward.
+    let mut got_a = None;
+    for fa in &frames_a {
+        if let Some(done) = collector.feed(fa).unwrap() {
+            got_a = Some(done);
+            break;
+        }
+    }
+    assert_eq!(got_a.as_deref(), Some(payload_a.as_slice()));
+
+    // 3. Zero-satoshi transparent change output must be refused.
+    let params = Params::minimal();
+    let keys = make_keys(0x55, "", Network::Mainnet, 0);
+    let view = keys.to_account_view(&params).unwrap();
+    let (_, in_addr) = view.derive_transparent_pubkey(0, 0).unwrap();
+    let (_, chg_addr) = view.derive_transparent_pubkey(1, 0).unwrap();
+    let (_, dst_addr) = view.derive_transparent_pubkey(0, 1).unwrap();
+    let funding = Transaction {
+        version: 2,
+        tx_type: TxType::Normal,
+        inputs: vec![TxIn::new(
+            OutPoint::new(firo_rs::hashes::Txid::from_bytes([0x44; 32]), 0),
+            ScriptBuf::new(),
+        )],
+        outputs: vec![TxOut::new(
+            Amount::from_sat(100_000_000),
+            in_addr.script_pubkey(),
+        )],
+        lock_time: 0,
+        extra_payload: Vec::new(),
+    };
+    let prev_tx = serialize(&funding);
+    let prev_txid = *funding.txid().as_bytes();
+    let zero_chg_req = FiroSignRequest::TransparentOrMint(TransparentSignRequest {
+        version: TX_FORMAT_VERSION,
+        network: network_to_wire_id(Network::Mainnet),
+        account: 0,
+        account_fp: Some(view.account_fp),
+        tx_version: 2,
+        lock_time: 0,
+        inputs: vec![TransparentInputMeta {
+            prev_txid,
+            prev_vout: 0,
+            sequence: u32::MAX - 1,
+            value_sat: 100_000_000,
+            branch: 0,
+            index: 0,
+            prev_script: in_addr.script_pubkey().into_bytes(),
+            prev_tx,
+        }],
+        outputs: vec![
+            TransparentOutputMeta {
+                value_sat: 99_990_000,
+                script_pubkey: dst_addr.script_pubkey().into_bytes(),
+                is_change: false,
+                branch: None,
+                index: None,
+            },
+            TransparentOutputMeta {
+                value_sat: 0,
+                script_pubkey: chg_addr.script_pubkey().into_bytes(),
+                is_change: true,
+                branch: Some(1),
+                index: Some(0),
+            },
+        ],
+        spark_mints: Vec::new(),
+    });
+    assert!(review_sign_request(&zero_chg_req, &view, &params).is_err());
+
+    // 4. [AIRGAP-BUG-2] Multi-part UR fountain collector MUST reject a corrupted CRC-32 checksum!
+    let bad_crc_payload = [0x5a; 80];
+    let mut cbor_part1 = Vec::new();
+    minicbor::Encoder::new(&mut cbor_part1)
+        .array(5)
+        .unwrap()
+        .u32(1)
+        .unwrap()
+        .u32(2)
+        .unwrap()
+        .u32(80)
+        .unwrap()
+        .u32(0xdead_beef) // wrong CRC-32 for [0x5a; 80]
+        .unwrap()
+        .bytes(&bad_crc_payload[..40])
+        .unwrap();
+    let mut cbor_part2 = Vec::new();
+    minicbor::Encoder::new(&mut cbor_part2)
+        .array(5)
+        .unwrap()
+        .u32(2)
+        .unwrap()
+        .u32(2)
+        .unwrap()
+        .u32(80)
+        .unwrap()
+        .u32(0xdead_beef)
+        .unwrap()
+        .bytes(&bad_crc_payload[40..])
+        .unwrap();
+    let bw1 =
+        foundation_ur::bytewords::encode(&cbor_part1, foundation_ur::bytewords::Style::Minimal);
+    let bw2 =
+        foundation_ur::bytewords::encode(&cbor_part2, foundation_ur::bytewords::Style::Minimal);
+    let f1 = format!(
+        "UR:{}/1-2/{}",
+        UR_TYPE_SIGN_REQUEST.to_ascii_uppercase(),
+        bw1.to_ascii_uppercase()
+    );
+    let f2 = format!(
+        "UR:{}/2-2/{}",
+        UR_TYPE_SIGN_REQUEST.to_ascii_uppercase(),
+        bw2.to_ascii_uppercase()
+    );
+    let mut crc_col = UrFrameCollector::new(UR_TYPE_SIGN_REQUEST);
+    assert_eq!(crc_col.feed(&f1).unwrap(), None);
+    assert!(matches!(crc_col.feed(&f2), Err(AirgapError::Decode(_))));
+
+    // 5. parse_op_return_script handles minimal 1-byte integer opcodes OP_1NEGATE and OP_1..=OP_16.
+    assert_eq!(
+        firo_rs::airgap::tx::parse_op_return_script(&[0x6a, 0x4f]),
+        Some(vec![0x81])
+    );
+    assert_eq!(
+        firo_rs::airgap::tx::parse_op_return_script(&[0x6a, 0x51]),
+        Some(vec![1])
+    );
+    assert_eq!(
+        firo_rs::airgap::tx::parse_op_return_script(&[0x6a, 0x60]),
+        Some(vec![16])
+    );
 }

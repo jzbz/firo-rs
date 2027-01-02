@@ -837,6 +837,35 @@ impl SparkNameReview {
     pub const fn validity_years(&self) -> u32 {
         self.validity_blocks.div_ceil(SPARK_NAME_BLOCKS_PER_YEAR)
     }
+
+    /// True when `validity_blocks` is an exact whole-year multiple of [`SPARK_NAME_BLOCKS_PER_YEAR`].
+    #[must_use]
+    pub const fn is_whole_year_multiple(&self) -> bool {
+        self.validity_blocks > 0
+            && self
+                .validity_blocks
+                .is_multiple_of(SPARK_NAME_BLOCKS_PER_YEAR)
+    }
+
+    /// Honest human-readable validity duration for hardware review screens, never
+    /// rounding sub-year or partial-year block counts up to a whole year label.
+    #[must_use]
+    pub fn format_validity_display(&self) -> String {
+        if self.is_whole_year_multiple() {
+            let yrs = self.validity_blocks / SPARK_NAME_BLOCKS_PER_YEAR;
+            let word = if yrs == 1 { "year" } else { "years" };
+            format!("{yrs} {word} ({} blocks)", self.validity_blocks)
+        } else if self.validity_blocks < SPARK_NAME_BLOCKS_PER_YEAR {
+            format!("< 1 year ({} blocks)", self.validity_blocks)
+        } else {
+            let whole = self.validity_blocks / SPARK_NAME_BLOCKS_PER_YEAR;
+            let billed = self.validity_years();
+            format!(
+                "{} blocks (~{whole}+ yr, {billed}-yr fee)",
+                self.validity_blocks
+            )
+        }
+    }
 }
 
 /// One verified non-change recipient displayed on Passport Prime.
@@ -955,6 +984,16 @@ pub fn parse_op_return_script(script: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         &[][..]
+    } else if op == Opcode::OP_1NEGATE.to_u8() {
+        if rest.len() != 1 {
+            return None;
+        }
+        &[0x81][..]
+    } else if (Opcode::OP_1.to_u8()..=Opcode::OP_16.to_u8()).contains(&op) {
+        if rest.len() != 1 {
+            return None;
+        }
+        return Some(alloc::vec![op - Opcode::OP_1.to_u8() + 1]);
     } else if (1..=0x4b).contains(&op) {
         let n = usize::from(op);
         if rest.len() != 1 + n {
@@ -1370,6 +1409,11 @@ fn review_transparent_or_mint(
         estimated_tx_bytes = estimated_tx_bytes.saturating_add(9 + out.script_pubkey.len());
         match (out.is_change, out.branch, out.index) {
             (true, Some(branch), Some(index)) => {
+                if out.value_sat == 0 {
+                    return Err(AirgapError::InvalidRequest(format!(
+                        "Change output #{idx} has zero amount"
+                    )));
+                }
                 if branch != BIP44_INTERNAL_CHAIN {
                     return Err(AirgapError::InvalidRequest(format!(
                         "Change output #{idx} must use internal change branch 1 (got {branch})"
@@ -1636,23 +1680,7 @@ fn sign_transparent_or_mint(
 // Split Spark V2 Spend review & signing
 // ---------------------------------------------------------------------------
 
-struct VerifiedSparkNameState {
-    name_data: SparkNameTxData,
-    target_addr: SparkAddress,
-    old_addr: Option<SparkAddress>,
-}
-
-struct VerifiedSparkSpendState {
-    summary: TxReviewSummary,
-    tx_sig_hash: [u8; 32],
-    mu: SparkScalar,
-    ctx: crate::spark::ChaumV2Context,
-    s1: Vec<SparkPoint>,
-    tags: Vec<SparkPoint>,
-    chaum_x: Zeroizing<Vec<SparkScalar>>,
-    chaum_z: Zeroizing<Vec<SparkScalar>>,
-    // Extra verified payload parts retained only when signing an attached Spark Name V2.1
-    // operation (so Passport Prime can compute tx_digest over the exact signed Spark V2 tx).
+struct VerifiedSparkNameTxParts {
     pre_tx: Transaction,
     out_coins: Vec<Coin>,
     cover_set_ids: Vec<u64>,
@@ -1664,7 +1692,26 @@ struct VerifiedSparkSpendState {
     fee_sat: u64,
     transparent_total_sat: u64,
     extension_commitment: Uint256,
-    spark_name: Option<VerifiedSparkNameState>,
+}
+
+struct VerifiedSparkNameState {
+    name_data: SparkNameTxData,
+    ivk: crate::spark::IncomingViewKey,
+    target_addr: SparkAddress,
+    old_addr: Option<SparkAddress>,
+    tx_parts: VerifiedSparkNameTxParts,
+}
+
+struct VerifiedSparkSpendState {
+    summary: TxReviewSummary,
+    tx_sig_hash: [u8; 32],
+    mu: SparkScalar,
+    ctx: crate::spark::ChaumV2Context,
+    s1: Vec<SparkPoint>,
+    tags: Vec<SparkPoint>,
+    chaum_x: Zeroizing<Vec<SparkScalar>>,
+    chaum_z: Zeroizing<Vec<SparkScalar>>,
+    spark_name: Option<alloc::boxed::Box<VerifiedSparkNameState>>,
 }
 
 fn verify_spark_spend_v2(
@@ -1813,6 +1860,20 @@ fn verify_spark_spend_v2(
             warnings
                 .push("Spark Name metadata contains escaped control/BiDi characters".to_string());
         }
+        if sn.validity_blocks < SPARK_NAME_BLOCKS_PER_YEAR {
+            warnings.push(format!(
+                "Short Spark Name validity ({} blocks < 1 year) — name expires early while paying full 1-year fee",
+                sn.validity_blocks
+            ));
+        } else if !sn
+            .validity_blocks
+            .is_multiple_of(SPARK_NAME_BLOCKS_PER_YEAR)
+        {
+            warnings.push(format!(
+                "Non-standard Spark Name validity ({} blocks is not an exact year multiple)",
+                sn.validity_blocks
+            ));
+        }
 
         let review = SparkNameReview {
             operation: sn.operation,
@@ -1830,11 +1891,6 @@ fn verify_spark_spend_v2(
             name_fee_sat: required_name_fee,
             additional_info: info_disp,
         };
-        let sign_state = VerifiedSparkNameState {
-            name_data,
-            target_addr,
-            old_addr,
-        };
         (
             expected_comm,
             Some((
@@ -1843,7 +1899,7 @@ fn verify_spark_spend_v2(
                 required_name_fee,
                 target_addr_str,
                 review,
-                sign_state,
+                (name_data, target_addr, old_addr),
             )),
         )
     } else {
@@ -1900,7 +1956,20 @@ fn verify_spark_spend_v2(
             return Err(AirgapError::ExchangeAddressForbidden(addr_s));
         }
 
-        if let Some((fee_pkh, emb_name, emb_addr)) = script.extract_spark_name_fee() {
+        let raw_s = script.as_bytes();
+        let has_spark_name_fee_prefix = raw_s.len() > 25
+            && raw_s[0] == Opcode::OP_DUP.to_u8()
+            && raw_s[1] == Opcode::OP_HASH160.to_u8()
+            && raw_s[2] == 20
+            && raw_s[23] == Opcode::OP_EQUALVERIFY.to_u8()
+            && raw_s[24] == Opcode::OP_CHECKSIG.to_u8()
+            && raw_s[25] == Opcode::OP_SPARKNAMEID.to_u8();
+        if has_spark_name_fee_prefix {
+            let Some((fee_pkh, emb_name, emb_addr)) = script.extract_spark_name_fee() else {
+                return Err(AirgapError::ScriptMismatch(format!(
+                    "Malformed OP_SPARKNAMEID fee script on transparent output #{idx}"
+                )));
+            };
             let Some((
                 expected_comm_pkh,
                 ref comm_fund_addr_str,
@@ -1934,6 +2003,16 @@ fn verify_spark_spend_v2(
                 return Err(AirgapError::ScriptMismatch(
                     "Spark Name fee script tag does not match requested name and derived address"
                         .to_string(),
+                ));
+            }
+            let canonical_fee_script = ScriptBuf::new_spark_name_fee(
+                &expected_comm_pkh,
+                &sn_review.name,
+                expected_target_addr,
+            );
+            if script != canonical_fee_script {
+                return Err(AirgapError::ScriptMismatch(
+                    "Non-canonical OP_SPARKNAMEID fee script encoding".to_string(),
                 ));
             }
             if tout.value_sat != required_name_fee {
@@ -2088,8 +2167,13 @@ fn verify_spark_spend_v2(
 
         let ser1 = hash_ser1(recovered.s, fvk.d_point());
         let val1 = hash_val1(recovered.s, fvk.d_point());
-        let s1_pt = params.f * recovered.s + (-params.h) * ser1 + fvk.d_point();
-        let c1_pt = params.g * SparkScalar::from_u64(identified.v) + params.h * val1;
+        let s1_pt = SparkPoint::lincomb2_ct(params.f, recovered.s, -params.h, ser1) + fvk.d_point();
+        let c1_pt = SparkPoint::lincomb2_ct(
+            params.g,
+            SparkScalar::from_u64(identified.v),
+            params.h,
+            val1,
+        );
 
         cover_set_ids.push(inp.cover_set_id);
         referenced_sets.insert(inp.cover_set_id);
@@ -2368,7 +2452,29 @@ fn verify_spark_spend_v2(
     );
 
     let (tx_kind, sn_review, sn_state) = match spark_name_ctx {
-        Some((_, _, _, _, review, state)) => (TxKindDisplay::SparkName, Some(review), Some(state)),
+        Some((_, _, _, _, review, (name_data, target_addr, old_addr))) => (
+            TxKindDisplay::SparkName,
+            Some(review),
+            Some(alloc::boxed::Box::new(VerifiedSparkNameState {
+                name_data,
+                ivk,
+                target_addr,
+                old_addr,
+                tx_parts: VerifiedSparkNameTxParts {
+                    pre_tx,
+                    out_coins,
+                    cover_set_ids,
+                    block_hashes,
+                    c1,
+                    grootle_proofs,
+                    balance_proof,
+                    range_proof,
+                    fee_sat: req.fee_sat,
+                    transparent_total_sat,
+                    extension_commitment: expected_ext_commitment,
+                },
+            })),
+        ),
         None => (TxKindDisplay::SparkSpendV2, None, None),
     };
 
@@ -2401,17 +2507,6 @@ fn verify_spark_spend_v2(
         tags,
         chaum_x,
         chaum_z,
-        pre_tx,
-        out_coins,
-        cover_set_ids,
-        block_hashes,
-        c1,
-        grootle_proofs,
-        balance_proof,
-        range_proof,
-        fee_sat: req.fee_sat,
-        transparent_total_sat,
-        extension_commitment: expected_ext_commitment,
         spark_name: sn_state,
     })
 }
@@ -2455,14 +2550,15 @@ fn sign_spark_spend_v2_verified(
         verified.spark_name
     {
         let mut name_data = sn.name_data.clone();
-        let ivk = keys.spark_full_view_key(params).incoming_view_key();
+        let ivk = &sn.ivk;
+        let parts = &sn.tx_parts;
 
         let transfer_proof_bytes = if let Some(ref old_addr) = sn.old_addr {
             let m_xfer = spark_name_transfer_message(&name_data).map_err(|e| {
                 AirgapError::Crypto(format!("Spark Name transfer message failed: {e}"))
             })?;
             let xfer_proof = old_addr
-                .prove_ownership(params, m_xfer, keys.spark_spend_key(), &ivk, rng)
+                .prove_ownership(params, m_xfer, keys.spark_spend_key(), ivk, rng)
                 .map_err(|e| {
                     AirgapError::Crypto(format!("Spark Name transfer proof failed: {e}"))
                 })?;
@@ -2488,29 +2584,29 @@ fn sign_spark_spend_v2_verified(
         // to compute the exact txid bound by Firo Core CheckSparkNameTx.
         let spend = SpendTransaction {
             version: SpendTransactionVersion::V2,
-            expected_output_count: verified.out_coins.len(),
+            expected_output_count: parts.out_coins.len(),
             cover_set_sizes: BTreeMap::new(),
             cover_set_representations: BTreeMap::new(),
-            out_coins: verified.out_coins.clone(),
-            set_id_block_hash: verified.block_hashes.clone(),
-            cover_set_ids: verified.cover_set_ids.clone(),
-            fee: verified.fee_sat,
-            vout: verified.transparent_total_sat,
-            extension_commitment: verified.extension_commitment,
+            out_coins: parts.out_coins.clone(),
+            set_id_block_hash: parts.block_hashes.clone(),
+            cover_set_ids: parts.cover_set_ids.clone(),
+            fee: parts.fee_sat,
+            vout: parts.transparent_total_sat,
+            extension_commitment: parts.extension_commitment,
             s1: verified.s1.clone(),
-            c1: verified.c1.clone(),
+            c1: parts.c1.clone(),
             tags: verified.tags.clone(),
-            grootle_proofs: verified.grootle_proofs.clone(),
+            grootle_proofs: parts.grootle_proofs.clone(),
             chaum_proof_v1: ChaumProofV1::default(),
             chaum_proof_v2: proof.clone(),
-            balance_proof: verified.balance_proof.clone(),
-            range_proof: verified.range_proof.clone(),
+            balance_proof: parts.balance_proof.clone(),
+            range_proof: parts.range_proof.clone(),
         };
-        let mut tx_for_hash = verified.pre_tx.clone();
+        let mut tx_for_hash = parts.pre_tx.clone();
         spend
             .encode_payload(&mut tx_for_hash.extra_payload)
             .map_err(|e| AirgapError::Encode(format!("Spark V2 payload encode failed: {e}")))?;
-        for coin in &verified.out_coins {
+        for coin in &parts.out_coins {
             let coin_bytes = serialize(coin);
             tx_for_hash.outputs.push(TxOut::new(
                 Amount::ZERO,
@@ -2527,7 +2623,7 @@ fn sign_spark_spend_v2_verified(
         })?;
         let own_proof = sn
             .target_addr
-            .prove_ownership(params, m_own, keys.spark_spend_key(), &ivk, rng)
+            .prove_ownership(params, m_own, keys.spark_spend_key(), ivk, rng)
             .map_err(|e| AirgapError::Crypto(format!("Spark Name ownership proof failed: {e}")))?;
         if !sn
             .target_addr
