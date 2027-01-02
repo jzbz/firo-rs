@@ -99,7 +99,7 @@ pub fn select_utxos(
 ) -> Result<CoinSelection, WalletError> {
     let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
-        .filter(|u| !u.spent && !u.is_coinbase)
+        .filter(|u| !u.spent && !u.is_coinbase && u.value.to_sat() > 0)
         .collect();
     select_utxos_from_candidates(candidates, target_amount, extra_output_bytes, fee_rate)
 }
@@ -115,7 +115,7 @@ pub fn select_utxos_at_height(
 ) -> Result<CoinSelection, WalletError> {
     let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
-        .filter(|u| !u.spent && u.is_mature(synced_height))
+        .filter(|u| !u.spent && u.is_mature(synced_height) && u.value.to_sat() > 0)
         .collect();
     select_utxos_from_candidates(candidates, target_amount, extra_output_bytes, fee_rate)
 }
@@ -126,7 +126,12 @@ fn select_utxos_from_candidates(
     extra_output_bytes: usize,
     fee_rate: FeeRate,
 ) -> Result<CoinSelection, WalletError> {
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
+    candidates.sort_by(|a, b| {
+        b.value
+            .cmp(&a.value)
+            .then_with(|| a.outpoint.txid.as_bytes().cmp(b.outpoint.txid.as_bytes()))
+            .then_with(|| a.outpoint.vout.cmp(&b.outpoint.vout))
+    });
 
     let mut selected: Vec<&TransparentUtxo> = Vec::new();
     let mut total_sat: u64 = 0;
@@ -217,9 +222,15 @@ pub fn select_spark_coins(
 ) -> Result<(Vec<SparkCoinRecord>, Amount), WalletError> {
     let mut candidates: Vec<&SparkCoinRecord> = coins
         .iter()
-        .filter(|c| !c.spent && c.height.is_some())
+        .filter(|c| !c.spent && c.height.is_some() && c.value > 0)
         .collect();
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.value));
+    candidates.sort_by(|a, b| {
+        b.value
+            .cmp(&a.value)
+            .then_with(|| a.txid.as_bytes().cmp(b.txid.as_bytes()))
+            .then_with(|| a.vout.cmp(&b.vout))
+            .then_with(|| a.coin_hash.as_bytes().cmp(b.coin_hash.as_bytes()))
+    });
 
     let target_sat = target_amount.to_sat();
     let mut selected: Vec<&SparkCoinRecord> = Vec::new();
@@ -332,9 +343,12 @@ pub fn build_transparent_tx(
             got: change_address.network(),
         });
     }
+    if change_address.is_exchange() {
+        return Err(WalletError::ExchangeAddressForbidden(*change_address));
+    }
     let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
-        .filter(|u| !u.spent && !u.is_coinbase)
+        .filter(|u| !u.spent && !u.is_coinbase && u.value.to_sat() > 0)
         .collect();
     build_transparent_tx_from_candidates(keyring, candidates, recipients, fee_rate, || {
         Ok(*change_address)
@@ -357,9 +371,12 @@ pub fn build_transparent_tx_at_height(
             got: change_address.network(),
         });
     }
+    if change_address.is_exchange() {
+        return Err(WalletError::ExchangeAddressForbidden(*change_address));
+    }
     let candidates: Vec<&TransparentUtxo> = utxos
         .iter()
-        .filter(|u| !u.spent && u.is_mature(synced_height))
+        .filter(|u| !u.spent && u.is_mature(synced_height) && u.value.to_sat() > 0)
         .collect();
     build_transparent_tx_from_candidates(keyring, candidates, recipients, fee_rate, || {
         Ok(*change_address)
@@ -373,7 +390,10 @@ pub(crate) fn build_transparent_tx_with_change(
     fee_rate: FeeRate,
     alloc_change: impl FnOnce() -> Result<TransparentAddress, WalletError>,
 ) -> Result<Transaction, WalletError> {
-    let candidates: Vec<&TransparentUtxo> = utxos.iter().filter(|u| !u.spent).collect();
+    let candidates: Vec<&TransparentUtxo> = utxos
+        .iter()
+        .filter(|u| !u.spent && u.value.to_sat() > 0)
+        .collect();
     build_transparent_tx_from_candidates(keyring, candidates, recipients, fee_rate, alloc_change)
 }
 
@@ -401,14 +421,18 @@ fn build_transparent_tx_from_candidates(
                 got: r.address.network(),
             });
         }
-        if r.amount.to_sat() == 0 {
+        if r.amount < DUST_THRESHOLD || !r.amount.in_money_range() {
             return Err(WalletError::InvalidRecipient(
-                "recipient amount must be non-zero".to_string(),
+                "transparent recipient amount must be within [DUST_THRESHOLD, MAX_MONEY]"
+                    .to_string(),
             ));
         }
-        target_sat = target_sat.checked_add(r.amount.to_sat()).ok_or_else(|| {
-            WalletError::InvalidRecipient("recipient amount overflow".to_string())
-        })?;
+        target_sat = target_sat
+            .checked_add(r.amount.to_sat())
+            .filter(|&sum| sum <= crate::primitives::MAX_MONEY)
+            .ok_or_else(|| {
+                WalletError::InvalidRecipient("recipient amount overflow".to_string())
+            })?;
         let script = r.address.script_pubkey();
         output_bytes += 9 + script.len();
         outputs.push(TxOut::new(r.amount, script));
@@ -582,9 +606,9 @@ fn build_spark_mint_tx_from_candidates(
     let mut target_sat: u64 = 0;
     let mut mint_data = Vec::with_capacity(recipients.len());
     for r in recipients {
-        if r.amount.to_sat() == 0 {
+        if r.amount.to_sat() == 0 || !r.amount.in_money_range() {
             return Err(WalletError::InvalidRecipient(
-                "Spark mint amount must be non-zero".to_string(),
+                "Spark mint amount must be within (0, MAX_MONEY]".to_string(),
             ));
         }
         if r.memo.len() > params.memo_bytes {
@@ -596,6 +620,7 @@ fn build_spark_mint_tx_from_candidates(
         }
         target_sat = target_sat
             .checked_add(r.amount.to_sat())
+            .filter(|&sum| sum <= crate::primitives::MAX_MONEY)
             .ok_or_else(|| WalletError::InvalidRecipient("mint amount overflow".to_string()))?;
         mint_data.push(MintedCoinData {
             address: r.address,
@@ -604,8 +629,14 @@ fn build_spark_mint_tx_from_candidates(
         });
     }
 
-    // Approximate serialized size of each OP_SPARKMINT output (~250 B per coin + ~70 B Schnorr proof).
-    let estimated_mint_output_bytes = recipients.len() * 260 + 80;
+    // Exact serialized size of each OP_SPARKMINT TxOut derived from `params.memo_bytes`
+    // (1B coin_type + 3*34B points + ciphertext_len + 17B tag + 33B commit + 8B v + 1B OP_SPARKMINT
+    // + 11B TxOut framing, plus 66B aggregated Schnorr proof on output 0).
+    let per_mint_out_bytes = 173 + Coin::expected_mint_ciphertext_len(params.memo_bytes);
+    let estimated_mint_output_bytes = recipients
+        .len()
+        .saturating_mul(per_mint_out_bytes)
+        .saturating_add(70);
     let selection = select_utxos_from_candidates(
         candidates,
         Amount::from_sat(target_sat),
@@ -701,6 +732,11 @@ pub fn build_spark_spend_tx_with_rng(
             "Spark spend requires at least one transparent or private recipient".to_string(),
         ));
     }
+    if !fee.in_money_range() {
+        return Err(WalletError::InvalidRecipient(
+            "Spark spend fee exceeds MAX_MONEY".to_string(),
+        ));
+    }
 
     // Hard compliance guardrail: NEVER allow a Spark spend to pay an Exchange address.
     let mut transparent_out_sat: u64 = 0;
@@ -715,13 +751,14 @@ pub fn build_spark_spend_tx_with_rng(
         if r.address.is_exchange() {
             return Err(WalletError::ExchangeAddressForbidden(r.address));
         }
-        if r.amount.to_sat() == 0 {
+        if r.amount < DUST_THRESHOLD || !r.amount.in_money_range() {
             return Err(WalletError::InvalidRecipient(
-                "transparent output amount must be non-zero".to_string(),
+                "transparent output amount must be within [DUST_THRESHOLD, MAX_MONEY]".to_string(),
             ));
         }
         transparent_out_sat = transparent_out_sat
             .checked_add(r.amount.to_sat())
+            .filter(|&sum| sum <= crate::primitives::MAX_MONEY)
             .ok_or_else(|| {
                 WalletError::InvalidRecipient("transparent output overflow".to_string())
             })?;
@@ -731,6 +768,11 @@ pub fn build_spark_spend_tx_with_rng(
     let mut private_out_sat: u64 = 0;
     let mut priv_output_data = Vec::with_capacity(private_outputs.len() + 1);
     for r in private_outputs {
+        if r.amount.to_sat() == 0 || !r.amount.in_money_range() {
+            return Err(WalletError::InvalidRecipient(
+                "private Spark output amount must be within (0, MAX_MONEY]".to_string(),
+            ));
+        }
         if r.memo.len() > params.memo_bytes {
             return Err(WalletError::InvalidRecipient(format!(
                 "Spark memo length {} exceeds max {}",
@@ -740,6 +782,7 @@ pub fn build_spark_spend_tx_with_rng(
         }
         private_out_sat = private_out_sat
             .checked_add(r.amount.to_sat())
+            .filter(|&sum| sum <= crate::primitives::MAX_MONEY)
             .ok_or_else(|| WalletError::InvalidRecipient("private output overflow".to_string()))?;
         priv_output_data.push(OutputCoinData {
             address: r.address,
@@ -751,6 +794,7 @@ pub fn build_spark_spend_tx_with_rng(
     let total_needed_sat = transparent_out_sat
         .checked_add(private_out_sat)
         .and_then(|v| v.checked_add(fee.to_sat()))
+        .filter(|&sum| sum <= crate::primitives::MAX_MONEY)
         .ok_or_else(|| WalletError::InvalidRecipient("spend total overflow".to_string()))?;
 
     let (selected, total_in) = match version {
@@ -759,10 +803,13 @@ pub fn build_spark_spend_tx_with_rng(
             // and only confirmed coins belong to a finalized anonymity cover set.
             let largest = spark_coins
                 .iter()
-                .filter(|c| !c.spent && c.height.is_some())
-                .fold(None::<&SparkCoinRecord>, |best, c| match best {
-                    Some(b) if b.value >= c.value => Some(b),
-                    _ => Some(c),
+                .filter(|c| !c.spent && c.height.is_some() && c.value > 0)
+                .max_by(|a, b| {
+                    a.value
+                        .cmp(&b.value)
+                        .then_with(|| b.txid.as_bytes().cmp(a.txid.as_bytes()))
+                        .then_with(|| b.vout.cmp(&a.vout))
+                        .then_with(|| b.coin_hash.as_bytes().cmp(a.coin_hash.as_bytes()))
                 });
             match largest {
                 Some(coin) if coin.value >= total_needed_sat => {
@@ -804,6 +851,17 @@ pub fn build_spark_spend_tx_with_rng(
             v: change_sat,
             memo: String::new(),
         });
+    }
+    let max_priv_outputs = match version {
+        SpendTransactionVersion::V1 => params.max_m_range,
+        SpendTransactionVersion::V2 => params.max_m_range.min(crate::spark::MAX_SPARK_V2_OUTPUTS),
+    };
+    if priv_output_data.len() > max_priv_outputs {
+        return Err(WalletError::InvalidRecipient(format!(
+            "Spark spend output count {} (including change) exceeds maximum {}",
+            priv_output_data.len(),
+            max_priv_outputs
+        )));
     }
 
     // Construct the pre-proof consensus transaction shell to compute `sig = tx.txid()`.

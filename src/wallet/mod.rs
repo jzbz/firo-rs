@@ -1361,5 +1361,75 @@ mod tests {
         assert!(JsonFileStore::open(&dir).is_err());
         assert!(EncryptedFileStore::open(&dir, b"pw").is_err());
         let _ = std::fs::remove_dir(&dir);
+
+        // QK-0034 regression: a privacy spend carrying a forged non-null outpoint must NOT
+        // mark a tracked transparent UTXO as spent!
+        let mut victim = test_wallet_from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+            Network::Regtest,
+        );
+        let victim_addr = victim.new_transparent_address().unwrap();
+        let fund_tx = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::new(Txid::from_bytes([0xaa; 32]), 0),
+                ScriptBuf::from_bytes(vec![1]),
+            )],
+            outputs: vec![TxOut::new(
+                Amount::from_sat(5 * COIN),
+                victim_addr.script_pubkey(),
+            )],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        victim.scan_transaction(&fund_tx, Some(10), 1).unwrap();
+        assert_eq!(victim.transparent_balance(), Amount::from_sat(5 * COIN));
+
+        let mut forged_privacy_spend = spend_tx;
+        forged_privacy_spend.inputs[0].previous_output = OutPoint::new(fund_tx.txid(), 0);
+        let rep = victim
+            .scan_transaction(&forged_privacy_spend, Some(11), 1)
+            .unwrap();
+        assert_eq!(rep.transparent_spent, 0);
+        assert_eq!(victim.transparent_balance(), Amount::from_sat(5 * COIN));
+
+        // Sub-dust transparent recipient and Exchange change_address are rejected upfront.
+        assert!(matches!(
+            victim.create_transparent_tx(
+                &[TransparentRecipient {
+                    address: victim_addr,
+                    amount: Amount::from_sat(DUST_THRESHOLD.to_sat() - 1),
+                }],
+                FeeRate::from_sat_per_kb(1_000),
+            ),
+            Err(WalletError::InvalidRecipient(_))
+        ));
+        let ex_chg = victim.new_exchange_address().unwrap();
+        assert!(matches!(
+            build_transparent_tx(
+                victim.keyring(),
+                &victim.unspent_utxos(),
+                &[TransparentRecipient {
+                    address: victim_addr,
+                    amount: Amount::from_sat(COIN),
+                }],
+                &ex_chg,
+                FeeRate::from_sat_per_kb(1_000),
+            ),
+            Err(WalletError::ExchangeAddressForbidden(_))
+        ));
+
+        // HARDENED_BIT boundary enforced on transparent index allocation and snapshot validation.
+        let mut exhausted = MemoryStore::from_snapshot(WalletSnapshot {
+            next_external_index: crate::crypto::bip32::HARDENED_BIT,
+            ..WalletSnapshot::default()
+        });
+        assert!(exhausted.next_transparent_index(false).is_err());
+        let bad_snap = WalletSnapshot {
+            next_external_index: crate::crypto::bip32::HARDENED_BIT + 1,
+            ..WalletSnapshot::default()
+        };
+        assert!(bad_snap.validate().is_err());
     }
 }

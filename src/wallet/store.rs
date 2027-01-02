@@ -22,7 +22,7 @@ use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use rand_core::{Rng, UnwrapErr};
 use serde::{Deserialize, Serialize};
 use sha2::Sha512;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::wallet::error::WalletError;
 
@@ -324,12 +324,25 @@ pub struct WalletSnapshot {
 }
 
 impl WalletSnapshot {
-    /// Validates internal key/field consistency and monetary bounds of a deserialized snapshot.
+    /// Validates internal key/field consistency, BIP32 non-hardened index bounds, and
+    /// monetary bounds of a deserialized snapshot.
     pub fn validate(&self) -> Result<(), WalletError> {
+        let hardened = crate::crypto::bip32::HARDENED_BIT;
+        if self.next_external_index > hardened || self.next_internal_index > hardened {
+            return Err(WalletError::Storage(
+                "wallet snapshot next transparent index exceeds BIP32 non-hardened bound"
+                    .to_string(),
+            ));
+        }
         for (key, addr) in &self.addresses {
             if *key != addr.pubkey_hash.to_string() {
                 return Err(WalletError::Storage(
                     "wallet snapshot address key does not match pubkey_hash".to_string(),
+                ));
+            }
+            if addr.index >= hardened {
+                return Err(WalletError::Storage(
+                    "wallet snapshot tracked address has hardened BIP44 index".to_string(),
                 ));
             }
         }
@@ -344,9 +357,23 @@ impl WalletSnapshot {
                     "wallet snapshot UTXO value exceeds MAX_MONEY".to_string(),
                 ));
             }
+            if let Some((_, idx)) = utxo.derivation
+                && idx >= hardened
+            {
+                return Err(WalletError::Storage(
+                    "wallet snapshot UTXO derivation has hardened BIP44 index".to_string(),
+                ));
+            }
             if !utxo.spent && utxo.spent_height.is_some() {
                 return Err(WalletError::Storage(
                     "wallet snapshot unspent UTXO has spent_height".to_string(),
+                ));
+            }
+            if let (Some(h), Some(sh)) = (utxo.height, utxo.spent_height)
+                && sh < h
+            {
+                return Err(WalletError::Storage(
+                    "wallet snapshot UTXO spent_height precedes confirmation height".to_string(),
                 ));
             }
         }
@@ -370,6 +397,14 @@ impl WalletSnapshot {
             if !coin.spent && coin.spent_height.is_some() {
                 return Err(WalletError::Storage(
                     "wallet snapshot unspent Spark coin has spent_height".to_string(),
+                ));
+            }
+            if let (Some(h), Some(sh)) = (coin.height, coin.spent_height)
+                && sh < h
+            {
+                return Err(WalletError::Storage(
+                    "wallet snapshot Spark coin spent_height precedes confirmation height"
+                        .to_string(),
                 ));
             }
         }
@@ -454,16 +489,21 @@ const fn earliest_confirmed_height(existing: Option<u32>, incoming: Option<u32>)
     }
 }
 
-/// Summary of wallet state changes produced by [`WalletStore::revert_to_height`].
+/// Summary of wallet state changes produced by [`WalletStore::revert_to_height`]
+/// and [`WalletStore::clear_unconfirmed`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReorgReport {
-    /// Confirmed transparent UTXOs created above the target height that were removed.
+    /// Transparent UTXOs created above the target height (or unconfirmed in mempool)
+    /// that were removed.
     pub transparent_removed: usize,
-    /// Transparent UTXOs spent above the target height that were restored to unspent.
+    /// Transparent UTXOs spent above the target height (or in mempool) that were
+    /// restored to unspent.
     pub transparent_restored: usize,
-    /// Confirmed Spark coins created above the target height that were removed.
+    /// Spark coins created above the target height (or unconfirmed in mempool)
+    /// that were removed.
     pub spark_removed: usize,
-    /// Spark coins spent above the target height that were restored to unspent.
+    /// Spark coins spent above the target height (or in mempool) that were
+    /// restored to unspent.
     pub spark_restored: usize,
 }
 
@@ -813,9 +853,12 @@ impl WalletStore for MemoryStore {
         } else {
             self.snapshot.next_external_index
         };
-        let next = idx
-            .checked_add(1)
-            .ok_or_else(|| WalletError::Storage("transparent index overflow".to_string()))?;
+        if idx >= crate::crypto::bip32::HARDENED_BIT {
+            return Err(WalletError::Storage(
+                "transparent BIP44 index reached hardened boundary".to_string(),
+            ));
+        }
+        let next = idx + 1;
         if self.in_batch() {
             self.undo_log.push(if change {
                 UndoEntry::NextInternalIndex(idx)
@@ -1281,9 +1324,31 @@ impl WalletStore for MemoryStore {
 }
 
 /// Reads at most [`MAX_WALLET_FILE_BYTES`] from a regular file at `path`, returning `Ok(None)`
-/// only when `path` does not exist (`ErrorKind::NotFound`). Permission errors, directories,
-/// FIFOs, device nodes, and oversized files all return `Err`.
-fn read_bounded_file_if_exists(path: &Path) -> Result<Option<Vec<u8>>, WalletError> {
+/// only when `path` does not exist (`ErrorKind::NotFound`). Checks `metadata(path)` before
+/// `File::open(path)` so FIFOs/device nodes are rejected without blocking inside `open(2)`.
+fn read_bounded_file_if_exists(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, WalletError> {
+    let pre_meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(WalletError::Storage(format!(
+                "failed to stat {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if !pre_meta.is_file() {
+        return Err(WalletError::Storage(format!(
+            "wallet path {} is not a regular file",
+            path.display()
+        )));
+    }
+    if pre_meta.len() > MAX_WALLET_FILE_BYTES {
+        return Err(WalletError::Storage(format!(
+            "wallet file {} exceeds maximum size ({MAX_WALLET_FILE_BYTES} bytes)",
+            path.display()
+        )));
+    }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1309,7 +1374,7 @@ fn read_bounded_file_if_exists(path: &Path) -> Result<Option<Vec<u8>>, WalletErr
             path.display()
         )));
     }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    let mut bytes = Zeroizing::new(Vec::with_capacity((meta.len() as usize).min(1024 * 1024)));
     file.take(MAX_WALLET_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| WalletError::Storage(format!("failed to read {}: {e}", path.display())))?;
@@ -1323,15 +1388,27 @@ fn read_bounded_file_if_exists(path: &Path) -> Result<Option<Vec<u8>>, WalletErr
 }
 
 /// Atomically writes `bytes` to `path` using a random-suffixed sibling temp file created
-/// with `create_new(true)` (never following symlinks), owner-only `0o600` permissions on Unix,
-/// and `sync_all()` before rename.
+/// with `create_new(true)` (never following symlinks), owner-only `0o600` permissions on Unix
+/// (creating missing parent directories with `0o700`), and `sync_all()` before rename.
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
-        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent).map_err(|e| {
+                WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                WalletError::Storage(format!("failed to create dir {}: {e}", parent.display()))
+            })?;
+        }
     }
 
     let mut rand_bytes = [0u8; 16];
@@ -1341,6 +1418,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
         use std::fmt::Write as _;
         let _ = write!(&mut suffix, "{b:02x}");
     }
+    rand_bytes.zeroize();
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1639,8 +1717,11 @@ impl JsonFileStore {
 
     /// Flushes the current wallet snapshot atomically to disk with private (`0o600`) permissions.
     pub fn flush(&self) -> Result<(), WalletError> {
-        let json = serde_json::to_vec_pretty(self.inner.snapshot())
-            .map_err(|e| WalletError::Storage(format!("failed to serialize wallet JSON: {e}")))?;
+        let json = Zeroizing::new(
+            serde_json::to_vec_pretty(self.inner.snapshot()).map_err(|e| {
+                WalletError::Storage(format!("failed to serialize wallet JSON: {e}"))
+            })?,
+        );
         atomic_write_private(&self.path, &json)
     }
 }
@@ -1761,25 +1842,26 @@ impl EncryptedFileStore {
 
             let key = pbkdf2_hmac_sha512_32(passphrase, &salt, kdf_iterations);
             let cipher = ChaCha20Poly1305::new(&Key::from(key.0));
-            let mut plaintext = cipher
-                .decrypt(
-                    &nonce,
-                    Payload {
-                        msg: ciphertext,
-                        aad: header,
-                    },
-                )
-                .map_err(|_| {
-                    WalletError::Storage(
-                        "failed to decrypt wallet store (wrong passphrase or corrupted file)"
-                            .to_string(),
+            let plaintext = Zeroizing::new(
+                cipher
+                    .decrypt(
+                        &nonce,
+                        Payload {
+                            msg: ciphertext,
+                            aad: header,
+                        },
                     )
-                })?;
+                    .map_err(|_| {
+                        WalletError::Storage(
+                            "failed to decrypt wallet store (wrong passphrase or corrupted file)"
+                                .to_string(),
+                        )
+                    })?,
+            );
 
-            let snapshot_res = serde_json::from_slice::<WalletSnapshot>(&plaintext)
-                .map_err(|e| WalletError::Storage(format!("invalid decrypted wallet JSON: {e}")));
-            plaintext.zeroize();
-            let snapshot = snapshot_res?;
+            let snapshot = serde_json::from_slice::<WalletSnapshot>(&plaintext)
+                .map_err(|e| WalletError::Storage(format!("invalid decrypted wallet JSON: {e}")))?;
+            drop(plaintext);
             snapshot.validate()?;
 
             Ok(Self {
@@ -1814,8 +1896,10 @@ impl EncryptedFileStore {
     /// Encrypts the current wallet snapshot with a fresh random 96-bit nonce and writes it
     /// atomically to disk with private (`0o600`) permissions.
     pub fn flush(&self) -> Result<(), WalletError> {
-        let mut plaintext = serde_json::to_vec(self.inner.snapshot())
-            .map_err(|e| WalletError::Storage(format!("failed to serialize wallet JSON: {e}")))?;
+        let plaintext =
+            Zeroizing::new(serde_json::to_vec(self.inner.snapshot()).map_err(|e| {
+                WalletError::Storage(format!("failed to serialize wallet JSON: {e}"))
+            })?);
 
         let mut nonce_bytes = [0u8; 12];
         UnwrapErr(SysRng).fill_bytes(&mut nonce_bytes);
@@ -1828,16 +1912,16 @@ impl EncryptedFileStore {
 
         let cipher = ChaCha20Poly1305::new(&Key::from(self.key.0));
         let nonce = Nonce::from(nonce_bytes);
-        let ciphertext_res = cipher.encrypt(
-            &nonce,
-            Payload {
-                msg: &plaintext,
-                aad: &header,
-            },
-        );
-        plaintext.zeroize();
-        let ciphertext = ciphertext_res
+        let ciphertext = cipher
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: &plaintext,
+                    aad: &header,
+                },
+            )
             .map_err(|_| WalletError::Storage("failed to encrypt wallet store".to_string()))?;
+        drop(plaintext);
 
         let mut out = Vec::with_capacity(ENCRYPTED_STORE_HEADER_LEN + ciphertext.len());
         out.extend_from_slice(&header);

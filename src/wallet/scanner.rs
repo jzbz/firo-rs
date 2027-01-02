@@ -124,9 +124,15 @@ fn extract_spark_coins_with_tags(
         {
             let mut cursor = &bytes[1..];
             // Firo Core's `ParseSparkMintCoin` ignores trailing script bytes on V1 spends,
-            // while V2 enforces canonical coin encoding.
-            if let Ok(coin) = Coin::decode_with_memo_bytes(&mut cursor, params.memo_bytes)
-                && (tx.tx_type == TxType::Spark || cursor.is_empty())
+            // while V2 enforces canonical coin and 34-byte `GroupElement` encodings.
+            let decoded = if tx.tx_type == TxType::SparkV2 {
+                Coin::decode_strict_with_memo_bytes(&mut cursor, params.memo_bytes)
+                    .ok()
+                    .filter(|_| cursor.is_empty())
+            } else {
+                Coin::decode_with_memo_bytes(&mut cursor, params.memo_bytes).ok()
+            };
+            if let Some(coin) = decoded
                 && coin.coin_type == CoinType::Spend
             {
                 spend_coins.push((vout as u32, coin));
@@ -211,14 +217,17 @@ fn apply_tx_to_store<S: WalletStore>(
 ) -> Result<ScanReport, WalletError> {
     let mut report = ScanReport::default();
 
-    // 1. Mark any spent transparent UTXOs.
-    for inp in &tx.inputs {
-        if !inp.previous_output.is_null() {
-            let was_unspent = store
-                .get_utxo(&inp.previous_output)
-                .is_some_and(|u| !u.spent);
-            if store.mark_utxo_spent(&inp.previous_output, height)? && was_unspent {
-                report.transparent_spent += 1;
+    // 1. Mark any spent transparent UTXOs (skipping coinbase and privacy-spend txs that
+    // consume no regular transparent UTXO inputs, preventing QK-0034 outpoint griefing).
+    if !is_coinbase && !tx.has_no_regular_inputs() {
+        for inp in &tx.inputs {
+            if !inp.previous_output.is_null() && !inp.is_privacy_spend() {
+                let was_unspent = store
+                    .get_utxo(&inp.previous_output)
+                    .is_some_and(|u| !u.spent);
+                if store.mark_utxo_spent(&inp.previous_output, height)? && was_unspent {
+                    report.transparent_spent += 1;
+                }
             }
         }
     }
@@ -236,7 +245,8 @@ fn apply_tx_to_store<S: WalletStore>(
         }
     }
 
-    // 3. Detect incoming transparent P2PKH (and Exchange-prefixed P2PKH) outputs belonging to us.
+    // 3. Detect incoming transparent P2PKH, Exchange-prefixed P2PKH, and OP_SPARKNAMEID
+    // fee outputs belonging to tracked wallet addresses.
     for (vout, out) in tx.outputs.iter().enumerate() {
         if !out.value.in_money_range() {
             continue;
@@ -244,7 +254,8 @@ fn apply_tx_to_store<S: WalletStore>(
         let pkh = out
             .script_pubkey
             .p2pkh_pubkey_hash()
-            .or_else(|| out.script_pubkey.exchange_pubkey_hash());
+            .or_else(|| out.script_pubkey.exchange_pubkey_hash())
+            .or_else(|| out.script_pubkey.spark_name_fee_pubkey_hash());
 
         if let Some(pkh) = pkh
             && let Some(tracked) = store.find_address_by_pkh(&pkh)
@@ -344,7 +355,7 @@ pub fn scan_transaction_view<S: WalletStore>(
         .collect();
 
     let txid = tx.txid();
-    let is_coinbase = tx.is_coinbase();
+    let is_coinbase = height.is_some() && tx.is_coinbase() && !tx.has_no_regular_inputs();
     store.batch(|store| {
         apply_tx_to_store(
             tx,
@@ -437,7 +448,7 @@ pub fn scan_block_view<S: WalletStore>(
     store.batch(|store| {
         for (tx_idx, tx) in block.transactions.iter().enumerate() {
             let txid = tx_ids[tx_idx];
-            let is_coinbase = tx_idx == 0 && tx.is_coinbase();
+            let is_coinbase = tx_idx == 0 && tx.is_coinbase() && !tx.has_no_regular_inputs();
             let matches = identified_by_tx.remove(&tx_idx).unwrap_or_default();
             let matched_refs: Vec<(u32, &Coin, &IdentifiedCoinData)> = matches
                 .iter()

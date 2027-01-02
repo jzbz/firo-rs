@@ -43,11 +43,12 @@ that pin an affected version in `Cargo.lock`.
 `SecretKey`, `ExtendedPrivKey`, `SpendKey`, `FullViewKey`, `IncomingViewKey`,
 `BlsSecretKey`, `IdentifiedCoinData`, `RecoveredCoinData`, `InputCoinData`,
 `SparkCoinRecord`, `SparkSpendOutputMeta`, and intermediate BIP39/Spark/Base58Check/`firoview1`
-derivation and decode buffers implement `Zeroize` / `ZeroizeOnDrop`, and `sha2`,
-`aes`, and `chacha20poly1305` are compiled with their `zeroize` features enabled
-so digest and cipher states wipe on drop. Every secret-bearing type redacts
-secret fields (including decrypted coin memos in `IdentifiedCoinData`, output
-blinding nonces in `SparkSpendOutputMeta`, and `firoview1` bundles in
+derivation, decode, and wallet JSON buffers implement `Zeroize` / `ZeroizeOnDrop`,
+and `sha2`, `sha3`, `ripemd`, `hmac`, `aes`, and `chacha20poly1305` are compiled
+with their `zeroize` features enabled so digest, MAC, and cipher states wipe on
+drop. Every secret-bearing type redacts secret fields (including decrypted coin
+memos in `IdentifiedCoinData`, output blinding nonces in `SparkSpendOutputMeta`,
+RPC URL credentials in `FiroRpcClient`, and `firoview1` bundles in
 `AccountExportItem`/`AccountQrPayload`) in `Debug` output.
 
 This shrinks the exposure window; it does not close it:
@@ -80,11 +81,13 @@ written to be constant-time.
 
 - `base58check_decode` gates input length (`MAX_BASE58_INPUT_LEN = 256`) ahead
   of quadratic Base58 decoding and wipes its intermediate buffer on every exit.
-- `CompactSize` rejects non-minimal encodings; consensus vector decoding caps
-  allocations at 32 MiB (`MAX_VEC_SIZE`), and trailing bytes are rejected.
+- `CompactSize` rejects non-minimal encodings; consensus transaction, block, and
+  vector decoding caps stream reads and allocations at 32 MiB (`MAX_VEC_SIZE`),
+  and trailing bytes are rejected.
 - `firo_rs::p2p` validates 4-byte network magic, null-padded ASCII command framing,
-  payload length (32 MiB cap matching Firo Core), and 4-byte `SHA256d` checksums
-  before decoding message payloads.
+  payload length (4 MB default protocol cap matching `MAX_PROTOCOL_MESSAGE_LENGTH`,
+  configurable up to 32 MiB), and 4-byte `SHA256d` checksums before decoding
+  message payloads, poisoning the connection on framing or mid-frame write errors.
 - Constrained or embedded devices should enforce tighter application-level size
   limits before passing untrusted buffers into decoders.
 

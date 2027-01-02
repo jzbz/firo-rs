@@ -3,7 +3,7 @@
 //!
 //! Run with:
 //! ```text
-//! cargo run -p firo-rs --features wallet --example wallet_spark_flow --release
+//! cargo run --features wallet --example wallet_spark_flow --release
 //! ```
 
 use firo_rs::crypto::mnemonic::Mnemonic;
@@ -14,13 +14,14 @@ use firo_rs::wallet::{
     Wallet, WalletKeyring,
 };
 use firo_rs::{Amount, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, TxType};
+use zeroize::Zeroize;
 
 fn main() {
     let mnemonic = Mnemonic::parse(
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
     )
     .expect("valid BIP39 mnemonic");
-    let seed = mnemonic.to_seed("");
+    let mut seed = mnemonic.to_seed("");
 
     // Use `Params::test_params()` for fast demo proving (`Params::default_params()` for mainnet).
     let keyring = WalletKeyring::from_seed_with_params(
@@ -30,6 +31,7 @@ fn main() {
         DEFAULT_SPARK_NCOUNT,
     )
     .expect("valid keyring");
+    seed.zeroize();
     let mut wallet = Wallet::new(keyring, MemoryStore::new());
 
     let t_addr = wallet

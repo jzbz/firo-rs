@@ -390,9 +390,10 @@ model, and known limits. Highlights:
 - **Deterministic signatures**: ECDSA signatures use RFC 6979 deterministic
   nonces with low-S normalization.
 - **Bounded deserialization**: `CompactSize` rejects non-minimal encodings,
-  consensus vector decoding enforces a 32 MiB allocation ceiling before
-  allocating, and `firo_rs::p2p` validates magic, ASCII command framing, payload
-  size (32 MiB cap), and `SHA256d` checksums before decoding.
+  consensus transaction/block/vector decoding enforces a 32 MiB stream and
+  allocation ceiling before allocating, and `firo_rs::p2p` validates magic,
+  ASCII command framing, payload size (4 MB default protocol cap, configurable
+  up to 32 MiB), and `SHA256d` checksums before decoding.
 - **Exchange-address guardrail**: `firo_rs::wallet` refuses to build a Spark spend
   with any transparent output targeting an Exchange address.
 - **Memory safety**: `#![forbid(unsafe_code)]` is enabled crate-wide.
