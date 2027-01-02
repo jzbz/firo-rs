@@ -290,6 +290,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spark_latest_coin_id_minus_one_at_name_prefix_and_url_redaction() {
+        let auth = RpcAuth::user_pass("firouser", "firopass");
+        let expected_hdr = auth.authorization_header().unwrap().unwrap();
+        let expected_hdr_static: &'static str = Box::leak(expected_hdr.into_boxed_str());
+
+        let url = spawn_mock_server(expected_hdr_static, move |req| {
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let params = req["params"].as_array().unwrap();
+            match method {
+                "getsparklatestcoinid" => (200, json!({"id": id, "result": -1, "error": null})),
+                "getsparknamedata" => {
+                    assert_eq!(params[0].as_str(), Some("alice"));
+                    (
+                        200,
+                        json!({"id": id, "result": {"address": "sm1alice", "validUntil": 100, "additionalInfo": ""}, "error": null}),
+                    )
+                }
+                _ => (500, json!({"id": id, "result": null, "error": {"code": -1, "message": "err"}})),
+            }
+        })
+        .await;
+
+        let client = FiroRpcClient::new(&url, auth.clone()).unwrap();
+        assert_eq!(client.get_spark_latest_coin_id_opt().await.unwrap(), None);
+        assert!(matches!(
+            client.get_spark_latest_coin_id().await,
+            Err(RpcError::Rpc { code: -1, .. })
+        ));
+        assert_eq!(
+            client.get_spark_name_data("@alice").await.unwrap().address,
+            "sm1alice"
+        );
+
+        // URL userinfo is redacted in Debug output.
+        let url_with_creds = url.replacen("http://", "http://admin:topsecret@", 1);
+        let cred_client = FiroRpcClient::new(url_with_creds, auth).unwrap();
+        let dbg = format!("{cred_client:?}");
+        assert!(!dbg.contains("topsecret"));
+        assert!(dbg.contains("[REDACTED]@"));
+
+        // Invalid UserPass characters and malformed cookies are rejected.
+        assert!(
+            RpcAuth::user_pass("bad:user", "pw")
+                .authorization_header()
+                .is_err()
+        );
+        assert!(
+            RpcAuth::user_pass("user", "pw\n")
+                .authorization_header()
+                .is_err()
+        );
+        let dir = std::env::temp_dir().join(format!("firo-rpc-bad-cookie-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_cookie = dir.join(".cookie");
+        for bad_contents in [":", "user:", ":pass", "user:pass\x07"] {
+            std::fs::write(&bad_cookie, bad_contents).unwrap();
+            assert!(matches!(
+                RpcAuth::cookie_file(&bad_cookie).authorization_header(),
+                Err(RpcError::InvalidCookieFormat)
+            ));
+        }
+        let _ = std::fs::remove_file(&bad_cookie);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[tokio::test]
     async fn mint_and_spend_spark_reject_duplicate_addresses_and_invalid_amounts() {
         let auth = RpcAuth::user_pass("firouser", "firopass");
         let expected_hdr = auth.authorization_header().unwrap().unwrap();

@@ -132,12 +132,48 @@ async fn attach_auth_header(
 }
 
 /// Asynchronous JSON-RPC client for communicating with a `firod` node.
-#[derive(Debug)]
 pub struct FiroRpcClient {
     http: reqwest::Client,
     url: String,
     auth: RpcAuth,
     next_id: AtomicU64,
+}
+
+impl std::fmt::Debug for FiroRpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FiroRpcClient")
+            .field("url", &redact_url_userinfo(&self.url))
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
+}
+
+fn redact_url_userinfo(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some((_, host_port)) = authority.rsplit_once('@') {
+            return format!(
+                "{scheme}://[REDACTED]@{host_port}{}",
+                &rest[authority_end..]
+            );
+        }
+    }
+    url.to_string()
+}
+
+fn is_loopback_rpc_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 impl FiroRpcClient {
@@ -149,19 +185,40 @@ impl FiroRpcClient {
     /// Creates a new client targeting `url` with a custom HTTP request timeout.
     ///
     /// Automatic HTTP redirects are disabled so RPC credentials are never forwarded to
-    /// third-party targets.
+    /// third-party targets, and loopback endpoints automatically bypass ambient HTTP proxies.
     pub fn with_timeout(
         url: impl Into<String>,
         auth: RpcAuth,
         timeout: Duration,
     ) -> Result<Self, RpcError> {
-        let http = reqwest::Client::builder()
+        let url = url.into();
+        let lower_prefix = url.get(..8).unwrap_or(&url);
+        let is_http = lower_prefix
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+        let is_https = lower_prefix.eq_ignore_ascii_case("https://");
+        if !is_http && !is_https {
+            return Err(RpcError::InvalidParameter(
+                "RPC URL must start with http:// or https://".to_string(),
+            ));
+        }
+        #[cfg(not(feature = "rustls-tls"))]
+        if is_https {
+            return Err(RpcError::InvalidParameter(
+                "HTTPS RPC URLs require enabling the `rustls-tls` crate feature".to_string(),
+            ));
+        }
+
+        let mut builder = reqwest::Client::builder()
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+            .redirect(reqwest::redirect::Policy::none());
+        if is_loopback_rpc_url(&url) {
+            builder = builder.no_proxy();
+        }
+        let http = builder.build()?;
         Ok(Self {
             http,
-            url: url.into(),
+            url,
             auth,
             next_id: AtomicU64::new(1),
         })
@@ -313,10 +370,22 @@ impl FiroRpcClient {
                     message: err.message,
                 });
             }
-            if let Ok(responses) = serde_json::from_str::<Vec<JsonRpcResponse>>(&text)
-                && responses.len() == requests.len()
-            {
-                return Self::order_batch_responses(responses, requests.len(), base_id, max_id);
+            if let Ok(mut responses) = serde_json::from_str::<Vec<JsonRpcResponse>>(&text) {
+                if responses.len() == requests.len()
+                    && responses
+                        .iter()
+                        .any(|r| r.error.is_some() || r.result.is_some())
+                {
+                    return Self::order_batch_responses(responses, requests.len(), base_id, max_id);
+                }
+                if responses.len() == 1
+                    && let Some(err) = responses.remove(0).error
+                {
+                    return Err(RpcError::Rpc {
+                        code: err.code,
+                        message: err.message,
+                    });
+                }
             }
             return Err(RpcError::HttpStatus {
                 status: status.as_u16(),
@@ -324,6 +393,17 @@ impl FiroRpcClient {
             });
         }
 
+        if let Ok(responses) = serde_json::from_str::<Vec<JsonRpcResponse>>(&text) {
+            return Self::order_batch_responses(responses, requests.len(), base_id, max_id);
+        }
+        if let Ok(single) = serde_json::from_str::<JsonRpcResponse>(&text)
+            && let Some(err) = single.error
+        {
+            return Err(RpcError::Rpc {
+                code: err.code,
+                message: err.message,
+            });
+        }
         let responses: Vec<JsonRpcResponse> = serde_json::from_str(&text)?;
         Self::order_batch_responses(responses, requests.len(), base_id, max_id)
     }
@@ -873,21 +953,70 @@ impl FiroRpcClient {
         .await
     }
 
-    /// Calls `getsparklatestcoinid`.
+    /// Calls `getsparkanonymitysetsector <coin_group_id> <latest_coin_id> <sector_index>`
+    /// (paginated light-wallet cover-set RPC).
+    pub async fn get_spark_anonymity_set_sector(
+        &self,
+        coin_group_id: u32,
+        latest_coin_id: u32,
+        sector_index: u32,
+    ) -> Result<Value, RpcError> {
+        self.call_raw(
+            "getsparkanonymitysetsector",
+            &[
+                json!(coin_group_id.to_string()),
+                json!(latest_coin_id.to_string()),
+                json!(sector_index.to_string()),
+            ],
+        )
+        .await
+    }
+
+    /// Calls `getsparklatestcoinid`, returning `Ok(None)` when `firod` reports `-1`
+    /// (no Spark coins minted on chain yet).
+    pub async fn get_spark_latest_coin_id_opt(&self) -> Result<Option<u32>, RpcError> {
+        let raw: i64 = self.call("getsparklatestcoinid", &[]).await?;
+        if raw == -1 {
+            return Ok(None);
+        }
+        u32::try_from(raw).map(Some).map_err(|_| {
+            RpcError::InvalidParameter(format!("unexpected Spark coin group ID {raw}"))
+        })
+    }
+
+    /// Calls `getsparklatestcoinid` (`firod` returns `-1` when no Spark coins exist yet,
+    /// mapped here to [`RpcError::Rpc`]; see [`Self::get_spark_latest_coin_id_opt`] for `Option<u32>`).
     pub async fn get_spark_latest_coin_id(&self) -> Result<u32, RpcError> {
-        self.call("getsparklatestcoinid", &[]).await
+        self.get_spark_latest_coin_id_opt()
+            .await?
+            .ok_or_else(|| RpcError::Rpc {
+                code: -1,
+                message: "no Spark coins minted yet (getsparklatestcoinid returned -1)".to_string(),
+            })
     }
 
     /// Calls `getusedcoinstags "<start_number>"` (`firod` `src/rpc/misc.cpp:1352` requires
-    /// a single decimal string specifying how many tags the caller already has).
+    /// a single decimal string specifying how many tags the caller already has, returning an
+    /// array of `[tag_hex, txid_hex]` pairs).
     pub async fn get_used_coin_tags(&self, start_number: u64) -> Result<Value, RpcError> {
         self.call_raw("getusedcoinstags", &[json!(start_number.to_string())])
             .await
     }
 
-    /// Calls `getsparknamedata <name>`.
+    /// Typed wrapper around `getusedcoinstags "<start_number>"` parsing `firod`'s
+    /// `[[tag_hex, txid_hex], ...]` array.
+    pub async fn get_used_coin_tags_with_txids(
+        &self,
+        start_number: u64,
+    ) -> Result<Vec<(String, Txid)>, RpcError> {
+        self.call("getusedcoinstags", &[json!(start_number.to_string())])
+            .await
+    }
+
+    /// Calls `getsparknamedata <name>` (accepting either `"alice"` or `"@alice"`).
     pub async fn get_spark_name_data(&self, name: &str) -> Result<SparkNameData, RpcError> {
-        self.call("getsparknamedata", &[json!(name)]).await
+        let clean = name.strip_prefix('@').unwrap_or(name);
+        self.call("getsparknamedata", &[json!(clean)]).await
     }
 
     /// Calls `getsparknames`, returning the list of registered Spark name strings

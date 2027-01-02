@@ -38,7 +38,7 @@ pub const DMN_PROTO_VERSION: i32 = 90_030;
 pub const LLMQS_PROTO_VERSION: i32 = 90_030;
 
 /// Default user-agent string advertised by [`crate::p2p`].
-pub const DEFAULT_USER_AGENT: &str = "/firo-rs:0.1.0/";
+pub const DEFAULT_USER_AGENT: &str = concat!("/firo-rs:", env!("CARGO_PKG_VERSION"), "/");
 
 /// Maximum number of entries allowed in a single `inv` / `getdata` / `notfound` message.
 pub const MAX_INV_SZ: usize = 50_000;
@@ -373,22 +373,49 @@ impl Encodable for AddrV2Entry {
         let mut n = self.timestamp.consensus_encode(writer)?;
         n += CompactSize(self.services.0).consensus_encode(writer)?;
         n += self.addr.network_id().consensus_encode(writer)?;
-        let raw_bytes: Vec<u8> = match &self.addr {
-            AddrV2::Ipv4(ip) => ip.octets().to_vec(),
-            AddrV2::Ipv6(ip) | AddrV2::Cjdns(ip) => ip.octets().to_vec(),
-            AddrV2::TorV2(b) => b.to_vec(),
-            AddrV2::TorV3(b) | AddrV2::I2p(b) => b.to_vec(),
-            AddrV2::Unknown { addr, .. } => {
+        let oct4;
+        let oct16;
+        let raw_bytes: &[u8] = match &self.addr {
+            AddrV2::Ipv4(ip) => {
+                oct4 = ip.octets();
+                &oct4
+            }
+            AddrV2::Ipv6(ip) => {
+                if ip.to_ipv4_mapped().is_some() {
+                    return Err(EncodeError::InvalidData(
+                        "BIP155 IPv6 address must not be IPv4-mapped",
+                    ));
+                }
+                oct16 = ip.octets();
+                &oct16
+            }
+            AddrV2::Cjdns(ip) => {
+                oct16 = ip.octets();
+                if oct16[0] != 0xfc {
+                    return Err(EncodeError::InvalidData(
+                        "BIP155 CJDNS address must start with 0xfc",
+                    ));
+                }
+                &oct16
+            }
+            AddrV2::TorV2(b) => b,
+            AddrV2::TorV3(b) | AddrV2::I2p(b) => b,
+            AddrV2::Unknown { network_id, addr } => {
+                if (AddrV2::NET_IPV4..=AddrV2::NET_CJDNS).contains(network_id) {
+                    return Err(EncodeError::InvalidData(
+                        "BIP155 known network ID cannot use AddrV2::Unknown",
+                    ));
+                }
                 if addr.len() > MAX_ADDRV2_LEN {
                     return Err(EncodeError::OversizedVector {
                         len: addr.len() as u64,
                     });
                 }
-                addr.clone()
+                addr.as_slice()
             }
         };
         n += CompactSize(raw_bytes.len() as u64).consensus_encode(writer)?;
-        writer.write_all(&raw_bytes)?;
+        writer.write_all(raw_bytes)?;
         n += raw_bytes.len();
         writer.write_all(&self.port.to_be_bytes())?;
         n += 2;
@@ -420,7 +447,13 @@ impl Decodable for AddrV2Entry {
                 let octets: [u8; 16] = raw.try_into().map_err(|_| {
                     EncodeError::InvalidData("BIP155 IPv6 address must be 16 bytes")
                 })?;
-                AddrV2::Ipv6(Ipv6Addr::from(octets))
+                let ip = Ipv6Addr::from(octets);
+                if ip.to_ipv4_mapped().is_some() {
+                    return Err(EncodeError::InvalidData(
+                        "BIP155 IPv6 address must not be IPv4-mapped",
+                    ));
+                }
+                AddrV2::Ipv6(ip)
             }
             AddrV2::NET_TORV2 => {
                 let bytes: [u8; 10] = raw.try_into().map_err(|_| {
@@ -444,6 +477,11 @@ impl Decodable for AddrV2Entry {
                 let octets: [u8; 16] = raw.try_into().map_err(|_| {
                     EncodeError::InvalidData("BIP155 CJDNS address must be 16 bytes")
                 })?;
+                if octets[0] != 0xfc {
+                    return Err(EncodeError::InvalidData(
+                        "BIP155 CJDNS address must start with 0xfc",
+                    ));
+                }
                 AddrV2::Cjdns(Ipv6Addr::from(octets))
             }
             other => AddrV2::Unknown {
@@ -501,6 +539,11 @@ impl Encodable for VersionMessage {
         n += self.sender.consensus_encode(writer)?;
         n += self.nonce.consensus_encode(writer)?;
         let ua_bytes = self.user_agent.as_bytes();
+        if ua_bytes.len() > MAX_SUBVERSION_LENGTH {
+            return Err(EncodeError::OversizedVector {
+                len: ua_bytes.len() as u64,
+            });
+        }
         n += CompactSize(ua_bytes.len() as u64).consensus_encode(writer)?;
         writer.write_all(ua_bytes)?;
         n += ua_bytes.len();
@@ -728,6 +771,11 @@ impl BlockLocatorMessage {
 
 impl Encodable for BlockLocatorMessage {
     fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        if self.locator_hashes.len() > 101 {
+            return Err(EncodeError::OversizedVector {
+                len: self.locator_hashes.len() as u64,
+            });
+        }
         let mut n = self.version.consensus_encode(writer)?;
         n += CompactSize(self.locator_hashes.len() as u64).consensus_encode(writer)?;
         for h in &self.locator_hashes {
@@ -770,7 +818,12 @@ pub struct HeadersMessage {
 impl HeadersMessage {
     /// Encodes the `headers` payload (each header without MTP proof data + `0x00` tx count).
     pub fn encode_payload(&self) -> Result<Vec<u8>, EncodeError> {
-        let mut buf = Vec::new();
+        if self.headers.len() > MAX_HEADERS_RESULTS {
+            return Err(EncodeError::OversizedVector {
+                len: self.headers.len() as u64,
+            });
+        }
+        let mut buf = Vec::with_capacity(9 + self.headers.len() * 89);
         CompactSize(self.headers.len() as u64).consensus_encode(&mut buf)?;
         for header in &self.headers {
             header.encode_with_mtp_data(&mut buf, false)?;
@@ -816,6 +869,16 @@ pub struct RejectMessage {
 
 impl Encodable for RejectMessage {
     fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        if self.message.len() > 64 {
+            return Err(EncodeError::OversizedVector {
+                len: self.message.len() as u64,
+            });
+        }
+        if self.reason.len() > 256 {
+            return Err(EncodeError::OversizedVector {
+                len: self.reason.len() as u64,
+            });
+        }
         let mut n = CompactSize(self.message.len() as u64).consensus_encode(writer)?;
         writer.write_all(self.message.as_bytes())?;
         n += self.message.len();
@@ -993,7 +1056,12 @@ pub enum NetworkMessage {
     },
 }
 
-fn encode_bounded_vec<T: Encodable>(items: &[T]) -> Result<Vec<u8>, EncodeError> {
+fn encode_bounded_vec<T: Encodable>(items: &[T], max: usize) -> Result<Vec<u8>, EncodeError> {
+    if items.len() > max {
+        return Err(EncodeError::OversizedVector {
+            len: items.len() as u64,
+        });
+    }
     let mut out = Vec::new();
     CompactSize(items.len() as u64).consensus_encode(&mut out)?;
     for item in items {
@@ -1062,9 +1130,11 @@ impl NetworkMessage {
             Self::Verack | Self::SendAddrV2 | Self::GetAddr | Self::MemPool | Self::SendHeaders => {
                 Vec::new()
             }
-            Self::Addr(addrs) => encode_bounded_vec(addrs)?,
-            Self::AddrV2(addrs) => encode_bounded_vec(addrs)?,
-            Self::Inv(v) | Self::GetData(v) | Self::NotFound(v) => encode_bounded_vec(v)?,
+            Self::Addr(addrs) => encode_bounded_vec(addrs, MAX_ADDR_SZ)?,
+            Self::AddrV2(addrs) => encode_bounded_vec(addrs, MAX_ADDR_SZ)?,
+            Self::Inv(v) | Self::GetData(v) | Self::NotFound(v) => {
+                encode_bounded_vec(v, MAX_INV_SZ)?
+            }
             Self::GetBlocks(m) | Self::GetHeaders(m) => try_serialize(m)?,
             Self::Headers(m) => m.encode_payload()?,
             Self::Tx(tx) | Self::DandelionTx(tx) => try_serialize(tx)?,

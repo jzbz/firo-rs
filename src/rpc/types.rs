@@ -25,9 +25,15 @@ pub struct BlockchainInfo {
     /// Estimated sync progress in `[0.0, 1.0]`.
     #[serde(default)]
     pub verificationprogress: f64,
+    /// Whether `firod` is currently in Initial Block Download.
+    #[serde(default)]
+    pub initialblockdownload: bool,
     /// Total cumulative work (hex string).
     #[serde(default)]
     pub chainwork: String,
+    /// On-disk size of block and undo files in bytes.
+    #[serde(default)]
+    pub size_on_disk: u64,
     /// Whether block pruning is enabled.
     #[serde(default)]
     pub pruned: bool,
@@ -54,8 +60,18 @@ pub struct BlockHeaderInfo {
     /// Median time past (Unix seconds).
     #[serde(default)]
     pub mediantime: u64,
-    /// Block nonce (32-bit legacy/MTP or 64-bit ProgPoW).
+    /// Block nonce (32-bit legacy/MTP `nonce` or 64-bit ProgPoW `nonce64`).
+    #[serde(default, alias = "nonce64")]
     pub nonce: u64,
+    /// Optional ProgPoW 32-byte mix hash hex.
+    #[serde(default, alias = "progpowMixHash")]
+    pub mix_hash: Option<String>,
+    /// Optional MTP header version (`versionMTP`).
+    #[serde(default, rename = "versionMTP")]
+    pub version_mtp: Option<i32>,
+    /// Optional MTP hash value hex (`mtpHashValue`).
+    #[serde(default, rename = "mtpHashValue")]
+    pub mtp_hash_value: Option<String>,
     /// Compact difficulty target hex (`nBits`).
     pub bits: String,
     /// Mining difficulty.

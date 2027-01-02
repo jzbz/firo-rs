@@ -15,6 +15,10 @@ pub const MESSAGE_HEADER_SIZE: usize = 24;
 /// Maximum length of the null-padded ASCII command field in bytes.
 pub const COMMAND_SIZE: usize = 12;
 
+/// Default maximum P2P protocol message payload size (`MAX_PROTOCOL_MESSAGE_LENGTH = 4_000_000`
+/// in Firo Core `src/net.h`).
+pub const MAX_PROTOCOL_MESSAGE_LENGTH: usize = 4_000_000;
+
 /// Maximum P2P message payload size (32 MiB, matching Firo Core `MAX_SIZE = 0x02000000`).
 pub const MAX_MESSAGE_PAYLOAD: usize = 32 * 1024 * 1024;
 

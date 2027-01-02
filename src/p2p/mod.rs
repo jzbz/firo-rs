@@ -25,8 +25,8 @@ pub mod peer;
 
 pub use error::P2pError;
 pub use frame::{
-    COMMAND_SIZE, MAX_MESSAGE_PAYLOAD, MESSAGE_HEADER_SIZE, MessageHeader, RawMessage,
-    payload_checksum,
+    COMMAND_SIZE, MAX_MESSAGE_PAYLOAD, MAX_PROTOCOL_MESSAGE_LENGTH, MESSAGE_HEADER_SIZE,
+    MessageHeader, RawMessage, payload_checksum,
 };
 pub use messages::{
     AddrV2, AddrV2Entry, BlockLocatorMessage, DEFAULT_CADDR_TIME, DEFAULT_USER_AGENT,
@@ -320,6 +320,27 @@ mod tests {
         ];
         let bad_raw = RawMessage::new(Network::Mainnet.magic(), "addrv2", bad_payload);
         assert!(NetworkMessage::from_raw(&bad_raw, Network::Mainnet).is_err());
+
+        // BIP155 CJDNS must start with 0xfc and IPv6 must not be IPv4-mapped.
+        assert_eq!(
+            DEFAULT_USER_AGENT,
+            concat!("/firo-rs:", env!("CARGO_PKG_VERSION"), "/")
+        );
+        let bad_cjdns = NetworkMessage::AddrV2(vec![AddrV2Entry {
+            timestamp: 1,
+            services: ServiceFlags::NONE,
+            addr: AddrV2::Cjdns(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 1)),
+            port: 8168,
+        }]);
+        assert!(bad_cjdns.to_raw(Network::Mainnet).is_err());
+
+        let mapped_ipv6 = NetworkMessage::AddrV2(vec![AddrV2Entry {
+            timestamp: 1,
+            services: ServiceFlags::NONE,
+            addr: AddrV2::Ipv6(Ipv4Addr::new(1, 2, 3, 4).to_ipv6_mapped()),
+            port: 8168,
+        }]);
+        assert!(mapped_ipv6.to_raw(Network::Mainnet).is_err());
     }
 
     #[tokio::test]
@@ -519,5 +540,55 @@ mod tests {
             }
         }
         burst_writer.await.unwrap();
+
+        // 3. InvalidMagic poisons the stream so trailing garbage cannot be parsed as a frame,
+        //    and ping() preserves > 64 unrelated inbound frames in exact order without loss.
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let poison_writer = tokio::spawn(async move {
+            let (mut s, _) = listener3.accept().await.unwrap();
+            let mut bad_wire = vec![0xde, 0xad, 0xbe, 0xef];
+            bad_wire.extend_from_slice(&[0u8; 20]);
+            bad_wire.extend_from_slice(
+                &NetworkMessage::Ping(7)
+                    .to_raw(Network::Mainnet)
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+            );
+            s.write_all(&bad_wire).await.unwrap();
+        });
+        let stream3 = tokio::net::TcpStream::connect(addr3).await.unwrap();
+        let mut peer3 =
+            PeerConnection::from_stream(stream3, Network::Mainnet, Duration::from_secs(2));
+        assert!(matches!(
+            peer3.recv().await,
+            Err(P2pError::InvalidMagic { .. })
+        ));
+        assert!(matches!(peer3.recv().await, Err(P2pError::Io(_))));
+        poison_writer.await.unwrap();
+
+        let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr4 = listener4.local_addr().unwrap();
+        let ping_srv = tokio::spawn(async move {
+            let (stream, _) = listener4.accept().await.unwrap();
+            let mut peer =
+                PeerConnection::from_stream(stream, Network::Regtest, Duration::from_secs(5));
+            let NetworkMessage::Ping(nonce) = peer.recv().await.unwrap() else {
+                panic!("expected ping");
+            };
+            for i in 0..80u64 {
+                peer.send(&NetworkMessage::FeeFilter(i)).await.unwrap();
+            }
+            peer.send(&NetworkMessage::Pong(nonce)).await.unwrap();
+        });
+        let stream4 = tokio::net::TcpStream::connect(addr4).await.unwrap();
+        let mut peer4 =
+            PeerConnection::from_stream(stream4, Network::Regtest, Duration::from_secs(5));
+        peer4.ping(0x4242).await.unwrap();
+        for i in 0..80u64 {
+            assert_eq!(peer4.recv().await.unwrap(), NetworkMessage::FeeFilter(i));
+        }
+        ping_srv.await.unwrap();
     }
 }

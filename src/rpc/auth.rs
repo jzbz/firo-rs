@@ -1,7 +1,8 @@
 //! Authentication mechanisms for `firod` JSON-RPC connections.
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -9,9 +10,13 @@ use std::path::{Path, PathBuf};
 use crate::primitives::Network;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use zeroize::Zeroize;
+use std::io::Read as _;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::rpc::error::RpcError;
+
+/// Maximum `.cookie` file size read from disk (4 KiB).
+const MAX_COOKIE_FILE_BYTES: u64 = 4096;
 
 /// Authentication credentials for a `firod` JSON-RPC endpoint.
 #[derive(Clone, PartialEq, Eq)]
@@ -73,26 +78,38 @@ impl RpcAuth {
         match self {
             Self::None => Ok(None),
             Self::UserPass { username, password } => {
-                let mut raw = format!("{username}:{password}");
-                let mut encoded = STANDARD.encode(raw.as_bytes());
+                if username.contains(':')
+                    || username.bytes().any(|b| b.is_ascii_control())
+                    || password.bytes().any(|b| b.is_ascii_control())
+                {
+                    return Err(RpcError::InvalidParameter(
+                        "RPC username/password contains invalid characters".to_string(),
+                    ));
+                }
+                let mut raw = Zeroizing::new(format!("{username}:{password}"));
+                let mut encoded = Zeroizing::new(STANDARD.encode(raw.as_bytes()));
                 raw.zeroize();
-                let header = format!("Basic {encoded}");
+                let header = format!("Basic {}", encoded.as_str());
                 encoded.zeroize();
                 Ok(Some(header))
             }
             Self::CookieFile(path) => {
-                let mut contents = std::fs::read_to_string(path).map_err(RpcError::CookieIo)?;
-                let trimmed = contents.trim();
-                let res = if trimmed.contains(':') {
-                    let mut encoded = STANDARD.encode(trimmed.as_bytes());
-                    let header = format!("Basic {encoded}");
-                    encoded.zeroize();
-                    Ok(Some(header))
-                } else {
-                    Err(RpcError::InvalidCookieFormat)
-                };
-                contents.zeroize();
-                res
+                let meta = std::fs::metadata(path).map_err(RpcError::CookieIo)?;
+                if !meta.is_file() {
+                    return Err(RpcError::InvalidCookieFormat);
+                }
+                if meta.len() > MAX_COOKIE_FILE_BYTES {
+                    return Err(RpcError::InvalidCookieFormat);
+                }
+                let file = std::fs::File::open(path).map_err(RpcError::CookieIo)?;
+                let mut raw_bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+                file.take(MAX_COOKIE_FILE_BYTES + 1)
+                    .read_to_end(&mut raw_bytes)
+                    .map_err(RpcError::CookieIo)?;
+                if raw_bytes.len() as u64 > MAX_COOKIE_FILE_BYTES {
+                    return Err(RpcError::InvalidCookieFormat);
+                }
+                encode_cookie_bytes(&raw_bytes).map(Some)
             }
         }
     }
@@ -100,26 +117,44 @@ impl RpcAuth {
     /// Async counterpart to [`Self::authorization_header`] that uses `tokio::fs` for
     /// [`Self::CookieFile`] so async RPC calls never block Tokio worker threads.
     pub async fn authorization_header_async(&self) -> Result<Option<String>, RpcError> {
+        use tokio::io::AsyncReadExt as _;
         match self {
             Self::None | Self::UserPass { .. } => self.authorization_header(),
             Self::CookieFile(path) => {
-                let mut contents = tokio::fs::read_to_string(path)
+                let meta = tokio::fs::metadata(path)
                     .await
                     .map_err(RpcError::CookieIo)?;
-                let trimmed = contents.trim();
-                let res = if trimmed.contains(':') {
-                    let mut encoded = STANDARD.encode(trimmed.as_bytes());
-                    let header = format!("Basic {encoded}");
-                    encoded.zeroize();
-                    Ok(Some(header))
-                } else {
-                    Err(RpcError::InvalidCookieFormat)
-                };
-                contents.zeroize();
-                res
+                if !meta.is_file() || meta.len() > MAX_COOKIE_FILE_BYTES {
+                    return Err(RpcError::InvalidCookieFormat);
+                }
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(RpcError::CookieIo)?;
+                let mut raw_bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+                file.take(MAX_COOKIE_FILE_BYTES + 1)
+                    .read_to_end(&mut raw_bytes)
+                    .await
+                    .map_err(RpcError::CookieIo)?;
+                if raw_bytes.len() as u64 > MAX_COOKIE_FILE_BYTES {
+                    return Err(RpcError::InvalidCookieFormat);
+                }
+                encode_cookie_bytes(&raw_bytes).map(Some)
             }
         }
     }
+}
+
+fn encode_cookie_bytes(raw_bytes: &[u8]) -> Result<String, RpcError> {
+    let text = core::str::from_utf8(raw_bytes).map_err(|_| RpcError::InvalidCookieFormat)?;
+    let trimmed = text.trim();
+    let Some((user, pass)) = trimmed.split_once(':') else {
+        return Err(RpcError::InvalidCookieFormat);
+    };
+    if user.is_empty() || pass.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
+        return Err(RpcError::InvalidCookieFormat);
+    }
+    let encoded = Zeroizing::new(STANDARD.encode(trimmed.as_bytes()));
+    Ok(format!("Basic {}", encoded.as_str()))
 }
 
 /// Computes the conventional `firod` `.cookie` file path inside `data_dir` for `network`.

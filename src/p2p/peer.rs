@@ -16,7 +16,8 @@ use tokio::net::TcpStream;
 
 use crate::p2p::error::P2pError;
 use crate::p2p::frame::{
-    MAX_MESSAGE_PAYLOAD, MESSAGE_HEADER_SIZE, MessageHeader, payload_checksum,
+    MAX_MESSAGE_PAYLOAD, MAX_PROTOCOL_MESSAGE_LENGTH, MESSAGE_HEADER_SIZE, MessageHeader,
+    payload_checksum,
 };
 use crate::p2p::messages::{
     BlockLocatorMessage, DEFAULT_USER_AGENT, Inventory, MIN_PEER_PROTO_VERSION, NetworkMessage,
@@ -29,6 +30,10 @@ const MAX_HANDSHAKE_FRAMES: usize = 128;
 const MAX_PRE_HANDSHAKE_BUFFERED_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum unrelated frames skipped while awaiting a `pong` response.
 const MAX_PING_FRAMES: usize = 1024;
+/// Maximum post-handshake buffered message count while awaiting `pong`.
+const MAX_BUFFERED_MESSAGES: usize = 256;
+/// Maximum post-handshake buffered payload bytes while awaiting `pong` (4 MiB).
+const MAX_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
 
 /// Configuration for connecting to and handshaking with a Firo P2P peer.
 #[derive(Debug, Clone)]
@@ -58,6 +63,10 @@ pub struct PeerConfig {
     pub send_addrv2: bool,
     /// Whether to send `sendheaders` (BIP130) immediately after completing the handshake.
     pub send_headers: bool,
+    /// Maximum post-handshake frame payload accepted on this connection
+    /// (defaults to [`MAX_PROTOCOL_MESSAGE_LENGTH`] = 4 MB; may be raised up to
+    /// [`MAX_MESSAGE_PAYLOAD`] = 32 MiB).
+    pub max_payload_bytes: usize,
 }
 
 impl PeerConfig {
@@ -83,6 +92,7 @@ impl PeerConfig {
             min_peer_protocol_version: MIN_PEER_PROTO_VERSION,
             send_addrv2: false,
             send_headers: false,
+            max_payload_bytes: MAX_PROTOCOL_MESSAGE_LENGTH,
         }
     }
 
@@ -125,9 +135,12 @@ pub struct PeerConnection {
     stream: TcpStream,
     network: Network,
     timeout: Duration,
+    max_payload_bytes: usize,
     peer_version: Option<VersionMessage>,
     peer_supports_addrv2: bool,
-    buffered: VecDeque<NetworkMessage>,
+    poisoned: bool,
+    buffered: VecDeque<(NetworkMessage, usize)>,
+    buffered_bytes: usize,
     read_buf: Vec<u8>,
     read_pos: usize,
 }
@@ -142,6 +155,7 @@ impl PeerConnection {
             .await
             .map_err(|_| P2pError::Timeout)??;
         let mut conn = Self::from_stream(stream, config.network, config.timeout);
+        conn.set_max_payload_bytes(config.max_payload_bytes);
         conn.handshake_outbound(config).await?;
         Ok(conn)
     }
@@ -152,12 +166,22 @@ impl PeerConnection {
             stream,
             network,
             timeout,
+            max_payload_bytes: MAX_PROTOCOL_MESSAGE_LENGTH,
             peer_version: None,
             peer_supports_addrv2: false,
+            poisoned: false,
             buffered: VecDeque::new(),
+            buffered_bytes: 0,
             read_buf: Vec::new(),
             read_pos: 0,
         }
+    }
+
+    /// Updates the maximum post-handshake frame payload size accepted on this connection
+    /// (clamped to `1024..=MAX_MESSAGE_PAYLOAD`).
+    #[inline]
+    pub fn set_max_payload_bytes(&mut self, max_bytes: usize) {
+        self.max_payload_bytes = max_bytes.clamp(1024, MAX_MESSAGE_PAYLOAD);
     }
 
     /// Returns the Firo network of this connection.
@@ -203,10 +227,37 @@ impl PeerConnection {
 
     /// Sends one typed [`NetworkMessage`] over the TCP stream.
     pub async fn send(&mut self, msg: &NetworkMessage) -> Result<(), P2pError> {
+        if self.poisoned {
+            return Err(Self::poisoned_err());
+        }
         let raw = msg.to_raw(self.network)?;
-        tokio::time::timeout(self.timeout, raw.write_to(&mut self.stream))
-            .await
-            .map_err(|_| P2pError::Timeout)?
+        match tokio::time::timeout(self.timeout, raw.write_to(&mut self.stream)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.poisoned = true;
+                Err(e)
+            }
+            Err(_) => {
+                self.poisoned = true;
+                Err(P2pError::Timeout)
+            }
+        }
+    }
+
+    #[inline]
+    fn poisoned_err() -> P2pError {
+        P2pError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "P2P stream desynchronized after framing or write error",
+        ))
+    }
+
+    #[inline]
+    fn poison_stream(&mut self) {
+        self.poisoned = true;
+        self.read_buf.clear();
+        self.read_buf.shrink_to(0);
+        self.read_pos = 0;
     }
 
     #[inline]
@@ -215,7 +266,7 @@ impl PeerConnection {
     }
 
     /// Advances the read cursor by `n` bytes, compacting amortized O(1) and
-    /// shrinking excess capacity once the buffer empties.
+    /// shrinking excess capacity once the buffer empties or shrinks significantly.
     fn consume_read_buf(&mut self, n: usize) {
         self.read_pos += n;
         if self.read_pos == self.read_buf.len() {
@@ -230,24 +281,30 @@ impl PeerConnection {
             self.read_buf.copy_within(self.read_pos.., 0);
             self.read_buf.truncate(self.read_buf.len() - self.read_pos);
             self.read_pos = 0;
+            let min_keep = self.read_buf.len().max(READ_BUF_COMPACT_THRESHOLD);
+            if self.read_buf.capacity() > min_keep.saturating_mul(2) {
+                self.read_buf.shrink_to(min_keep);
+            }
         }
     }
 
     /// Reads one bounded chunk from the socket into `self.read_buf`.
     async fn read_more_bounded(&mut self, target_frame_bytes: usize) -> Result<usize, P2pError> {
-        if self.read_buf.len() == self.read_buf.capacity() {
-            if self.read_pos > 0 && self.read_pos * 2 >= self.read_buf.len() {
-                self.read_buf.copy_within(self.read_pos.., 0);
-                self.read_buf.truncate(self.read_buf.len() - self.read_pos);
-                self.read_pos = 0;
-            }
-            if self.read_buf.len() == self.read_buf.capacity() {
-                let remaining = target_frame_bytes.saturating_sub(self.unread_len());
-                let grow = remaining.clamp(4 * 1024, READ_BUF_COMPACT_THRESHOLD);
-                self.read_buf.reserve(grow);
-            }
+        if self.read_pos > 0 && self.read_pos * 2 >= self.read_buf.len() {
+            self.read_buf.copy_within(self.read_pos.., 0);
+            self.read_buf.truncate(self.read_buf.len() - self.read_pos);
+            self.read_pos = 0;
         }
-        Ok(self.stream.read_buf(&mut self.read_buf).await?)
+        let remaining = target_frame_bytes.saturating_sub(self.unread_len());
+        let step = remaining.clamp(4 * 1024, READ_BUF_COMPACT_THRESHOLD);
+        let spare = self.read_buf.capacity() - self.read_buf.len();
+        if spare == 0 {
+            self.read_buf.reserve(step);
+        }
+        let max_chunk =
+            (self.read_buf.capacity() - self.read_buf.len()).min(READ_BUF_COMPACT_THRESHOLD);
+        let mut take_stream = (&mut self.stream).take(max_chunk as u64);
+        Ok(take_stream.read_buf(&mut self.read_buf).await?)
     }
 
     /// Reads the next framed [`NetworkMessage`] directly from `self.read_buf` without copying
@@ -256,6 +313,9 @@ impl PeerConnection {
         &mut self,
         max_payload: usize,
     ) -> Result<(NetworkMessage, usize), P2pError> {
+        if self.poisoned {
+            return Err(Self::poisoned_err());
+        }
         let expected_magic = self.network.magic();
         while self.unread_len() < MESSAGE_HEADER_SIZE {
             let n = self.read_more_bounded(MESSAGE_HEADER_SIZE).await?;
@@ -273,7 +333,7 @@ impl PeerConnection {
             .unwrap();
         let header = MessageHeader::from_bytes(&header_bytes);
         if header.magic != expected_magic {
-            self.consume_read_buf(MESSAGE_HEADER_SIZE);
+            self.poison_stream();
             return Err(P2pError::InvalidMagic {
                 expected: expected_magic,
                 got: header.magic,
@@ -282,13 +342,13 @@ impl PeerConnection {
         let command = match header.command_str() {
             Ok(c) => c.to_string(),
             Err(e) => {
-                self.consume_read_buf(MESSAGE_HEADER_SIZE);
+                self.poison_stream();
                 return Err(e);
             }
         };
         let payload_len = header.length as usize;
         if payload_len > max_payload {
-            self.consume_read_buf(MESSAGE_HEADER_SIZE);
+            self.poison_stream();
             return Err(P2pError::PayloadTooLarge {
                 size: payload_len,
                 max: max_payload,
@@ -310,7 +370,7 @@ impl PeerConnection {
         let payload_end = self.read_pos + total_len;
         let actual_checksum = payload_checksum(&self.read_buf[payload_start..payload_end]);
         if actual_checksum != header.checksum {
-            self.consume_read_buf(total_len);
+            self.poison_stream();
             return Err(P2pError::InvalidChecksum {
                 expected: actual_checksum,
                 got: header.checksum,
@@ -350,7 +410,8 @@ impl PeerConnection {
     /// Reads the next [`NetworkMessage`] directly from the wire without applying an outer timeout
     /// (callers bound it with `tokio::time::timeout`).
     async fn recv_wire_raw(&mut self) -> Result<(NetworkMessage, usize), P2pError> {
-        self.recv_wire_raw_with_limit(MAX_MESSAGE_PAYLOAD).await
+        let limit = self.max_payload_bytes;
+        self.recv_wire_raw_with_limit(limit).await
     }
 
     /// Reads the next [`NetworkMessage`] directly from the wire, bypassing `self.buffered`.
@@ -363,14 +424,22 @@ impl PeerConnection {
 
     /// Sends one typed [`NetworkMessage`] without an outer timeout (for deadline-wrapped flows).
     async fn send_unbounded(&mut self, msg: &NetworkMessage) -> Result<(), P2pError> {
+        if self.poisoned {
+            return Err(Self::poisoned_err());
+        }
         let raw = msg.to_raw(self.network)?;
-        raw.write_to(&mut self.stream).await
+        if let Err(e) = raw.write_to(&mut self.stream).await {
+            self.poisoned = true;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Receives and decodes the next [`NetworkMessage`] from the peer, draining any messages
-    /// buffered during the handshake before reading from the TCP stream.
+    /// buffered during handshake or `ping` before reading from the TCP stream.
     pub async fn recv(&mut self) -> Result<NetworkMessage, P2pError> {
-        if let Some(msg) = self.buffered.pop_front() {
+        if let Some((msg, sz)) = self.buffered.pop_front() {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(sz);
             return Ok(msg);
         }
         self.recv_wire().await
@@ -399,7 +468,8 @@ impl PeerConnection {
         receiver: TimestampedNetAddr,
     ) -> Result<VersionMessage, P2pError> {
         let deadline = self.timeout;
-        tokio::time::timeout(deadline, async {
+        self.set_max_payload_bytes(config.max_payload_bytes);
+        let res = tokio::time::timeout(deadline, async {
             let our_version = config.build_version_for(receiver);
             self.send_unbounded(&NetworkMessage::Version(our_version))
                 .await?;
@@ -484,7 +554,8 @@ impl PeerConnection {
                                 <= MAX_PRE_HANDSHAKE_BUFFERED_BYTES
                         {
                             buffered_bytes += payload_len;
-                            self.buffered.push_back(other);
+                            self.buffered_bytes += payload_len;
+                            self.buffered.push_back((other, payload_len));
                         }
                     }
                 }
@@ -500,8 +571,13 @@ impl PeerConnection {
             self.peer_version = Some(v.clone());
             Ok(v)
         })
-        .await
-        .map_err(|_| P2pError::Timeout)?
+        .await;
+        if let Ok(inner) = res {
+            inner
+        } else {
+            self.poisoned = true;
+            Err(P2pError::Timeout)
+        }
     }
 
     /// Executes an inbound `version`/`verack` handshake (receives peer's `version` first,
@@ -512,7 +588,8 @@ impl PeerConnection {
     ) -> Result<VersionMessage, P2pError> {
         let remote = self.stream.peer_addr()?;
         let deadline = self.timeout;
-        tokio::time::timeout(deadline, async {
+        self.set_max_payload_bytes(config.max_payload_bytes);
+        let res = tokio::time::timeout(deadline, async {
             let (first, _) = self
                 .recv_wire_raw_with_limit(MAX_PRE_HANDSHAKE_FRAME_PAYLOAD)
                 .await?;
@@ -595,7 +672,8 @@ impl PeerConnection {
                                 <= MAX_PRE_HANDSHAKE_BUFFERED_BYTES
                         {
                             buffered_bytes += payload_len;
-                            self.buffered.push_back(other);
+                            self.buffered_bytes += payload_len;
+                            self.buffered.push_back((other, payload_len));
                         }
                     }
                 }
@@ -606,46 +684,49 @@ impl PeerConnection {
             self.peer_version = Some(peer_v.clone());
             Ok(peer_v)
         })
-        .await
-        .map_err(|_| P2pError::Timeout)?
+        .await;
+        if let Ok(inner) = res {
+            inner
+        } else {
+            self.poisoned = true;
+            Err(P2pError::Timeout)
+        }
     }
 
     /// Sends a `ping` message and waits until the matching `pong` is returned within a total
-    /// `self.timeout` deadline, re-buffering unrelated inbound messages so callers receive them
-    /// in order on subsequent [`Self::recv`] calls.
+    /// `self.timeout` deadline, appending unrelated inbound wire messages directly onto
+    /// `self.buffered` (bounded by message count and byte budget) so no buffered messages are
+    /// lost on timeout or future cancellation.
     pub async fn ping(&mut self, nonce: u64) -> Result<(), P2pError> {
         let deadline = self.timeout;
-        let mut stashed = VecDeque::new();
-        let res = tokio::time::timeout(deadline, async {
-            self.send_unbounded(&NetworkMessage::Ping(nonce)).await?;
+        // Write the ping frame first (poisoning the stream if the write itself times out).
+        self.send(&NetworkMessage::Ping(nonce)).await?;
+
+        tokio::time::timeout(deadline, async {
             for _ in 0..MAX_PING_FRAMES {
-                let msg = if let Some(m) = self.buffered.pop_front() {
-                    m
-                } else {
-                    self.recv_wire_raw().await?.0
-                };
+                let (msg, payload_len) = self.recv_wire_raw().await?;
                 match msg {
                     NetworkMessage::Pong(n) if n == nonce => return Ok(()),
                     NetworkMessage::Ping(other) => {
                         self.send_unbounded(&NetworkMessage::Pong(other)).await?;
                     }
                     other => {
-                        if stashed.len() < 64 {
-                            stashed.push_back(other);
+                        if self.buffered.len() >= MAX_BUFFERED_MESSAGES
+                            || self.buffered_bytes.saturating_add(payload_len) > MAX_BUFFERED_BYTES
+                        {
+                            return Err(P2pError::Io(std::io::Error::other(
+                                "inbound P2P buffer limit exceeded while awaiting pong",
+                            )));
                         }
+                        self.buffered_bytes += payload_len;
+                        self.buffered.push_back((other, payload_len));
                     }
                 }
             }
             Err(P2pError::Timeout)
         })
         .await
-        .map_err(|_| P2pError::Timeout);
-
-        // Preserve original message order by placing stashed messages ahead of remaining buffered ones.
-        while let Some(msg) = stashed.pop_back() {
-            self.buffered.push_front(msg);
-        }
-        res?
+        .map_err(|_| P2pError::Timeout)?
     }
 
     /// Sends a `getheaders` request starting from `locator_hashes` up to `stop_hash`.
