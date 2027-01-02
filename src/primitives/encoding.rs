@@ -72,10 +72,22 @@ pub trait Read {
     /// Reads exactly `buf.len()` bytes or returns an error.
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), EncodeError>;
 
+    /// Returns an exact upper bound on unread bytes remaining in the input when known
+    /// (such as for in-memory `&[u8]` slices), or `None` for unbounded streaming readers.
+    #[inline]
+    fn remaining_hint(&self) -> Option<usize> {
+        None
+    }
+
     /// Reads exactly `len` bytes into a `Vec<u8>`, growing in bounded chunks for streaming
     /// readers or copying directly in a single allocation for in-memory slices.
     fn read_vec(&mut self, len: usize) -> Result<Vec<u8>, EncodeError> {
         const CHUNK_SIZE: usize = 64 * 1024;
+        if let Some(rem) = self.remaining_hint()
+            && rem < len
+        {
+            return Err(EncodeError::UnexpectedEof);
+        }
         let mut buf = Vec::with_capacity(len.min(CHUNK_SIZE));
         while buf.len() < len {
             let step = (len - buf.len()).min(CHUNK_SIZE);
@@ -84,6 +96,55 @@ pub trait Read {
             self.read_exact(&mut buf[old_len..old_len + step])?;
         }
         Ok(buf)
+    }
+}
+
+/// Reader wrapper enforcing a cumulative byte-read budget (such as [`MAX_VEC_SIZE`])
+/// across an entire decoded consensus object (`Transaction` or `Block`).
+pub(crate) struct LimitedReader<'a, R: Read + ?Sized> {
+    inner: &'a mut R,
+    limit: usize,
+    consumed: usize,
+}
+
+impl<'a, R: Read + ?Sized> LimitedReader<'a, R> {
+    #[inline]
+    pub(crate) const fn new(inner: &'a mut R, limit: usize) -> Self {
+        Self {
+            inner,
+            limit,
+            consumed: 0,
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, bytes: usize) -> Result<(), EncodeError> {
+        let next = self.consumed.saturating_add(bytes);
+        if next > self.limit {
+            return Err(EncodeError::OversizedVector { len: next as u64 });
+        }
+        self.consumed = next;
+        Ok(())
+    }
+}
+
+impl<R: Read + ?Sized> Read for LimitedReader<'_, R> {
+    #[inline]
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), EncodeError> {
+        self.charge(buf.len())?;
+        self.inner.read_exact(buf)
+    }
+
+    #[inline]
+    fn remaining_hint(&self) -> Option<usize> {
+        let rem_budget = self.limit.saturating_sub(self.consumed);
+        self.inner.remaining_hint().map(|r| r.min(rem_budget))
+    }
+
+    #[inline]
+    fn read_vec(&mut self, len: usize) -> Result<Vec<u8>, EncodeError> {
+        self.charge(len)?;
+        self.inner.read_vec(len)
     }
 }
 
@@ -103,6 +164,11 @@ impl Read for &[u8] {
         buf.copy_from_slice(head);
         *self = tail;
         Ok(())
+    }
+
+    #[inline]
+    fn remaining_hint(&self) -> Option<usize> {
+        Some(self.len())
     }
 
     #[inline]
@@ -139,7 +205,7 @@ pub struct ByteCounter(pub usize);
 impl Write for ByteCounter {
     #[inline]
     fn write_all(&mut self, buf: &[u8]) -> Result<(), EncodeError> {
-        self.0 += buf.len();
+        self.0 = self.0.saturating_add(buf.len());
         Ok(())
     }
 }
@@ -188,7 +254,8 @@ pub trait Decodable: Sized {
 /// Prefer this over [`serialize`] for fallible [`Encodable`] types such as
 /// [`MtpHashData`](crate::primitives::MtpHashData) or complex consensus structures.
 pub fn try_serialize<T: Encodable + ?Sized>(value: &T) -> Result<Vec<u8>, EncodeError> {
-    let mut buf = Vec::with_capacity(64);
+    let cap = try_serialized_size(value)?;
+    let mut buf = Vec::with_capacity(cap);
     value.consensus_encode(&mut buf)?;
     Ok(buf)
 }
@@ -198,7 +265,8 @@ pub fn try_serialize<T: Encodable + ?Sized>(value: &T) -> Result<Vec<u8>, Encode
 /// Discards any [`EncodeError`] returned by `consensus_encode`; use [`try_serialize`]
 /// when encoding fallible types.
 pub fn serialize<T: Encodable + ?Sized>(value: &T) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64);
+    let cap = serialized_size(value);
+    let mut buf = Vec::with_capacity(cap);
     let _ = value.consensus_encode(&mut buf);
     buf
 }
@@ -470,13 +538,17 @@ pub fn decode_vec<T: Decodable, R: Read + ?Sized>(reader: &mut R) -> Result<Vec<
         return Err(EncodeError::OversizedVector { len: count });
     }
     let total = count as usize;
-    let mut items = Vec::with_capacity(total.min(STEP));
+    let initial_cap = reader
+        .remaining_hint()
+        .map_or_else(|| total.min(STEP), |rem| total.min(STEP).min(rem));
+    let mut items = Vec::with_capacity(initial_cap);
     for _ in 0..total {
+        let item = T::consensus_decode(reader)?;
         if items.len() == items.capacity() {
             let remaining = total - items.len();
             items.reserve_exact(remaining.min(items.capacity().max(STEP)));
         }
-        items.push(T::consensus_decode(reader)?);
+        items.push(item);
     }
     Ok(items)
 }

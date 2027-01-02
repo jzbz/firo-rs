@@ -82,10 +82,11 @@ impl Amount {
         if s.is_empty() {
             return Err(AmountError::InvalidFormat);
         }
-        if s.starts_with('-') {
-            return Err(AmountError::Negative);
-        }
-        let s = s.strip_prefix('+').unwrap_or(s);
+        let (is_neg, s) = if let Some(rest) = s.strip_prefix('-') {
+            (true, rest)
+        } else {
+            (false, s.strip_prefix('+').unwrap_or(s))
+        };
         if s.is_empty() {
             return Err(AmountError::InvalidFormat);
         }
@@ -98,21 +99,23 @@ impl Amount {
             }
             None => (s, ""),
         };
+        if !whole_str.bytes().all(|b| b.is_ascii_digit())
+            || !frac_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(AmountError::InvalidFormat);
+        }
+        if is_neg {
+            return Err(AmountError::Negative);
+        }
 
         let whole: u64 = if whole_str.is_empty() {
             0
         } else {
-            if !whole_str.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(AmountError::InvalidFormat);
-            }
             whole_str.parse().map_err(|_| AmountError::Overflow)?
         };
 
         let mut frac: u64 = 0;
         if !frac_str.is_empty() {
-            if !frac_str.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(AmountError::InvalidFormat);
-            }
             let parsed: u64 = frac_str.parse().map_err(|_| AmountError::Overflow)?;
             let scale = 10u64.pow((8 - frac_str.len()) as u32);
             frac = parsed.checked_mul(scale).ok_or(AmountError::Overflow)?;

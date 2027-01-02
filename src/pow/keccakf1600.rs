@@ -14,44 +14,59 @@ pub fn keccakf1600(st: &mut [u64; 25]) {
     Keccak::new().with_f1600(|f| f(st));
 }
 
+#[inline]
+fn run_keccakf1600_x4_on_backend<B: Backend>(states: &mut [[u64; 25]; 4]) {
+    let par_fn = B::get_par_f1600();
+    let mut par_buf = ParState1600::<B>::default();
+    let width = par_buf.len();
+    if width == 4 {
+        par_buf.copy_from_slice(states);
+        par_fn(&mut par_buf);
+        states.copy_from_slice(par_buf.as_slice());
+    } else if width > 1 && width < 4 {
+        let mut offset = 0usize;
+        while offset + width <= 4 {
+            par_buf.copy_from_slice(&states[offset..offset + width]);
+            par_fn(&mut par_buf);
+            states[offset..offset + width].copy_from_slice(par_buf.as_slice());
+            offset += width;
+        }
+        let f1 = B::get_f1600();
+        for st in &mut states[offset..] {
+            f1(st);
+        }
+    } else {
+        let f1 = B::get_f1600();
+        for st in states.iter_mut() {
+            f1(st);
+        }
+    }
+}
+
+/// Resolves the fastest runtime-detected 4-way parallel `Keccak-f[1600]` backend function
+/// pointer once so hot loops (`EpochContext::calculate_dataset_item_2048`) avoid repeated
+/// per-call CPUID feature dispatch.
+#[inline]
+pub fn resolve_keccakf1600_x4() -> fn(&mut [[u64; 25]; 4]) {
+    struct Resolver<'a>(&'a mut Option<fn(&mut [[u64; 25]; 4])>);
+
+    impl BackendClosure for Resolver<'_> {
+        #[inline]
+        fn call_once<B: Backend>(self) {
+            *self.0 = Some(run_keccakf1600_x4_on_backend::<B>);
+        }
+    }
+
+    let mut out = None;
+    Keccak::new().with_backend(Resolver(&mut out));
+    out.expect("Keccak::with_backend invokes closure")
+}
+
 /// In-place 4-way parallel 24-round `Keccak-f[1600]` permutation across 4 independent
 /// 25-lane states (uses AVX2/AVX-512 4-way `times4` when available on `x86_64`).
 #[inline]
 pub fn keccakf1600_x4(states: &mut [[u64; 25]; 4]) {
-    struct X4<'a>(&'a mut [[u64; 25]; 4]);
-
-    impl BackendClosure for X4<'_> {
-        #[inline]
-        fn call_once<B: Backend>(self) {
-            let par_fn = B::get_par_f1600();
-            let mut par_buf = ParState1600::<B>::default();
-            let width = par_buf.len();
-            if width == 4 {
-                par_buf.copy_from_slice(self.0);
-                par_fn(&mut par_buf);
-                self.0.copy_from_slice(par_buf.as_slice());
-            } else if width > 1 && width < 4 {
-                let mut offset = 0usize;
-                while offset + width <= 4 {
-                    par_buf.copy_from_slice(&self.0[offset..offset + width]);
-                    par_fn(&mut par_buf);
-                    self.0[offset..offset + width].copy_from_slice(par_buf.as_slice());
-                    offset += width;
-                }
-                let f1 = B::get_f1600();
-                for st in &mut self.0[offset..] {
-                    f1(st);
-                }
-            } else {
-                let f1 = B::get_f1600();
-                for st in self.0.iter_mut() {
-                    f1(st);
-                }
-            }
-        }
-    }
-
-    Keccak::new().with_backend(X4(states));
+    (resolve_keccakf1600_x4())(states);
 }
 
 /// Dispatches the single-lane `Keccak-f[1600]` backend once and invokes `body` with
@@ -94,9 +109,9 @@ pub fn keccak512_words16(words: &[u32; 16]) -> [u32; 16] {
 }
 
 /// Computes `Keccak-512` in parallel across 4 independent 64-byte (`16 x u32`) Ethash items
-/// in place, leveraging 4-way AVX2/AVX-512 `times4` permutations when available.
+/// in place using a caller-resolved 4-way `f1600_x4` permutation function pointer.
 #[inline]
-pub fn keccak512_words16_x4(items: &mut [[u32; 16]; 4]) {
+pub fn keccak512_words16_x4_with(items: &mut [[u32; 16]; 4], f1600_x4: fn(&mut [[u64; 25]; 4])) {
     let mut sts = [[0u64; 25]; 4];
     for (st, words) in sts.iter_mut().zip(items.iter()) {
         for i in 0..8 {
@@ -104,7 +119,7 @@ pub fn keccak512_words16_x4(items: &mut [[u32; 16]; 4]) {
         }
         st[8] = 0x8000_0000_0000_0001;
     }
-    keccakf1600_x4(&mut sts);
+    f1600_x4(&mut sts);
     for (words, st) in items.iter_mut().zip(sts.iter()) {
         for i in 0..8 {
             let w = st[i];
@@ -112,6 +127,13 @@ pub fn keccak512_words16_x4(items: &mut [[u32; 16]; 4]) {
             words[i * 2 + 1] = (w >> 32) as u32;
         }
     }
+}
+
+/// Computes `Keccak-512` in parallel across 4 independent 64-byte (`16 x u32`) Ethash items
+/// in place, leveraging 4-way AVX2/AVX-512 `times4` permutations when available.
+#[inline]
+pub fn keccak512_words16_x4(items: &mut [[u32; 16]; 4]) {
+    keccak512_words16_x4_with(items, resolve_keccakf1600_x4());
 }
 
 #[cfg(test)]

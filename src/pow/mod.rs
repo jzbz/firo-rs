@@ -25,7 +25,7 @@ pub use ethash::{
     full_dataset_num_items, light_cache_num_items,
 };
 pub use firopow::{
-    FiroPowResult, NUM_CACHE_ACCESSES, NUM_LANES, NUM_MATH_OPERATIONS, NUM_REGS, NUM_ROUNDS,
-    PERIOD_LENGTH, PowError, compact_bits_to_boundary, firopow_hash, firopow_hash_light,
-    hash_final, hash_seed, reverse_32, verify, verify_header,
+    FiroPowResult, MAX_PROGPOW_HEIGHT, NUM_CACHE_ACCESSES, NUM_LANES, NUM_MATH_OPERATIONS,
+    NUM_REGS, NUM_ROUNDS, PERIOD_LENGTH, PowError, compact_bits_to_boundary, firopow_hash,
+    firopow_hash_light, hash_final, hash_seed, reverse_32, verify, verify_header,
 };

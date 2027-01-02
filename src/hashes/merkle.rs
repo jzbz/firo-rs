@@ -21,7 +21,7 @@ fn hash_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 /// an adjacent duplicate hash was combined at any tree level (`mutated`,
 /// CVE-2012-2459).
 ///
-/// Uses constant `O(log N)` stack space (`[[u8; 32]; 32]`) with direct
+/// Uses constant `O(log N)` stack space (`[[u8; 32]; 64]`) with direct
 /// `sha2::block_api::compress256` when hardware SHA-256 instructions are
 /// available (or for `< 16` leaves), falling back to an 8-lane transposed SIMD
 /// level-by-level pass on software-SHA CPUs when `alloc` is enabled.
@@ -44,14 +44,14 @@ where
     I: IntoIterator<Item = [u8; 32]>,
 {
     let mut mutated = false;
-    let mut count: u32 = 0;
-    let mut inner = [[0u8; 32]; 32];
+    let mut count: u64 = 0;
+    let mut inner = [[0u8; 32]; 64];
 
     for leaf in leaves {
         let mut h = leaf;
         count += 1;
         let mut level = 0usize;
-        while (count & (1u32 << level)) == 0 {
+        while (count & (1u64 << level)) == 0 {
             mutated |= inner[level] == h;
             h = hash_pair(&inner[level], &h);
             level += 1;
@@ -64,15 +64,15 @@ where
     }
 
     let mut level = 0usize;
-    while (count & (1u32 << level)) == 0 {
+    while (count & (1u64 << level)) == 0 {
         level += 1;
     }
     let mut h = inner[level];
-    while count != (1u32 << level) {
+    while count != (1u64 << level) {
         h = hash_pair(&h, &h);
-        count += 1u32 << level;
+        count += 1u64 << level;
         level += 1;
-        while (count & (1u32 << level)) == 0 {
+        while (count & (1u64 << level)) == 0 {
             h = hash_pair(&inner[level], &h);
             level += 1;
         }
@@ -134,9 +134,14 @@ where
         cur.push(hash_pair(&l, &r));
         i += 1;
     }
-    if let Some(last) = leaves.next() {
+    if (len & 1) != 0 {
+        let last = leaves.next().expect("ExactSizeIterator length invariant");
         cur.push(hash_pair(&last, &last));
     }
+    assert!(
+        leaves.next().is_none(),
+        "ExactSizeIterator yielded more items than len()"
+    );
 
     while cur.len() > 1 {
         let n = cur.len();

@@ -30,6 +30,9 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(all(feature = "parallel", not(any(feature = "pow", feature = "spark"))))]
+use rayon as _;
+
 #[cfg(feature = "airgap")]
 pub mod airgap;
 #[cfg(feature = "crypto")]

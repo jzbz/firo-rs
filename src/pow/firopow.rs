@@ -7,7 +7,8 @@ use crate::hashes::Uint256;
 use crate::primitives::{BlockHeader, HeaderPow, Network};
 
 use crate::pow::ethash::{
-    EPOCH_LENGTH, EpochContext, FNV_OFFSET_BASIS, L1_CACHE_NUM_ITEMS, clamped_epoch_number, fnv1a,
+    EPOCH_LENGTH, EpochContext, FNV_OFFSET_BASIS, L1_CACHE_NUM_ITEMS, clamped_epoch_number,
+    fastmod_u32, fnv1a,
 };
 use crate::pow::keccakf800::keccakf800;
 
@@ -316,8 +317,11 @@ fn round(
     mix: &mut [[u32; NUM_LANES]; NUM_REGS],
     sched: &ProgPowSchedule,
 ) {
-    let num_items = (context.full_dataset_num_items / 2) as u32;
-    let item_index = mix[0][(r as usize) & (NUM_LANES - 1)] % num_items;
+    let item_index = fastmod_u32(
+        mix[0][(r as usize) & (NUM_LANES - 1)],
+        context.dataset_2048_fastmod_m,
+        context.dataset_2048_num_items,
+    );
     let item = context.calculate_dataset_item_2048(item_index);
     let l1 = context.l1_cache();
 
@@ -485,14 +489,19 @@ pub fn verify(
 
 /// Reverses a 32-byte array (matches `U256ToH256` / `H256ToU256` in `src/crypto/progpow.cpp`).
 #[inline]
-pub fn reverse_32(mut bytes: [u8; 32]) -> [u8; 32] {
-    bytes.reverse();
-    bytes
+pub const fn reverse_32(bytes: [u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        out[i] = bytes[31 - i];
+        i += 1;
+    }
+    out
 }
 
 /// Converts Bitcoin/Firo compact `nBits` into a 32-byte big-endian target boundary,
 /// returning `None` if `bits` encodes a negative or overflowing target.
-pub fn compact_bits_to_boundary(bits: u32) -> Option<[u8; 32]> {
+pub const fn compact_bits_to_boundary(bits: u32) -> Option<[u8; 32]> {
     let size = (bits >> 24) as usize;
     let mut word = bits & 0x007f_ffff;
     let mut target_le = [0u8; 32];

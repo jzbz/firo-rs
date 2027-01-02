@@ -100,4 +100,60 @@ fn hostile_consensus_decoder_rejects_malformed_inputs() {
         deserialize::<Transaction>(&[0x01, 0x00, 0x00, 0x00, 0x01]),
         Err(EncodeError::UnexpectedEof)
     );
+
+    // Empty-witness BIP144 framing (`0x00 0x01` with empty witness stacks) is accepted
+    // matching `firod v0.14.18.2`.
+    let empty_witness_bip144 = [
+        0x02, 0x00, 0x00, 0x00, // version 2
+        0x00, 0x01, // BIP144 marker + flag
+        0x01, // 1 input
+        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x11, 0x11, // prev txid
+        0x00, 0x00, 0x00, 0x00, // prev vout
+        0x00, // empty scriptSig
+        0xff, 0xff, 0xff, 0xff, // sequence
+        0x01, // 1 output
+        0x00, 0xe1, 0xf5, 0x05, 0x00, 0x00, 0x00, 0x00, // 1 FIRO
+        0x01, 0x51, // scriptPubKey = OP_1
+        0x00, // witness stack len = 0
+        0x00, 0x00, 0x00, 0x00, // lock_time
+    ];
+    let tx_ew: Transaction = deserialize(&empty_witness_bip144).unwrap();
+    assert!(!tx_ew.has_witness());
+}
+
+#[test]
+fn hash_formatting_amount_parsing_and_base58_empty_roundtrip() {
+    use firo_rs::hashes::Uint256;
+    use firo_rs::primitives::address::{base58check_decode, base58check_encode};
+    use firo_rs::primitives::{Amount, AmountError};
+
+    let h = Uint256::from_bytes([0xab; 32]);
+    assert_eq!(format!("{h:.8}"), "abababab");
+    assert_eq!(format!("{h:#x}").len(), 66);
+    assert!(format!("{h:#x}").starts_with("0x"));
+    assert_eq!(format!("{h:>68}").len(), 68);
+    assert!(format!("{h:>68}").starts_with("    "));
+
+    // Amount::from_firo_str validates syntax before reporting Negative.
+    assert_eq!(Amount::from_firo_str("-"), Err(AmountError::InvalidFormat));
+    assert_eq!(
+        Amount::from_firo_str("-abc"),
+        Err(AmountError::InvalidFormat)
+    );
+    assert_eq!(
+        Amount::from_firo_str("-1.2.3"),
+        Err(AmountError::InvalidFormat)
+    );
+    assert_eq!(Amount::from_firo_str("-1"), Err(AmountError::Negative));
+    assert_eq!(
+        Amount::from_firo_str("-0.00000001"),
+        Err(AmountError::Negative)
+    );
+    assert_eq!(Amount::from_firo_str("-0.0"), Err(AmountError::Negative));
+
+    // Empty Base58Check payload round-trips cleanly.
+    let enc_empty = base58check_encode(&[]);
+    assert_eq!(base58check_decode(&enc_empty).unwrap(), Vec::<u8>::new());
 }

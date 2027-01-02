@@ -13,8 +13,8 @@ use crate::hashes::{Sha256dEngine, Txid, Wtxid};
 
 use crate::primitives::amount::Amount;
 use crate::primitives::encoding::{
-    CompactSize, Decodable, Encodable, EncodeError, MAX_VEC_SIZE, Read, Write, decode_bytes,
-    decode_bytes_bounded, decode_vec, encode_bytes, encode_vec,
+    CompactSize, Decodable, Encodable, EncodeError, LimitedReader, MAX_VEC_SIZE, Read, Write,
+    decode_bytes, decode_bytes_bounded, decode_vec, encode_bytes, encode_vec,
 };
 use crate::primitives::script::ScriptBuf;
 
@@ -122,8 +122,15 @@ impl OutPoint {
 
     /// Returns `true` if this is the null outpoint.
     #[inline]
-    pub fn is_null(&self) -> bool {
+    pub const fn is_null(&self) -> bool {
         self.txid.is_zero() && self.vout == u32::MAX
+    }
+
+    /// Returns `true` if this is a Sigma mint group reference (`COutPoint::IsSigmaMintGroup`:
+    /// `hash.IsNull() && n >= 1`, `src/primitives/transaction.h:73`).
+    #[inline]
+    pub const fn is_sigma_mint_group(&self) -> bool {
+        self.txid.is_zero() && self.vout >= 1
     }
 }
 
@@ -267,6 +274,45 @@ impl TxIn {
     pub fn is_spark_spend(&self) -> bool {
         self.previous_output.is_null() && self.script_sig.is_spark_spend()
     }
+
+    /// Returns `true` if this input is a Zerocoin spend (`CTxIn::IsZerocoinSpend`:
+    /// `prevout.IsNull() && scriptSig[0] == OP_ZEROCOINSPEND`).
+    #[inline]
+    pub fn is_zerocoin_spend(&self) -> bool {
+        self.previous_output.is_null() && self.script_sig.is_zerocoin_spend()
+    }
+
+    /// Returns `true` if this input is a Sigma spend (`CTxIn::IsSigmaSpend`:
+    /// `prevout.IsSigmaMintGroup() && scriptSig[0] == OP_SIGMASPEND`).
+    #[inline]
+    pub fn is_sigma_spend(&self) -> bool {
+        self.previous_output.is_sigma_mint_group() && self.script_sig.is_sigma_spend()
+    }
+
+    /// Returns `true` if this input is a Lelantus JoinSplit (`CTxIn::IsLelantusJoinSplit`:
+    /// `prevout.IsNull() && scriptSig[0] in {OP_LELANTUSJOINSPLIT, OP_LELANTUSJOINSPLITPAYLOAD}`).
+    #[inline]
+    pub fn is_lelantus_joinsplit(&self) -> bool {
+        self.previous_output.is_null() && self.script_sig.is_lelantus_joinsplit()
+    }
+
+    /// Returns `true` if this input is a Zerocoin-to-Sigma remint (`CTxIn::IsZerocoinRemint`:
+    /// `prevout.IsNull() && scriptSig[0] == OP_ZEROCOINTOSIGMAREMINT`).
+    #[inline]
+    pub fn is_zerocoin_remint(&self) -> bool {
+        self.previous_output.is_null() && self.script_sig.is_zerocoin_remint()
+    }
+
+    /// Returns `true` if this input is a Spark or legacy Firo privacy spend/remint input
+    /// (carrying no regular transparent UTXO prevout).
+    #[inline]
+    pub fn is_privacy_spend(&self) -> bool {
+        self.is_spark_spend()
+            || self.is_zerocoin_spend()
+            || self.is_sigma_spend()
+            || self.is_lelantus_joinsplit()
+            || self.is_zerocoin_remint()
+    }
 }
 
 impl Default for TxIn {
@@ -398,6 +444,49 @@ impl Transaction {
         }
     }
 
+    /// Returns `true` if this is a Spark V1 or V2 spend (`CTransaction::IsSparkSpend`).
+    #[inline]
+    pub const fn is_spark_spend(&self) -> bool {
+        self.version >= Self::SPECIAL_VERSION
+            && matches!(self.tx_type, TxType::Spark | TxType::SparkV2)
+    }
+
+    /// Returns `true` if any input is a Zerocoin spend (`CTransaction::IsZerocoinSpend`).
+    #[inline]
+    pub fn is_zerocoin_spend(&self) -> bool {
+        self.inputs.iter().any(TxIn::is_zerocoin_spend)
+    }
+
+    /// Returns `true` if any input is a Sigma spend (`CTransaction::IsSigmaSpend`).
+    #[inline]
+    pub fn is_sigma_spend(&self) -> bool {
+        self.inputs.iter().any(TxIn::is_sigma_spend)
+    }
+
+    /// Returns `true` if this is a Lelantus JoinSplit (`CTransaction::IsLelantusJoinSplit`).
+    #[inline]
+    pub fn is_lelantus_joinsplit(&self) -> bool {
+        (self.version >= Self::SPECIAL_VERSION && matches!(self.tx_type, TxType::Lelantus))
+            || self.inputs.iter().any(TxIn::is_lelantus_joinsplit)
+    }
+
+    /// Returns `true` if any input is a Zerocoin-to-Sigma remint (`CTransaction::IsZerocoinRemint`).
+    #[inline]
+    pub fn is_zerocoin_remint(&self) -> bool {
+        self.inputs.iter().any(TxIn::is_zerocoin_remint)
+    }
+
+    /// Returns `true` if this transaction spends from a shielded/privacy pool with no regular
+    /// transparent UTXO inputs (`CTransaction::HasNoRegularInputs`).
+    #[inline]
+    pub fn has_no_regular_inputs(&self) -> bool {
+        self.is_zerocoin_spend()
+            || self.is_sigma_spend()
+            || self.is_zerocoin_remint()
+            || self.is_lelantus_joinsplit()
+            || self.is_spark_spend()
+    }
+
     /// Returns the packed 32-bit wire version (`(nVersion as i32) | ((nType as i32) << 16)`),
     /// matching Firo Core `SerializeTransaction` (sign-extending negative `nVersion`).
     #[inline]
@@ -436,6 +525,9 @@ impl Transaction {
         reader: &mut R,
         allow_witness: bool,
     ) -> Result<Self, EncodeError> {
+        let mut limited = LimitedReader::new(reader, MAX_VEC_SIZE);
+        let reader = &mut limited;
+
         let packed = i32::consensus_decode(reader)?;
         let version = (packed & 0xffff) as i16;
         let tx_type = TxType::from_i16(((packed >> 16) & 0xffff) as i16);
@@ -456,14 +548,15 @@ impl Transaction {
             outputs = decode_vec(reader)?;
         }
 
+        // Note: `firod v0.14.18.2` (`UnserializeTransaction`, forked from Bitcoin Core 0.14
+        // prior to Bitcoin PR #10552) accepts BIP144 `0x00 0x01` framing even when every
+        // decoded witness stack is empty, so we accept empty-witness framing here for full
+        // consensus deserialization parity.
         if (flags & 1) != 0 && allow_witness {
             flags ^= 1;
             let mut witness_budget = MAX_VEC_SIZE;
             for input in &mut inputs {
                 input.witness = Witness::decode_with_budget(reader, &mut witness_budget)?;
-            }
-            if !inputs.iter().any(|i| !i.witness.is_empty()) {
-                return Err(EncodeError::InvalidData("superfluous witness record"));
             }
         }
         if flags != 0 {
@@ -588,8 +681,9 @@ mod tests {
     }
 
     #[test]
-    fn superfluous_witness_record_is_rejected() {
+    fn empty_witness_bip144_framing_is_accepted_matching_firod() {
         // Version 2, BIP144 marker=0x00, flag=0x01, 1 input, 1 output, 1 empty witness stack, locktime=0.
+        // `firod v0.14.18.2` (`UnserializeTransaction`, pre-PR#10552) accepts empty-witness BIP144 framing.
         let mut raw = Vec::new();
         raw.extend_from_slice(&2i32.to_le_bytes());
         raw.push(0x00); // marker
@@ -602,13 +696,12 @@ mod tests {
         raw.push(0x01); // 1 output
         raw.extend_from_slice(&1000u64.to_le_bytes());
         raw.push(0x00); // empty script_pubkey
-        raw.push(0x00); // 0 witness items for input 0 (superfluous!)
+        raw.push(0x00); // 0 witness items for input 0
         raw.extend_from_slice(&0u32.to_le_bytes()); // lock_time
 
-        assert!(matches!(
-            deserialize::<Transaction>(&raw),
-            Err(EncodeError::InvalidData(_))
-        ));
+        let tx = deserialize::<Transaction>(&raw).unwrap();
+        assert!(!tx.has_witness());
+        assert_eq!(tx.txid().as_bytes(), tx.wtxid().as_bytes());
     }
 
     #[test]
@@ -714,5 +807,89 @@ mod tests {
             deserialize::<Transaction>(&raw),
             Err(EncodeError::OversizedVector { .. })
         ));
+    }
+
+    #[test]
+    fn legacy_privacy_spend_predicates_require_canonical_outpoints() {
+        use crate::primitives::script::Opcode;
+
+        let zc = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::NULL,
+                ScriptBuf::from_bytes(vec![Opcode::OP_ZEROCOINSPEND.to_u8()]),
+            )],
+            outputs: Vec::new(),
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(zc.is_zerocoin_spend());
+        assert!(zc.inputs[0].is_privacy_spend());
+        assert!(zc.has_no_regular_inputs());
+
+        let remint = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                OutPoint::NULL,
+                ScriptBuf::from_bytes(vec![Opcode::OP_ZEROCOINTOSIGMAREMINT.to_u8()]),
+            )],
+            outputs: Vec::new(),
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(remint.is_zerocoin_remint());
+        assert!(remint.inputs[0].is_privacy_spend());
+        assert!(remint.has_no_regular_inputs());
+
+        // Sigma spend uses (Txid::ZERO, group_id >= 1), NOT OutPoint::NULL or vout == 0.
+        let sigma_group = OutPoint::new(Txid::ZERO, 1);
+        assert!(sigma_group.is_sigma_mint_group());
+        assert!(!sigma_group.is_null());
+        assert!(!OutPoint::new(Txid::ZERO, 0).is_sigma_mint_group());
+
+        let sigma = Transaction {
+            version: 2,
+            tx_type: TxType::Normal,
+            inputs: vec![TxIn::new(
+                sigma_group,
+                ScriptBuf::from_bytes(vec![Opcode::OP_SIGMASPEND.to_u8()]),
+            )],
+            outputs: Vec::new(),
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        };
+        assert!(sigma.is_sigma_spend());
+        assert!(sigma.inputs[0].is_privacy_spend());
+        assert!(sigma.has_no_regular_inputs());
+
+        let lelantus = Transaction {
+            version: 3,
+            tx_type: TxType::Lelantus,
+            inputs: vec![TxIn::new(
+                OutPoint::NULL,
+                ScriptBuf::from_bytes(vec![Opcode::OP_LELANTUSJOINSPLIT.to_u8()]),
+            )],
+            outputs: Vec::new(),
+            lock_time: 0,
+            extra_payload: vec![1, 2],
+        };
+        assert!(lelantus.is_lelantus_joinsplit());
+        assert!(lelantus.inputs[0].is_privacy_spend());
+        assert!(lelantus.has_no_regular_inputs());
+
+        // Non-null UTXO prevout with privacy opcode byte must NOT be classified as a privacy spend.
+        let regular_prev = OutPoint::new(Txid::from_bytes([0x42; 32]), 0);
+        for op in [
+            Opcode::OP_ZEROCOINSPEND,
+            Opcode::OP_SIGMASPEND,
+            Opcode::OP_LELANTUSJOINSPLIT,
+            Opcode::OP_ZEROCOINTOSIGMAREMINT,
+            Opcode::OP_SPARKSPEND,
+        ] {
+            let forged = TxIn::new(regular_prev, ScriptBuf::from_bytes(vec![op.to_u8()]));
+            assert!(!forged.is_privacy_spend());
+        }
     }
 }

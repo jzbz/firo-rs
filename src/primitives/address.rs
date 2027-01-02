@@ -65,15 +65,23 @@ impl core::error::Error for AddressError {}
 
 /// Encodes `payload` with a 4-byte `SHA256d` checksum into a Base58Check string.
 ///
-/// The temporary payload + checksum buffer is zeroized before returning so callers
-/// encoding WIF or BIP32 private keys do not leave secret bytes behind on the heap.
+/// The temporary payload + checksum buffer is zeroized on every exit path so callers
+/// encoding WIF or BIP32 private keys do not leave secret bytes behind on the stack or heap.
 pub fn base58check_encode(payload: &[u8]) -> String {
-    let checksum = sha256d(payload);
-    let mut full = Vec::with_capacity(payload.len() + 4);
-    full.extend_from_slice(payload);
-    full.extend_from_slice(&checksum.as_bytes()[..4]);
-    let encoded = bs58::encode(&full).into_string();
-    full.zeroize();
+    let mut checksum = sha256d(payload).to_bytes();
+    let total = payload.len() + 4;
+    let encoded = if total <= 128 {
+        let mut buf = Zeroizing::new([0u8; 128]);
+        buf[..payload.len()].copy_from_slice(payload);
+        buf[payload.len()..total].copy_from_slice(&checksum[..4]);
+        bs58::encode(&buf[..total]).into_string()
+    } else {
+        let mut full = Zeroizing::new(Vec::with_capacity(total));
+        full.extend_from_slice(payload);
+        full.extend_from_slice(&checksum[..4]);
+        bs58::encode(&full[..]).into_string()
+    };
+    checksum.zeroize();
     encoded
 }
 
@@ -89,7 +97,7 @@ pub fn base58check_decode(s: &str) -> Result<Vec<u8>, AddressError> {
     let decoded_len = bs58::decode(s)
         .onto(&mut raw[..])
         .map_err(|_| AddressError::InvalidBase58)?;
-    if decoded_len < 5 {
+    if decoded_len < 4 {
         return Err(AddressError::TooShort);
     }
     let split = decoded_len - 4;
@@ -190,18 +198,50 @@ impl TransparentAddress {
                 ));
             }
 
-            // Check if valid on another network to give an informative mismatch error.
-            if let Ok(other) = s.parse::<Self>() {
+            // Check if valid on another network without re-decoding Base58Check.
+            if let Ok(other) = Self::from_decoded_payload(&payload) {
                 return Err(AddressError::NetworkMismatch {
                     expected: expected_network,
                     actual: other.network,
                 });
             }
 
-            Err(AddressError::UnknownPrefix)
+            if payload.is_empty() {
+                Err(AddressError::TooShort)
+            } else {
+                Err(AddressError::UnknownPrefix)
+            }
         })();
         payload.zeroize();
         res
+    }
+
+    fn from_decoded_payload(payload: &[u8]) -> Result<Self, AddressError> {
+        if payload.is_empty() {
+            return Err(AddressError::TooShort);
+        }
+        if payload.len() == 21 {
+            let mut hash = [0u8; 20];
+            hash.copy_from_slice(&payload[1..21]);
+            for net in Network::ALL {
+                let p = net.params();
+                if payload[0] == p.p2pkh_prefix {
+                    return Ok(Self::p2pkh(PubkeyHash::from_bytes(hash), net));
+                }
+                if payload[0] == p.p2sh_prefix {
+                    return Ok(Self::p2sh(ScriptHash::from_bytes(hash), net));
+                }
+            }
+        } else if payload.len() == 23 {
+            let mut hash = [0u8; 20];
+            hash.copy_from_slice(&payload[3..23]);
+            for net in Network::ALL {
+                if payload[..3] == net.params().exchange_prefix {
+                    return Ok(Self::exchange(PubkeyHash::from_bytes(hash), net));
+                }
+            }
+        }
+        Err(AddressError::UnknownPrefix)
     }
 
     /// Returns the network associated with this address.
@@ -231,35 +271,74 @@ impl TransparentAddress {
         }
     }
 
-    /// Encodes this address as a Base58Check string.
-    pub fn encode(&self) -> String {
+    /// Encodes this address into `out` on the stack without heap allocations.
+    fn encode_to_stack<'a>(&self, out: &'a mut [u8; 40]) -> &'a str {
         let params = self.network.params();
-        match self.kind {
+        let mut raw = [0u8; 27];
+        let payload_len = match self.kind {
             TransparentAddressKind::P2pkh(pkh) => {
-                let mut payload = [0u8; 21];
-                payload[0] = params.p2pkh_prefix;
-                payload[1..].copy_from_slice(pkh.as_bytes());
-                base58check_encode(&payload)
+                raw[0] = params.p2pkh_prefix;
+                raw[1..21].copy_from_slice(pkh.as_bytes());
+                21
             }
             TransparentAddressKind::P2sh(sh) => {
-                let mut payload = [0u8; 21];
-                payload[0] = params.p2sh_prefix;
-                payload[1..].copy_from_slice(sh.as_bytes());
-                base58check_encode(&payload)
+                raw[0] = params.p2sh_prefix;
+                raw[1..21].copy_from_slice(sh.as_bytes());
+                21
             }
             TransparentAddressKind::Exchange(pkh) => {
-                let mut payload = [0u8; 23];
-                payload[..3].copy_from_slice(&params.exchange_prefix);
-                payload[3..].copy_from_slice(pkh.as_bytes());
-                base58check_encode(&payload)
+                raw[..3].copy_from_slice(&params.exchange_prefix);
+                raw[3..23].copy_from_slice(pkh.as_bytes());
+                23
             }
-        }
+        };
+        let checksum = sha256d(&raw[..payload_len]);
+        raw[payload_len..payload_len + 4].copy_from_slice(&checksum.as_bytes()[..4]);
+        let len = bs58::encode(&raw[..payload_len + 4])
+            .onto(&mut out[..])
+            .expect("27-byte payload fits in 40 Base58 characters");
+        core::str::from_utf8(&out[..len]).expect("Base58 alphabet is ASCII")
+    }
+
+    /// Encodes this address as a Base58Check string.
+    pub fn encode(&self) -> String {
+        let mut out = [0u8; 40];
+        String::from(self.encode_to_stack(&mut out))
     }
 }
 
 impl fmt::Display for TransparentAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.encode())
+        let mut out = [0u8; 40];
+        let s = self.encode_to_stack(&mut out);
+        fmt::Display::fmt(s, f)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for TransparentAddress {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut out = [0u8; 40];
+        serializer.serialize_str(self.encode_to_stack(&mut out))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for TransparentAddress {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AddrVisitor;
+        impl serde::de::Visitor<'_> for AddrVisitor {
+            type Value = TransparentAddress;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a Base58Check transparent Firo address")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(AddrVisitor)
     }
 }
 
@@ -273,30 +352,7 @@ impl FromStr for TransparentAddress {
     /// targeting a specific network.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut payload = base58check_decode(s)?;
-        let res = (|| {
-            if payload.len() == 21 {
-                let mut hash = [0u8; 20];
-                hash.copy_from_slice(&payload[1..21]);
-                for net in Network::ALL {
-                    let p = net.params();
-                    if payload[0] == p.p2pkh_prefix {
-                        return Ok(Self::p2pkh(PubkeyHash::from_bytes(hash), net));
-                    }
-                    if payload[0] == p.p2sh_prefix {
-                        return Ok(Self::p2sh(ScriptHash::from_bytes(hash), net));
-                    }
-                }
-            } else if payload.len() == 23 {
-                let mut hash = [0u8; 20];
-                hash.copy_from_slice(&payload[3..23]);
-                for net in Network::ALL {
-                    if payload[..3] == net.params().exchange_prefix {
-                        return Ok(Self::exchange(PubkeyHash::from_bytes(hash), net));
-                    }
-                }
-            }
-            Err(AddressError::UnknownPrefix)
-        })();
+        let res = Self::from_decoded_payload(&payload);
         payload.zeroize();
         res
     }

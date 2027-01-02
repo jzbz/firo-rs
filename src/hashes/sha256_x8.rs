@@ -89,7 +89,8 @@ const K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn add8(a: [u32; 8], b: [u32; 8]) -> [u32; 8] {
     [
         a[0].wrapping_add(b[0]),
@@ -103,7 +104,8 @@ fn add8(a: [u32; 8], b: [u32; 8]) -> [u32; 8] {
     ]
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn add_k8(a: [u32; 8], k: u32) -> [u32; 8] {
     [
         a[0].wrapping_add(k),
@@ -117,7 +119,8 @@ fn add_k8(a: [u32; 8], k: u32) -> [u32; 8] {
     ]
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn ch8(e: [u32; 8], f: [u32; 8], g: [u32; 8]) -> [u32; 8] {
     [
         (e[0] & f[0]) ^ (!e[0] & g[0]),
@@ -131,7 +134,8 @@ fn ch8(e: [u32; 8], f: [u32; 8], g: [u32; 8]) -> [u32; 8] {
     ]
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn maj8(a: [u32; 8], b: [u32; 8], c: [u32; 8]) -> [u32; 8] {
     [
         (a[0] & b[0]) ^ (a[0] & c[0]) ^ (b[0] & c[0]),
@@ -145,7 +149,8 @@ fn maj8(a: [u32; 8], b: [u32; 8], c: [u32; 8]) -> [u32; 8] {
     ]
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn big_sigma0(x: [u32; 8]) -> [u32; 8] {
     [
         x[0].rotate_right(2) ^ x[0].rotate_right(13) ^ x[0].rotate_right(22),
@@ -159,7 +164,8 @@ fn big_sigma0(x: [u32; 8]) -> [u32; 8] {
     ]
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn big_sigma1(x: [u32; 8]) -> [u32; 8] {
     [
         x[0].rotate_right(6) ^ x[0].rotate_right(11) ^ x[0].rotate_right(25),
@@ -173,7 +179,8 @@ fn big_sigma1(x: [u32; 8]) -> [u32; 8] {
     ]
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn small_sigma0(x: [u32; 8]) -> [u32; 8] {
     [
         x[0].rotate_right(7) ^ x[0].rotate_right(18) ^ (x[0] >> 3),
@@ -187,7 +194,8 @@ fn small_sigma0(x: [u32; 8]) -> [u32; 8] {
     ]
 }
 
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn small_sigma1(x: [u32; 8]) -> [u32; 8] {
     [
         x[0].rotate_right(17) ^ x[0].rotate_right(19) ^ (x[0] >> 10),
@@ -416,7 +424,7 @@ fn sha256d_slices_x8_sw(msgs: &[&[u8]; 8]) -> [[u8; 32]; 8] {
     let mut second_max_blocks = 0usize;
     let mut longest_lane = 0usize;
     for (lane, msg) in msgs.iter().enumerate() {
-        let tb = (msg.len() + 9).div_ceil(64);
+        let tb = (msg.len() / 64) + 1 + usize::from((msg.len() & 63) >= 56);
         total_blocks[lane] = tb;
         if tb > max_blocks {
             second_max_blocks = max_blocks;
@@ -475,8 +483,8 @@ fn sha256d_slices_x8_sw(msgs: &[&[u8]; 8]) -> [[u8; 32]; 8] {
 
 #[inline]
 fn fill_padded_block(msg: &[u8], blk_idx: usize, total_blocks: usize, dst: &mut [u8; 64]) {
-    let start = blk_idx * 64;
-    if start + 64 <= msg.len() {
+    let start = blk_idx.saturating_mul(64);
+    if msg.len().saturating_sub(start) >= 64 {
         dst.copy_from_slice(&msg[start..start + 64]);
     } else {
         let rem = msg.len().saturating_sub(start);

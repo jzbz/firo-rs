@@ -11,7 +11,8 @@ use crate::hashes::{BlockHash, MerkleRoot, MixHash, Sha256dEngine, Txid, Uint256
 
 use crate::primitives::amount::Amount;
 use crate::primitives::encoding::{
-    CompactSize, Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_vec,
+    CompactSize, Decodable, Encodable, EncodeError, LimitedReader, MAX_VEC_SIZE, Read, Write,
+    decode_vec, encode_vec,
 };
 use crate::primitives::network::Network;
 use crate::primitives::script::ScriptBuf;
@@ -63,9 +64,12 @@ impl Encodable for MtpHashData {
             ));
         }
         for block in &self.block_mtp {
-            for word in block {
-                n += word.consensus_encode(writer)?;
+            let mut raw = [0u8; ARGON2_QWORDS_IN_BLOCK * 8];
+            for (dst, word) in raw.as_chunks_mut::<8>().0.iter_mut().zip(block.iter()) {
+                *dst = word.to_le_bytes();
             }
+            writer.write_all(&raw)?;
+            n += raw.len();
         }
         for branch in &self.proof_mtp {
             if branch.len() > u8::MAX as usize {
@@ -88,15 +92,17 @@ impl Decodable for MtpHashData {
         if hash_root_mtp == [0u8; 16] {
             return Ok(Self::stripped());
         }
-        let mut block_mtp = Vec::with_capacity(8);
+        let mut block_mtp = Vec::with_capacity(MTP_L * 2);
+        let mut raw_blk = [0u8; ARGON2_QWORDS_IN_BLOCK * 8];
         for _ in 0..(MTP_L * 2) {
+            reader.read_exact(&mut raw_blk)?;
             let mut blk = [0u64; ARGON2_QWORDS_IN_BLOCK];
-            for word in &mut blk {
-                *word = u64::consensus_decode(reader)?;
+            for (word, bytes) in blk.iter_mut().zip(raw_blk.as_chunks::<8>().0.iter()) {
+                *word = u64::from_le_bytes(*bytes);
             }
             block_mtp.push(blk);
         }
-        let mut proof_mtp = Vec::with_capacity(16);
+        let mut proof_mtp = Vec::with_capacity(MTP_L * 3);
         for _ in 0..(MTP_L * 3) {
             let count = usize::from(u8::consensus_decode(reader)?);
             let mut branch = Vec::with_capacity(count.min(32));
@@ -332,8 +338,9 @@ impl Block {
         reader: &mut R,
         network: Network,
     ) -> Result<Self, EncodeError> {
-        let header = BlockHeader::decode_for_network(reader, network, true)?;
-        let transactions = decode_vec(reader)?;
+        let mut limited = LimitedReader::new(reader, MAX_VEC_SIZE);
+        let header = BlockHeader::decode_for_network(&mut limited, network, true)?;
+        let transactions = decode_vec(&mut limited)?;
         Ok(Self {
             header,
             transactions,

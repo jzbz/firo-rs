@@ -122,23 +122,35 @@ fn parse_hex_array<const N: usize>(s: &str, reversed: bool) -> Result<[u8; N], H
     Ok(out)
 }
 
-fn fmt_hex(bytes: &[u8], reversed: bool, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn fmt_hex(
+    bytes: &[u8],
+    reversed: bool,
+    alternate_0x: bool,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
     const LUT: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = [0u8; 64];
+    let mut buf = [0u8; 66];
     debug_assert!(bytes.len() <= 32);
     let len = bytes.len();
+    let offset = if alternate_0x {
+        buf[0] = b'0';
+        buf[1] = b'x';
+        2
+    } else {
+        0
+    };
     for i in 0..len {
         let b = if reversed {
             bytes[len - 1 - i]
         } else {
             bytes[i]
         };
-        buf[i * 2] = LUT[(b >> 4) as usize];
-        buf[i * 2 + 1] = LUT[(b & 0x0f) as usize];
+        buf[offset + i * 2] = LUT[(b >> 4) as usize];
+        buf[offset + i * 2 + 1] = LUT[(b & 0x0f) as usize];
     }
-    // SAFETY: `buf` contains only ASCII hex digits from `LUT`.
-    let s = core::str::from_utf8(&buf[..len * 2]).expect("ASCII hex is valid UTF-8");
-    f.write_str(s)
+    // `buf` contains only ASCII hex digits (and optional `0x`).
+    let s = core::str::from_utf8(&buf[..offset + len * 2]).expect("ASCII hex is valid UTF-8");
+    fmt::Display::fmt(s, f)
 }
 
 macro_rules! impl_hash_type {
@@ -192,8 +204,15 @@ macro_rules! impl_hash_type {
 
             /// Returns `true` if every byte is zero.
             #[inline]
-            pub fn is_zero(&self) -> bool {
-                self.0 == [0u8; $len]
+            pub const fn is_zero(&self) -> bool {
+                let mut i = 0;
+                while i < $len {
+                    if self.0[i] != 0 {
+                        return false;
+                    }
+                    i += 1;
+                }
+                true
             }
         }
 
@@ -220,13 +239,13 @@ macro_rules! impl_hash_type {
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt_hex(&self.0, $rev, f)
+                fmt_hex(&self.0, $rev, false, f)
             }
         }
 
         impl fmt::LowerHex for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt_hex(&self.0, $rev, f)
+                fmt_hex(&self.0, $rev, f.alternate(), f)
             }
         }
 

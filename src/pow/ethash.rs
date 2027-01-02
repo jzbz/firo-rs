@@ -14,7 +14,9 @@ use crate::primitives::Network;
 use sha3::{Digest, Keccak256, Keccak512};
 
 use crate::pow::firopow::PowError;
-use crate::pow::keccakf1600::{keccak512_words16_with, keccak512_words16_x4, with_keccakf1600};
+use crate::pow::keccakf1600::{
+    keccak512_words16_with, keccak512_words16_x4_with, resolve_keccakf1600_x4, with_keccakf1600,
+};
 
 /// Number of blocks per FiroPoW epoch (`ETHASH_EPOCH_LENGTH = 1300`).
 pub const EPOCH_LENGTH: u32 = 1300;
@@ -113,10 +115,13 @@ fn is_prime(n: u32) -> bool {
     true
 }
 
-/// Returns the largest prime `<= upper_bound`, or `2` if `upper_bound <= 2`
-/// (matching Ethash's `ethash_find_largest_prime` clamping convention).
+/// Returns the largest prime `<= upper_bound`, or `0` if `upper_bound < 2`
+/// (matching Firo Core's `ethash_find_largest_prime` in `primes.c`).
 pub fn find_largest_prime(mut upper_bound: u32) -> u32 {
-    if upper_bound <= 2 {
+    if upper_bound < 2 {
+        return 0;
+    }
+    if upper_bound == 2 {
         return 2;
     }
     if upper_bound.is_multiple_of(2) {
@@ -184,7 +189,7 @@ const fn fastmod_compute_m(d: u32) -> u64 {
 
 /// Computes `n % d` for any `n: u32` and `d >= 2` using Lemire's fastmod algorithm.
 #[inline]
-const fn fastmod_u32(n: u32, m: u64, d: u32) -> u32 {
+pub(crate) const fn fastmod_u32(n: u32, m: u64, d: u32) -> u32 {
     let lowbits = m.wrapping_mul(n as u64);
     (((lowbits as u128) * (d as u128)) >> 64) as u32
 }
@@ -197,12 +202,18 @@ pub struct EpochContext {
     pub(crate) epoch: u32,
     /// Number of 128-byte items in the full DAG dataset.
     pub(crate) full_dataset_num_items: usize,
+    /// Number of 256-byte (`hash2048`) items in the ProgPoW DAG (`full_dataset_num_items / 2`).
+    pub(crate) dataset_2048_num_items: u32,
+    /// Precomputed Lemire fastmod reciprocal for `dataset_2048_num_items`.
+    pub(crate) dataset_2048_fastmod_m: u64,
     /// 64-byte aligned light cache stored as `[u32; 16]` little-endian words per 64-byte item.
     light_cache: Vec<CacheItem>,
     /// Cached `light_cache.len() as u32` for fastmod indexing.
     num_cache_u32: u32,
     /// Precomputed Lemire fastmod reciprocal for `num_cache_u32`.
     fastmod_m: u64,
+    /// Cached runtime-resolved 4-way `Keccak-f[1600]` backend function pointer.
+    f1600_x4: fn(&mut [[u64; 25]; 4]),
     /// Precomputed 16 KiB L1 cache (`4096` `u32` words = first 64 `hash2048` dataset items).
     pub(crate) l1_cache: Box<[u32; L1_CACHE_NUM_ITEMS]>,
 }
@@ -247,13 +258,23 @@ impl EpochContext {
             }
         });
 
+        let dataset_2048_num_items = (num_dataset / 2) as u32;
+        let dataset_2048_fastmod_m = fastmod_compute_m(dataset_2048_num_items);
+        let l1_cache: Box<[u32; L1_CACHE_NUM_ITEMS]> = alloc::vec![0u32; L1_CACHE_NUM_ITEMS]
+            .into_boxed_slice()
+            .try_into()
+            .expect("L1_CACHE_NUM_ITEMS length");
+
         let mut ctx = Self {
             epoch,
             full_dataset_num_items: num_dataset,
+            dataset_2048_num_items,
+            dataset_2048_fastmod_m,
             light_cache,
             num_cache_u32,
             fastmod_m,
-            l1_cache: Box::new([0u32; L1_CACHE_NUM_ITEMS]),
+            f1600_x4: resolve_keccakf1600_x4(),
+            l1_cache,
         };
 
         // Precompute the 16 KiB L1 cache (64 x 256-byte hash2048 items).
@@ -344,7 +365,7 @@ impl EpochContext {
         mixes[1][0] ^= seed1;
         mixes[2][0] ^= seed2;
         mixes[3][0] ^= seed3;
-        keccak512_words16_x4(&mut mixes);
+        keccak512_words16_x4_with(&mut mixes, self.f1600_x4);
 
         let [mut mix0, mut mix1, mut mix2, mut mix3] = mixes;
         for round in 0..FULL_DATASET_ITEM_PARENTS {
@@ -366,7 +387,7 @@ impl EpochContext {
         }
 
         let mut mixes = [mix0, mix1, mix2, mix3];
-        keccak512_words16_x4(&mut mixes);
+        keccak512_words16_x4_with(&mut mixes, self.f1600_x4);
 
         let mut out = [0u32; 64];
         out[0..16].copy_from_slice(&mixes[0]);

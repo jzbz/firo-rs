@@ -259,7 +259,9 @@ impl ScriptBuf {
 
     /// Builds an `OP_RETURN <data>` provably unspendable output script.
     pub fn new_op_return(data: &[u8]) -> Self {
-        let mut s = Self::new();
+        let mut s = Self(Vec::with_capacity(
+            1 + push_header_len(data.len()) + data.len(),
+        ));
         s.push_opcode(Opcode::OP_RETURN);
         s.push_slice(data);
         s
@@ -293,11 +295,28 @@ impl ScriptBuf {
         spark_name: &str,
         spark_address: &str,
     ) -> Self {
-        let mut s = Self::new_p2pkh(pubkey_hash);
+        let name_b = spark_name.as_bytes();
+        let addr_b = spark_address.as_bytes();
+        let cap = 25
+            + 1
+            + push_header_len(name_b.len())
+            + name_b.len()
+            + 1
+            + push_header_len(addr_b.len())
+            + addr_b.len()
+            + 1;
+        let mut raw = Vec::with_capacity(cap);
+        raw.push(Opcode::OP_DUP.to_u8());
+        raw.push(Opcode::OP_HASH160.to_u8());
+        raw.push(20);
+        raw.extend_from_slice(pubkey_hash.as_bytes());
+        raw.push(Opcode::OP_EQUALVERIFY.to_u8());
+        raw.push(Opcode::OP_CHECKSIG.to_u8());
+        let mut s = Self(raw);
         s.push_opcode(Opcode::OP_SPARKNAMEID);
-        s.push_slice(spark_name.as_bytes());
+        s.push_slice(name_b);
         s.push_opcode(Opcode::OP_DROP);
-        s.push_slice(spark_address.as_bytes());
+        s.push_slice(addr_b);
         s.push_opcode(Opcode::OP_DROP);
         s
     }
@@ -309,6 +328,10 @@ impl ScriptBuf {
     }
 
     /// Pushes a byte slice using Bitcoin/Firo `CScript` push-data framing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data.len() > u32::MAX as usize` (`OP_PUSHDATA4` maximum).
     pub fn push_slice(&mut self, data: &[u8]) {
         let len = data.len();
         if len < Opcode::OP_PUSHDATA1.to_u8() as usize {
@@ -320,8 +343,9 @@ impl ScriptBuf {
             self.0.push(Opcode::OP_PUSHDATA2.to_u8());
             self.0.extend_from_slice(&(len as u16).to_le_bytes());
         } else {
+            let len32 = u32::try_from(len).expect("CScript push slice exceeds u32::MAX bytes");
             self.0.push(Opcode::OP_PUSHDATA4.to_u8());
-            self.0.extend_from_slice(&(len as u32).to_le_bytes());
+            self.0.extend_from_slice(&len32.to_le_bytes());
         }
         self.0.extend_from_slice(data);
     }
@@ -342,19 +366,20 @@ impl ScriptBuf {
         }
         let neg = n < 0;
         let mut abs = n.unsigned_abs();
-        let mut buf = Vec::with_capacity(9);
+        let mut buf = [0u8; 9];
+        let mut len = 0usize;
         while abs > 0 {
-            buf.push((abs & 0xff) as u8);
+            buf[len] = (abs & 0xff) as u8;
+            len += 1;
             abs >>= 8;
         }
-        if let Some(&last) = buf.last() {
-            if last & 0x80 != 0 {
-                buf.push(if neg { 0x80 } else { 0x00 });
-            } else if neg && let Some(last_mut) = buf.last_mut() {
-                *last_mut |= 0x80;
-            }
+        if buf[len - 1] & 0x80 != 0 {
+            buf[len] = if neg { 0x80 } else { 0x00 };
+            len += 1;
+        } else if neg {
+            buf[len - 1] |= 0x80;
         }
-        self.push_slice(&buf);
+        self.push_slice(&buf[..len]);
     }
 
     /// Returns `true` if this is a standard P2PKH script.
@@ -445,13 +470,74 @@ impl ScriptBuf {
         parse_spark_name_fee_parts(&self.0).is_some()
     }
 
+    /// Extracts the 20-byte recipient [`PubkeyHash`] from a Spark Name V2.1 fee script
+    /// (`CScript::IsSparkNameFee`) without allocating strings for the name or Spark address.
+    pub fn spark_name_fee_pubkey_hash(&self) -> Option<PubkeyHash> {
+        let (pkh, _, _) = parse_spark_name_fee_parts(&self.0)?;
+        Some(pkh)
+    }
+
     /// Extracts `(pubkey_hash, spark_name, spark_address)` from a Spark Name V2.1 fee script
     /// (`P2PKH(pkh) || OP_SPARKNAMEID <name> OP_DROP <spark_address> OP_DROP`).
     pub fn extract_spark_name_fee(&self) -> Option<(PubkeyHash, String, String)> {
         let (pkh, name_bytes, addr_bytes) = parse_spark_name_fee_parts(&self.0)?;
-        let name = String::from_utf8(name_bytes.to_vec()).ok()?;
-        let addr = String::from_utf8(addr_bytes.to_vec()).ok()?;
-        Some((pkh, name, addr))
+        let name = core::str::from_utf8(name_bytes).ok()?;
+        let addr = core::str::from_utf8(addr_bytes).ok()?;
+        Some((pkh, String::from(name), String::from(addr)))
+    }
+
+    /// Returns `true` if the script begins with `OP_ZEROCOINMINT (0xc1)`.
+    #[inline]
+    pub fn is_zerocoin_mint(&self) -> bool {
+        self.0.first() == Some(&Opcode::OP_ZEROCOINMINT.to_u8())
+    }
+
+    /// Returns `true` if the script begins with `OP_ZEROCOINSPEND (0xc2)`.
+    #[inline]
+    pub fn is_zerocoin_spend(&self) -> bool {
+        self.0.first() == Some(&Opcode::OP_ZEROCOINSPEND.to_u8())
+    }
+
+    /// Returns `true` if the script begins with `OP_SIGMAMINT (0xc3)`.
+    #[inline]
+    pub fn is_sigma_mint(&self) -> bool {
+        self.0.first() == Some(&Opcode::OP_SIGMAMINT.to_u8())
+    }
+
+    /// Returns `true` if the script begins with `OP_SIGMASPEND (0xc4)`.
+    #[inline]
+    pub fn is_sigma_spend(&self) -> bool {
+        self.0.first() == Some(&Opcode::OP_SIGMASPEND.to_u8())
+    }
+
+    /// Returns `true` if the script begins with `OP_LELANTUSMINT (0xc5)`.
+    #[inline]
+    pub fn is_lelantus_mint(&self) -> bool {
+        self.0.first() == Some(&Opcode::OP_LELANTUSMINT.to_u8())
+    }
+
+    /// Returns `true` if the script begins with `OP_LELANTUSJMINT (0xc6)`.
+    #[inline]
+    pub fn is_lelantus_jmint(&self) -> bool {
+        self.0.first() == Some(&Opcode::OP_LELANTUSJMINT.to_u8())
+    }
+
+    /// Returns `true` if the script begins with `OP_LELANTUSJOINSPLIT (0xc7)` or
+    /// `OP_LELANTUSJOINSPLITPAYLOAD (0xc9)`.
+    #[inline]
+    pub fn is_lelantus_joinsplit(&self) -> bool {
+        matches!(
+            self.0.first().copied(),
+            Some(b)
+                if b == Opcode::OP_LELANTUSJOINSPLIT.to_u8()
+                    || b == Opcode::OP_LELANTUSJOINSPLITPAYLOAD.to_u8()
+        )
+    }
+
+    /// Returns `true` if the script begins with `OP_ZEROCOINTOSIGMAREMINT (0xc8)`.
+    #[inline]
+    pub fn is_zerocoin_remint(&self) -> bool {
+        self.0.first() == Some(&Opcode::OP_ZEROCOINTOSIGMAREMINT.to_u8())
     }
 
     /// Returns `true` if the script begins with a legacy Firo privacy spend/remint
@@ -459,15 +545,10 @@ impl ScriptBuf {
     /// `OP_LELANTUSJOINSPLIT`, or `OP_LELANTUSJOINSPLITPAYLOAD`).
     #[inline]
     pub fn is_legacy_privacy_spend(&self) -> bool {
-        matches!(
-            self.0.first().copied(),
-            Some(b)
-                if b == Opcode::OP_ZEROCOINSPEND.to_u8()
-                    || b == Opcode::OP_SIGMASPEND.to_u8()
-                    || b == Opcode::OP_ZEROCOINTOSIGMAREMINT.to_u8()
-                    || b == Opcode::OP_LELANTUSJOINSPLIT.to_u8()
-                    || b == Opcode::OP_LELANTUSJOINSPLITPAYLOAD.to_u8()
-        )
+        self.is_zerocoin_spend()
+            || self.is_sigma_spend()
+            || self.is_zerocoin_remint()
+            || self.is_lelantus_joinsplit()
     }
 
     /// Returns `true` if the script is provably unspendable (`OP_RETURN` or `> 10_000` bytes).
@@ -512,6 +593,19 @@ impl Decodable for ScriptBuf {
     #[inline]
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
         decode_bytes(reader).map(Self)
+    }
+}
+
+#[inline]
+const fn push_header_len(len: usize) -> usize {
+    if len < Opcode::OP_PUSHDATA1.to_u8() as usize {
+        1
+    } else if len <= 0xff {
+        2
+    } else if len <= 0xffff {
+        3
+    } else {
+        5
     }
 }
 
@@ -609,9 +703,21 @@ mod tests {
         let long_addr = alloc::format!("sm1{}", "q".repeat(142));
         let sn_fee = ScriptBuf::new_spark_name_fee(&pkh, "alice-1.firo", &long_addr);
         assert!(sn_fee.is_spark_name_fee());
+        assert_eq!(sn_fee.spark_name_fee_pubkey_hash(), Some(pkh));
+        assert_eq!(p2pkh.spark_name_fee_pubkey_hash(), None);
         assert_eq!(
             sn_fee.extract_spark_name_fee(),
             Some((pkh, String::from("alice-1.firo"), long_addr))
         );
+
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc1, 1]).is_zerocoin_mint());
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc2]).is_zerocoin_spend());
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc3, 1]).is_sigma_mint());
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc4]).is_sigma_spend());
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc5, 1]).is_lelantus_mint());
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc6, 1]).is_lelantus_jmint());
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc7]).is_lelantus_joinsplit());
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc9]).is_lelantus_joinsplit());
+        assert!(ScriptBuf::from_bytes(alloc::vec![0xc8]).is_zerocoin_remint());
     }
 }
