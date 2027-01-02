@@ -15,9 +15,12 @@ use crate::primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_bytes, decode_vec, encode_bytes,
     encode_vec,
 };
-use crate::primitives::{Network, OutPoint, ScriptBuf, Transaction, TransparentAddress};
+use crate::primitives::{
+    Network, OutPoint, ScriptBuf, Transaction, TransparentAddress, TransparentAddressKind,
+};
 
 use crate::evo::error::EvoError;
+use crate::evo::llmq::FinalCommitment;
 use crate::evo::service::ServiceAddr;
 
 /// Computes `CalcTxInputsHash(tx)`: `SHA256d` over all `tx.inputs[i].previous_output` in order.
@@ -108,10 +111,16 @@ impl ProRegTx {
     }
 
     /// Verifies `payload_sig` (65-byte compact signed message) against `collateral_address`.
+    ///
+    /// Rejects non-P2PKH collateral addresses (such as P2SH or Exchange addresses),
+    /// matching `CheckProRegTx` in Firo Core `src/evo/providertx.cpp`.
     pub fn verify_collateral_signature(
         &self,
         collateral_address: &TransparentAddress,
     ) -> Result<bool, EvoError> {
+        if !matches!(collateral_address.kind(), TransparentAddressKind::P2pkh(_)) {
+            return Ok(false);
+        }
         let sig: [u8; 65] = self
             .payload_sig
             .as_slice()
@@ -119,6 +128,13 @@ impl ProRegTx {
             .map_err(|_| EvoError::InvalidPayload("ProRegTx signature must be 65 bytes"))?;
         let msg = self.make_sign_string(collateral_address.network());
         Ok(verify_message(collateral_address, msg.as_bytes(), &sig)?)
+    }
+
+    /// Returns `true` if `pub_key_operator` passes `firod v0.14.18.2`'s Legacy
+    /// `CBLSPublicKey::CheckMalleable` wire validation.
+    #[inline]
+    pub fn has_canonical_legacy_operator_key(&self) -> bool {
+        BlsPublicKey::is_canonical_legacy_wire(&self.pub_key_operator)
     }
 }
 
@@ -201,6 +217,17 @@ impl ProUpServTx {
         let sig = BlsSignature::from_bytes(&self.sig, scheme)?;
         let hash = self.payload_hash_without_sig();
         Ok(sig.verify(operator_pubkey, hash.as_bytes(), scheme)?)
+    }
+
+    /// Verifies the operator BLS signature with `firod v0.14.18.2` `bls-dash` / RELIC
+    /// Legacy consensus parity.
+    pub fn verify_operator_signature_legacy_consensus(
+        &self,
+        operator_pubkey: &BlsPublicKey,
+    ) -> Result<bool, EvoError> {
+        let sig = BlsSignature::from_bytes_legacy_consensus(&self.sig)?;
+        let hash = self.payload_hash_without_sig();
+        Ok(sig.verify_legacy_consensus(operator_pubkey, hash.as_bytes())?)
     }
 }
 
@@ -295,6 +322,13 @@ impl ProUpRegTx {
             compressed,
         )?;
         Ok(&recovered.pubkey_hash() == owner_pubkey_hash)
+    }
+
+    /// Returns `true` if `pub_key_operator` passes `firod v0.14.18.2`'s Legacy
+    /// `CBLSPublicKey::CheckMalleable` wire validation.
+    #[inline]
+    pub fn has_canonical_legacy_operator_key(&self) -> bool {
+        BlsPublicKey::is_canonical_legacy_wire(&self.pub_key_operator)
     }
 }
 
@@ -399,6 +433,17 @@ impl ProUpRevTx {
         let hash = self.payload_hash_without_sig();
         Ok(sig.verify(operator_pubkey, hash.as_bytes(), scheme)?)
     }
+
+    /// Verifies the operator BLS signature with `firod v0.14.18.2` `bls-dash` / RELIC
+    /// Legacy consensus parity.
+    pub fn verify_operator_signature_legacy_consensus(
+        &self,
+        operator_pubkey: &BlsPublicKey,
+    ) -> Result<bool, EvoError> {
+        let sig = BlsSignature::from_bytes_legacy_consensus(&self.sig)?;
+        let hash = self.payload_hash_without_sig();
+        Ok(sig.verify_legacy_consensus(operator_pubkey, hash.as_bytes())?)
+    }
 }
 
 impl Encodable for ProUpRevTx {
@@ -435,15 +480,48 @@ pub struct CbTx {
 impl CbTx {
     /// Current `CCbTx` version (`2`).
     pub const CURRENT_VERSION: u16 = 2;
+
+    /// Validates `CbTx` structural rules (`version` in `1..=2`, non-negative `height`,
+    /// and `merkle_root_quorums` presence matching `version >= 2`).
+    pub fn validate(&self) -> Result<(), EvoError> {
+        if !(1..=Self::CURRENT_VERSION).contains(&self.version) {
+            return Err(EvoError::InvalidPayload("unsupported CbTx version"));
+        }
+        if self.height < 0 {
+            return Err(EvoError::InvalidPayload("CbTx height cannot be negative"));
+        }
+        if (self.version >= 2) != self.merkle_root_quorums.is_some() {
+            return Err(EvoError::InvalidPayload(
+                "CbTx merkle_root_quorums presence must match version >= 2",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Computes `CalcMerkleRootQuorums` over active LLMQ [`FinalCommitment`]s, sorting their
+/// `calc_hash()` digests in raw internal byte order (`uint256::Compare` / `memcmp`),
+/// matching `CalcMerkleRootQuorums` in Firo Core `src/evo/cbtx.cpp`.
+pub fn calc_merkle_root_quorums(commitments: &[FinalCommitment]) -> (MerkleRoot, bool) {
+    let mut hashes: Vec<[u8; 32]> = commitments
+        .iter()
+        .map(|c| c.calc_hash().to_bytes())
+        .collect();
+    hashes.sort_unstable();
+    crate::hashes::compute_merkle_root(&hashes)
 }
 
 impl Encodable for CbTx {
     fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
+        if (self.version >= 2) != self.merkle_root_quorums.is_some() {
+            return Err(EncodeError::InvalidData(
+                "CbTx merkle_root_quorums presence must match version >= 2",
+            ));
+        }
         let mut n = self.version.consensus_encode(writer)?;
         n += self.height.consensus_encode(writer)?;
         n += self.merkle_root_mn_list.consensus_encode(writer)?;
-        if self.version >= 2 {
-            let q = self.merkle_root_quorums.unwrap_or(MerkleRoot::ZERO);
+        if let Some(q) = self.merkle_root_quorums {
             n += q.consensus_encode(writer)?;
         }
         Ok(n)
@@ -559,6 +637,30 @@ impl SporkTx {
         let mut engine = Sha256dEngine::new();
         let _ = self.encode_with_sig(&mut engine, false);
         Uint256::from(engine.finalize())
+    }
+
+    /// Verifies `sig` (65-byte compact recoverable ECDSA signature over
+    /// `payload_hash_without_sig()`) against the P2PKH spork authority `spork_key_id`,
+    /// matching `CSporkTx::CheckSignature` in Firo Core `src/evo/spork.cpp`.
+    pub fn verify_signature(&self, spork_key_id: &PubkeyHash) -> Result<bool, EvoError> {
+        let sig_bytes: [u8; 65] = self
+            .sig
+            .as_slice()
+            .try_into()
+            .map_err(|_| EvoError::InvalidPayload("SporkTx signature must be 65 bytes"))?;
+        let flags = sig_bytes[0].wrapping_sub(27);
+        let compressed = (flags & 4) != 0;
+        let recid = flags & 3;
+        let compact: [u8; 64] = sig_bytes[1..65].try_into().unwrap();
+        let sig = crate::crypto::EcdsaSignature::from_compact(&compact)?;
+        let hash = self.payload_hash_without_sig();
+        let recovered = crate::crypto::PublicKey::recover_from_digest(
+            hash.as_bytes(),
+            &sig,
+            recid,
+            compressed,
+        )?;
+        Ok(&recovered.pubkey_hash() == spork_key_id)
     }
 }
 

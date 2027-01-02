@@ -179,3 +179,139 @@ fn llmq_partial_membership_quorum_verification() {
     bad_valid.valid_members = DynBitSet::new(vec![true, true, true, true, true]);
     assert!(!bad_valid.verify(&pks, BlsScheme::Legacy).unwrap());
 }
+
+#[test]
+fn proreg_p2sh_collateral_rejection_cbtx_spork_and_atomic_mnlist_diff() {
+    use std::net::Ipv4Addr;
+
+    use firo_rs::crypto::{SecretKey, sign_message};
+    use firo_rs::evo::{
+        CbTx, MnListDiff, PartialMerkleTree, ProRegTx, ServiceAddr, SimplifiedMnList,
+        SimplifiedMnListEntry, SporkTx,
+    };
+    use firo_rs::hashes::{MerkleRoot, PubkeyHash, ScriptHash};
+    use firo_rs::primitives::{
+        Amount, Network, ScriptBuf, Transaction, TransparentAddress, TxIn, TxOut, TxType,
+    };
+
+    // 1. ProRegTx::verify_collateral_signature must reject non-P2PKH collateral addresses even if hash bytes match!
+    let col_sk = SecretKey::from_bytes([0x41; 32]).unwrap();
+    let col_pk = col_sk.public_key();
+    let pkh = col_pk.pubkey_hash();
+    let p2pkh_addr = TransparentAddress::p2pkh(pkh, Network::Mainnet);
+    let p2sh_addr =
+        TransparentAddress::p2sh(ScriptHash::from_bytes(*pkh.as_bytes()), Network::Mainnet);
+    let service = ServiceAddr::from_ipv4(Ipv4Addr::new(198, 51, 100, 10), 8168);
+
+    let mut proreg = ProRegTx {
+        version: ProRegTx::CURRENT_VERSION,
+        mn_type: 0,
+        mode: 0,
+        collateral_outpoint: OutPoint::new(Txid::from_bytes([0x11; 32]), 0),
+        addr: service,
+        key_id_owner: pkh,
+        pub_key_operator: [0u8; 48],
+        key_id_voting: pkh,
+        operator_reward: 0,
+        script_payout: p2pkh_addr.script_pubkey(),
+        inputs_hash: Uint256::ZERO,
+        payload_sig: Vec::new(),
+    };
+    let msg = proreg.make_sign_string(Network::Mainnet);
+    proreg.payload_sig = sign_message(&col_sk, msg.as_bytes(), true).to_vec();
+    assert!(proreg.verify_collateral_signature(&p2pkh_addr).unwrap());
+    // Passing a P2SH address with the exact same 20-byte hash must return Ok(false).
+    assert!(!proreg.verify_collateral_signature(&p2sh_addr).unwrap());
+
+    // 2. CbTx::validate checks version and merkle_root_quorums rules.
+    let valid_cbtx = CbTx {
+        version: 2,
+        height: 100,
+        merkle_root_mn_list: MerkleRoot::from_bytes([0x22; 32]),
+        merkle_root_quorums: Some(MerkleRoot::from_bytes([0x33; 32])),
+    };
+    valid_cbtx.validate().unwrap();
+    let bad_cbtx_v1_with_quorums = CbTx {
+        version: 1,
+        height: 100,
+        merkle_root_mn_list: MerkleRoot::ZERO,
+        merkle_root_quorums: Some(MerkleRoot::ZERO),
+    };
+    assert!(bad_cbtx_v1_with_quorums.validate().is_err());
+    let bad_cbtx_v3 = CbTx {
+        version: 3,
+        height: 100,
+        merkle_root_mn_list: MerkleRoot::ZERO,
+        merkle_root_quorums: None,
+    };
+    assert!(bad_cbtx_v3.validate().is_err());
+
+    // 3. SporkTx::verify_signature verifies against expected signer PubkeyHash.
+    let spork_sk = SecretKey::from_bytes([0x52; 32]).unwrap();
+    let spork_pkh = spork_sk.public_key().pubkey_hash();
+    let mut spork_tx = SporkTx {
+        version: SporkTx::CURRENT_VERSION,
+        actions: vec![SporkAction {
+            action_type: SporkActionType::Enable,
+            feature: "spark".to_string(),
+            parameter: 0,
+            enable_at_height: 1000,
+        }],
+        inputs_hash: Uint256::from_bytes([0x77; 32]),
+        sig: Vec::new(),
+    };
+    let spork_hash = spork_tx.payload_hash_without_sig();
+    let (sp_sig, sp_recid) = spork_sk.sign_digest_recoverable(spork_hash.as_bytes());
+    let mut sp_sig65 = Vec::with_capacity(65);
+    sp_sig65.push(27 + 4 + sp_recid);
+    sp_sig65.extend_from_slice(&sp_sig.to_compact());
+    spork_tx.sig = sp_sig65;
+    assert!(spork_tx.verify_signature(&spork_pkh).unwrap());
+    assert!(
+        !spork_tx
+            .verify_signature(&PubkeyHash::from_bytes([0x99; 20]))
+            .unwrap()
+    );
+
+    // 4. SimplifiedMnList::apply_diff_mut is atomic on error (does not leave half-applied state).
+    let entry1 = SimplifiedMnListEntry {
+        pro_reg_tx_hash: Txid::from_bytes([0x01; 32]),
+        confirmed_hash: BlockHash::ZERO,
+        service,
+        pub_key_operator: [0x11; 48],
+        key_id_voting: PubkeyHash::ZERO,
+        is_valid: true,
+    };
+    let entry2 = SimplifiedMnListEntry {
+        pro_reg_tx_hash: Txid::from_bytes([0x02; 32]),
+        ..entry1.clone()
+    };
+    let mut list = SimplifiedMnList::new(BlockHash::from_bytes([0xaa; 32]));
+    list.upsert(entry1.clone());
+    list.upsert(entry2.clone());
+    let root_before = list.calc_merkle_root_cached();
+
+    // Diff deletes entry1 AND also tries to delete unknown entry 0xff -> must fail without deleting entry1!
+    let bad_diff = MnListDiff {
+        base_block_hash: list.block_hash,
+        block_hash: BlockHash::from_bytes([0xbb; 32]),
+        cb_tx_merkle_tree: PartialMerkleTree::default(),
+        cb_tx: Transaction {
+            version: Transaction::SPECIAL_VERSION,
+            tx_type: TxType::Coinbase,
+            inputs: vec![TxIn::new(OutPoint::NULL, ScriptBuf::new())],
+            outputs: vec![TxOut::new(Amount::ZERO, ScriptBuf::new())],
+            lock_time: 0,
+            extra_payload: Vec::new(),
+        },
+        deleted_mns: vec![entry1.pro_reg_tx_hash, Txid::from_bytes([0xff; 32])],
+        mn_list: Vec::new(),
+        deleted_quorums: Vec::new(),
+        new_quorums: Vec::new(),
+    };
+    assert!(list.apply_diff_mut(&bad_diff).is_err());
+    assert_eq!(list.len(), 2);
+    assert_eq!(list.get(&entry1.pro_reg_tx_hash), Some(&entry1));
+    assert_eq!(list.get(&entry2.pro_reg_tx_hash), Some(&entry2));
+    assert_eq!(list.calc_merkle_root(), root_before);
+}

@@ -9,10 +9,11 @@ use alloc::vec::Vec;
 use crate::crypto::{
     BLS_PUBLIC_KEY_SIZE, BLS_SIGNATURE_SIZE, BlsPublicKey, BlsScheme, BlsSignature,
 };
-use crate::hashes::{BlockHash, Sha256dEngine, Txid, Uint256};
+use crate::hashes::{BlockHash, Sha256d, Sha256dEngine, Txid, Uint256};
 use crate::primitives::OutPoint;
 use crate::primitives::encoding::{
-    Decodable, Encodable, EncodeError, Read, Write, decode_vec, encode_bytes, encode_vec,
+    CompactSize, Decodable, Encodable, EncodeError, Read, Write, encode_bytes, encode_vec,
+    serialize_hash,
 };
 
 use crate::evo::error::EvoError;
@@ -119,12 +120,26 @@ pub fn build_sign_hash(
     request_id: &Uint256,
     msg_hash: &Uint256,
 ) -> Uint256 {
-    let mut engine = Sha256dEngine::new();
-    let _ = llmq_type.to_u8().consensus_encode(&mut engine);
-    let _ = quorum_hash.consensus_encode(&mut engine);
-    let _ = request_id.consensus_encode(&mut engine);
-    let _ = msg_hash.consensus_encode(&mut engine);
-    Uint256::from(engine.finalize())
+    let mut raw = [0u8; 97];
+    raw[0] = llmq_type.to_u8();
+    raw[1..33].copy_from_slice(quorum_hash.as_bytes());
+    raw[33..65].copy_from_slice(request_id.as_bytes());
+    raw[65..97].copy_from_slice(msg_hash.as_bytes());
+    Uint256::from(Sha256d::hash(&raw))
+}
+
+/// Computes the Spark InstantSend lock pseudo-outpoint `txid` (`SHA256d(raw_tag_bytes)`),
+/// matching `spark::CSparkState::GetLTagHash` / InstantSend Spark tag locking in `firod`.
+pub fn spark_ltag_hash(raw_tag_bytes: &[u8]) -> Txid {
+    Txid::from(Sha256d::hash(raw_tag_bytes))
+}
+
+/// Maps Spark spend linking-tag byte slices to Firo InstantSend pseudo-outpoints `(SHA256d(tag), 0)`.
+pub fn adapt_spark_outpoints(raw_tags: &[&[u8]]) -> Vec<OutPoint> {
+    raw_tags
+        .iter()
+        .map(|tag| OutPoint::new(spark_ltag_hash(tag), 0))
+        .collect()
 }
 
 /// Finalized LLMQ DKG commitment (`llmq::CFinalCommitment`).
@@ -154,6 +169,12 @@ impl FinalCommitment {
     /// Current `CFinalCommitment` version (`1`).
     pub const CURRENT_VERSION: u16 = 1;
 
+    /// Computes the consensus hash of this `FinalCommitment` (`SerializeHash(*this)`),
+    /// used as leaf hash in `CbTx::merkle_root_quorums`.
+    pub fn calc_hash(&self) -> Uint256 {
+        Uint256::from(serialize_hash(self))
+    }
+
     /// Computes the commitment hash signed by `quorum_sig` and `members_sig`.
     pub fn commitment_hash(&self) -> Uint256 {
         build_commitment_hash(
@@ -173,6 +194,15 @@ impl FinalCommitment {
             && self.quorum_public_key.iter().all(|&b| b == 0)
             && self.quorum_sig.iter().all(|&b| b == 0)
             && self.members_sig.iter().all(|&b| b == 0)
+    }
+
+    /// Verifies structural validity of a null (failed DKG) commitment (`CFinalCommitment::VerifyNull`).
+    pub fn verify_null(&self) -> bool {
+        self.version == Self::CURRENT_VERSION
+            && self.llmq_type.params().is_some()
+            && self.is_null()
+            && self.signers.is_empty()
+            && self.valid_members.is_empty()
     }
 
     /// Verifies `quorum_sig` against `quorum_public_key` under `scheme`.
@@ -270,6 +300,57 @@ impl FinalCommitment {
             scheme,
         )?)
     }
+
+    /// Performs full quorum commitment verification with `firod v0.14.18.2` `bls-dash` / RELIC
+    /// Legacy consensus parity.
+    pub fn verify_legacy_consensus(
+        &self,
+        member_pubkeys: &[BlsPublicKey],
+    ) -> Result<bool, EvoError> {
+        if self.version != Self::CURRENT_VERSION
+            || self.is_null()
+            || self.quorum_vvec_hash.is_zero()
+        {
+            return Ok(false);
+        }
+        let (Some((size, _threshold)), Some(min_size)) =
+            (self.llmq_type.params(), self.llmq_type.min_size())
+        else {
+            return Ok(false);
+        };
+        if member_pubkeys.len() < min_size
+            || member_pubkeys.len() > size
+            || self.signers.len() != size
+            || self.valid_members.len() != size
+            || self.signers.any_set_from(member_pubkeys.len())
+            || self.valid_members.any_set_from(member_pubkeys.len())
+            || self.signers.count_ones() < min_size
+            || self.valid_members.count_ones() < min_size
+        {
+            return Ok(false);
+        }
+        let quorum_pk = BlsPublicKey::from_bytes_legacy_consensus(&self.quorum_public_key)?;
+        let quorum_sig = BlsSignature::from_bytes_legacy_consensus(&self.quorum_sig)?;
+        let members_sig = BlsSignature::from_bytes_legacy_consensus(&self.members_sig)?;
+        let signing_pks: Vec<BlsPublicKey> = member_pubkeys
+            .iter()
+            .zip(self.signers.iter())
+            .filter_map(|(&pk, signed)| signed.then_some(pk))
+            .collect();
+        if signing_pks.is_empty() {
+            return Ok(false);
+        }
+        let agg_members_pk =
+            BlsPublicKey::aggregate_secure_weighted_legacy_consensus(&signing_pks)?;
+        let hash = self.commitment_hash();
+        Ok(BlsSignature::verify_pair_same_msg_legacy_consensus(
+            &quorum_pk,
+            &quorum_sig,
+            &agg_members_pk,
+            &members_sig,
+            hash.as_bytes(),
+        )?)
+    }
 }
 
 impl Encodable for FinalCommitment {
@@ -352,10 +433,11 @@ pub struct ChainLockSig {
 impl ChainLockSig {
     /// Computes the ChainLock signing request ID: `SHA256d("clsig" || height)`.
     pub fn request_id(&self) -> Uint256 {
-        let mut engine = Sha256dEngine::new();
-        let _ = encode_bytes(b"clsig", &mut engine);
-        let _ = self.height.consensus_encode(&mut engine);
-        Uint256::from(engine.finalize())
+        let mut raw = [0u8; 10];
+        raw[0] = 5;
+        raw[1..6].copy_from_slice(b"clsig");
+        raw[6..10].copy_from_slice(&self.height.to_le_bytes());
+        Uint256::from(Sha256d::hash(&raw))
     }
 
     /// Computes the 32-byte BLS signing hash for this ChainLock under `(llmq_type, quorum_hash)`.
@@ -365,7 +447,8 @@ impl ChainLockSig {
         build_sign_hash(llmq_type, quorum_hash, &req_id, &msg_hash)
     }
 
-    /// Verifies this ChainLock signature against the active signing quorum's public key.
+    /// Verifies this ChainLock signature against the active signing quorum's public key,
+    /// rejecting non-positive heights or null block hashes.
     pub fn verify(
         &self,
         llmq_type: LlmqType,
@@ -373,9 +456,28 @@ impl ChainLockSig {
         quorum_pubkey: &BlsPublicKey,
         scheme: BlsScheme,
     ) -> Result<bool, EvoError> {
+        if self.height <= 0 || self.block_hash.is_zero() {
+            return Ok(false);
+        }
         let sig = BlsSignature::from_bytes(&self.sig, scheme)?;
         let hash = self.sign_hash(llmq_type, quorum_hash);
         Ok(sig.verify(quorum_pubkey, hash.as_bytes(), scheme)?)
+    }
+
+    /// Verifies this ChainLock signature with `firod v0.14.18.2` `bls-dash` / RELIC
+    /// Legacy consensus parity.
+    pub fn verify_legacy_consensus(
+        &self,
+        llmq_type: LlmqType,
+        quorum_hash: &BlockHash,
+        quorum_pubkey: &BlsPublicKey,
+    ) -> Result<bool, EvoError> {
+        if self.height <= 0 || self.block_hash.is_zero() {
+            return Ok(false);
+        }
+        let sig = BlsSignature::from_bytes_legacy_consensus(&self.sig)?;
+        let hash = self.sign_hash(llmq_type, quorum_hash);
+        Ok(sig.verify_legacy_consensus(quorum_pubkey, hash.as_bytes())?)
     }
 }
 
@@ -425,7 +527,23 @@ impl InstantSendLock {
         build_sign_hash(llmq_type, quorum_hash, &req_id, &msg_hash)
     }
 
-    /// Verifies this InstantSend lock signature against the active signing quorum's public key.
+    /// Returns `true` if `inputs` is non-empty, `txid` is non-zero, and all input outpoints
+    /// are non-null and pairwise distinct.
+    fn has_valid_structure(&self) -> bool {
+        if self.inputs.is_empty() || self.txid.is_zero() {
+            return false;
+        }
+        let mut seen = alloc::collections::BTreeSet::new();
+        for inp in &self.inputs {
+            if inp.is_null() || !seen.insert(*inp) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Verifies this InstantSend lock signature against the active signing quorum's public key,
+    /// enforcing non-empty, non-null, duplicate-free `inputs` and non-zero `txid`.
     pub fn verify(
         &self,
         llmq_type: LlmqType,
@@ -433,9 +551,28 @@ impl InstantSendLock {
         quorum_pubkey: &BlsPublicKey,
         scheme: BlsScheme,
     ) -> Result<bool, EvoError> {
+        if !self.has_valid_structure() {
+            return Ok(false);
+        }
         let sig = BlsSignature::from_bytes(&self.sig, scheme)?;
         let hash = self.sign_hash(llmq_type, quorum_hash);
         Ok(sig.verify(quorum_pubkey, hash.as_bytes(), scheme)?)
+    }
+
+    /// Verifies this InstantSend lock signature with `firod v0.14.18.2` `bls-dash` / RELIC
+    /// Legacy consensus parity.
+    pub fn verify_legacy_consensus(
+        &self,
+        llmq_type: LlmqType,
+        quorum_hash: &BlockHash,
+        quorum_pubkey: &BlsPublicKey,
+    ) -> Result<bool, EvoError> {
+        if !self.has_valid_structure() {
+            return Ok(false);
+        }
+        let sig = BlsSignature::from_bytes_legacy_consensus(&self.sig)?;
+        let hash = self.sign_hash(llmq_type, quorum_hash);
+        Ok(sig.verify_legacy_consensus(quorum_pubkey, hash.as_bytes())?)
     }
 }
 
@@ -450,8 +587,28 @@ impl Encodable for InstantSendLock {
 
 impl Decodable for InstantSendLock {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        const MAX_ISLOCK_INPUTS: u64 = 32_768;
+        const STEP: usize = 256;
+
+        let count = CompactSize::consensus_decode(reader)?.0;
+        if count > MAX_ISLOCK_INPUTS {
+            return Err(EncodeError::OversizedVector { len: count });
+        }
+        let total = count as usize;
+        let initial_cap = reader
+            .remaining_hint()
+            .map_or_else(|| total.min(STEP), |rem| total.min(STEP).min(rem / 36));
+        let mut inputs = Vec::with_capacity(initial_cap);
+        for _ in 0..total {
+            let item = OutPoint::consensus_decode(reader)?;
+            if inputs.len() == inputs.capacity() {
+                let remaining = total - inputs.len();
+                inputs.reserve_exact(remaining.min(inputs.capacity().max(STEP)));
+            }
+            inputs.push(item);
+        }
         Ok(Self {
-            inputs: decode_vec(reader)?,
+            inputs,
             txid: Txid::consensus_decode(reader)?,
             sig: <[u8; BLS_SIGNATURE_SIZE]>::consensus_decode(reader)?,
         })

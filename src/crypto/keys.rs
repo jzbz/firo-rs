@@ -22,17 +22,27 @@ pub struct SecretKey {
 impl SecretKey {
     /// Creates a secret key from 32 raw big-endian scalar bytes.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, CryptoError> {
-        let _ =
-            SigningKey::from_bytes((&bytes).into()).map_err(|_| CryptoError::InvalidSecretKey)?;
+        let _ = k256::SecretKey::from_bytes((&bytes).into())
+            .map_err(|_| CryptoError::InvalidSecretKey)?;
         Ok(Self { bytes })
     }
 
     /// Creates a secret key from a byte slice.
     pub fn from_slice(slice: &[u8]) -> Result<Self, CryptoError> {
-        let arr: [u8; 32] = slice
-            .try_into()
-            .map_err(|_| CryptoError::InvalidSecretKey)?;
-        Self::from_bytes(arr)
+        if slice.len() != 32 {
+            return Err(CryptoError::InvalidSecretKey);
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(slice);
+        let res = Self::from_bytes(arr);
+        arr.zeroize();
+        res
+    }
+
+    /// Borrows the raw 32-byte secret scalar without copying.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.bytes
     }
 
     /// Returns the raw 32-byte secret scalar.
@@ -299,6 +309,10 @@ impl PublicKey {
     }
 
     /// Recovers a public key from a 32-byte digest, compact 64-byte signature, and recovery ID (`0..=3`).
+    ///
+    /// Accepts both low-S and high-S compact signatures directly (matching `libsecp256k1`
+    /// `secp256k1_ecdsa_recover` and Firo Core `CPubKey::RecoverCompact`), without mutating
+    /// `S` independently of `recovery_id`.
     pub fn recover_from_digest(
         digest: &[u8; 32],
         sig: &EcdsaSignature,
@@ -306,14 +320,22 @@ impl PublicKey {
         compressed: bool,
     ) -> Result<Self, CryptoError> {
         let recid = RecoveryId::from_byte(recovery_id).ok_or(CryptoError::InvalidSignature)?;
-        let normalized = sig.0.normalize_s();
-        let key = VerifyingKey::recover_from_prehash(digest, &normalized, recid)
+        let key = VerifyingKey::recover_from_prehash(digest, &sig.0, recid)
             .map_err(|_| CryptoError::InvalidSignature)?;
         Ok(Self {
             key,
             compressed,
             hybrid_prefix: None,
         })
+    }
+
+    #[inline]
+    pub(crate) const fn from_verifying_key_compressed(key: VerifyingKey) -> Self {
+        Self {
+            key,
+            compressed: true,
+            hybrid_prefix: None,
+        }
     }
 
     #[inline]
@@ -349,6 +371,19 @@ impl EcdsaSignature {
     /// Serializes as ASN.1 DER (used inside Bitcoin/Firo transaction `scriptSig`s).
     pub fn to_der(&self) -> Vec<u8> {
         self.0.to_der().as_bytes().to_vec()
+    }
+
+    /// Returns `true` if the signature `S` component is normalized to the lower half
+    /// of the curve order (`BIP62` low-S).
+    #[inline]
+    pub fn is_low_s(&self) -> bool {
+        self.0.normalize_s() == self.0
+    }
+
+    /// Returns a copy of this signature with `S` normalized to low-S.
+    #[inline]
+    pub fn normalize_s(&self) -> Self {
+        Self(self.0.normalize_s())
     }
 }
 

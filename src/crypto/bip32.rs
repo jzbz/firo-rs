@@ -11,8 +11,9 @@ use crate::primitives::address::{base58check_decode, base58check_encode};
 use crate::primitives::{BIP44_COIN_TYPE, Network};
 use hmac::{Hmac, KeyInit, Mac};
 use k256::elliptic_curve::PrimeField;
+use k256::elliptic_curve::group::Curve;
 use k256::elliptic_curve::ops::Reduce;
-use k256::{ProjectivePoint, Scalar, U256};
+use k256::{AffinePoint, ProjectivePoint, Scalar, U256};
 use sha2::Sha512;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -151,12 +152,25 @@ impl FromStr for DerivationPath {
             if part.is_empty() {
                 return Err(CryptoError::InvalidBip32("empty path segment"));
             }
-            if let Some(num_str) = part.strip_suffix('\'').or_else(|| part.strip_suffix('h')) {
+            if children.len() >= u8::MAX as usize {
+                return Err(CryptoError::InvalidBip32("max depth 255 exceeded"));
+            }
+            if let Some(num_str) = part
+                .strip_suffix('\'')
+                .or_else(|| part.strip_suffix('h'))
+                .or_else(|| part.strip_suffix('H'))
+            {
+                if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(CryptoError::InvalidBip32("invalid hardened index"));
+                }
                 let idx: u32 = num_str
                     .parse()
                     .map_err(|_| CryptoError::InvalidBip32("invalid hardened index"))?;
                 children.push(ChildNumber::hardened(idx)?);
             } else {
+                if !part.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(CryptoError::InvalidBip32("invalid normal index"));
+                }
                 let idx: u32 = part
                     .parse()
                     .map_err(|_| CryptoError::InvalidBip32("invalid normal index"))?;
@@ -190,11 +204,11 @@ impl ExtendedPrivKey {
         let mut mac =
             HmacSha512::new_from_slice(b"Bitcoin seed").expect("HMAC accepts any key length");
         mac.update(seed);
-        let mut out: [u8; 64] = mac.finalize().into_bytes().into();
-        let sk_res = SecretKey::from_slice(&out[..32]);
+        let mut raw_mac = mac.finalize().into_bytes();
+        let sk_res = SecretKey::from_slice(&raw_mac[..32]);
         let mut chain_code = [0u8; 32];
-        chain_code.copy_from_slice(&out[32..64]);
-        out.zeroize();
+        chain_code.copy_from_slice(&raw_mac[32..64]);
+        raw_mac.as_mut_slice().zeroize();
 
         let secret_key = match sk_res {
             Ok(sk) => sk,
@@ -272,6 +286,14 @@ impl ExtendedPrivKey {
 
     /// Derives a single child extended private key (hardened or normal).
     pub fn derive_child(&self, child: ChildNumber) -> Result<Self, CryptoError> {
+        self.derive_child_step(child, true)
+    }
+
+    fn derive_child_step(
+        &self,
+        child: ChildNumber,
+        need_fingerprint: bool,
+    ) -> Result<Self, CryptoError> {
         let (ChildNumber::Normal(idx) | ChildNumber::Hardened(idx)) = child;
         if idx >= HARDENED_BIT {
             return Err(CryptoError::InvalidBip32("child index >= 2^31"));
@@ -283,66 +305,84 @@ impl ExtendedPrivKey {
 
         let mut mac =
             HmacSha512::new_from_slice(&self.chain_code).expect("HMAC accepts 32-byte key");
-        let sk_bytes = Zeroizing::new(self.secret_key.to_bytes());
-        match child {
+        let parent_fingerprint = match child {
             ChildNumber::Hardened(_) => {
                 mac.update(&[0u8]);
-                mac.update(&*sk_bytes);
+                mac.update(self.secret_key.as_bytes());
+                if need_fingerprint {
+                    self.fingerprint()
+                } else {
+                    [0u8; 4]
+                }
             }
             ChildNumber::Normal(_) => {
-                mac.update(&self.secret_key.public_key().to_compressed_bytes());
+                let compressed = self.secret_key.public_key().to_compressed_bytes();
+                mac.update(&compressed);
+                if need_fingerprint {
+                    let h = hash160(&compressed);
+                    let mut fp = [0u8; 4];
+                    fp.copy_from_slice(&h.as_bytes()[..4]);
+                    fp
+                } else {
+                    [0u8; 4]
+                }
             }
-        }
+        };
         mac.update(&child.to_u32().to_be_bytes());
 
-        let out = Zeroizing::new(<[u8; 64]>::from(mac.finalize().into_bytes()));
+        let mut raw_mac = mac.finalize().into_bytes();
         let mut il = Zeroizing::new([0u8; 32]);
-        il.copy_from_slice(&out[..32]);
+        il.copy_from_slice(&raw_mac[..32]);
         let mut ir = Zeroizing::new([0u8; 32]);
-        ir.copy_from_slice(&out[32..64]);
-        drop(out);
+        ir.copy_from_slice(&raw_mac[32..64]);
+        raw_mac.as_mut_slice().zeroize();
 
         let tweak_opt: Option<Scalar> = Scalar::from_repr((*il).into()).into();
         drop(il);
-        let tweak = Zeroizing::new(
-            tweak_opt.ok_or(CryptoError::InvalidBip32("derived tweak >= curve order"))?,
-        );
+        let mut tweak =
+            tweak_opt.ok_or(CryptoError::InvalidBip32("derived tweak >= curve order"))?;
         if bool::from(tweak.is_zero()) {
             return Err(CryptoError::InvalidBip32("derived tweak is zero"));
         }
 
-        let parent_u256 = Zeroizing::new(U256::from_be_slice(&*sk_bytes));
-        drop(sk_bytes);
-        let parent_scalar = Zeroizing::new(<Scalar as Reduce<U256>>::reduce(&parent_u256));
-        drop(parent_u256);
-        let child_scalar = Zeroizing::new(*parent_scalar + *tweak);
-        drop(parent_scalar);
-        drop(tweak);
+        let mut parent_u256 = U256::from_be_slice(self.secret_key.as_bytes());
+        let mut parent_scalar = <Scalar as Reduce<U256>>::reduce(&parent_u256);
+        parent_u256.zeroize();
+        let mut child_scalar = parent_scalar + tweak;
+        parent_scalar.zeroize();
+        tweak.zeroize();
         if bool::from(child_scalar.is_zero()) {
             return Err(CryptoError::InvalidBip32(
                 "derived child secret key is zero",
             ));
         }
-        let child_bytes = Zeroizing::new(<[u8; 32]>::from(child_scalar.to_bytes()));
-        drop(child_scalar);
-        let child_sk = SecretKey::from_bytes(*child_bytes)?;
-        drop(child_bytes);
+        let mut child_bytes: [u8; 32] = child_scalar.to_bytes().into();
+        child_scalar.zeroize();
+        let child_sk_res = SecretKey::from_bytes(child_bytes);
+        child_bytes.zeroize();
+        let child_sk = child_sk_res?;
 
         Ok(Self {
             network: self.network,
             depth,
-            parent_fingerprint: self.fingerprint(),
+            parent_fingerprint,
             child_number: child.to_u32(),
             chain_code: *ir,
             secret_key: child_sk,
         })
     }
 
-    /// Derives a descendant key along `path`.
+    /// Derives a descendant key along `path`, skipping unused intermediate parent
+    /// fingerprints on hardened steps.
     pub fn derive_path(&self, path: &DerivationPath) -> Result<Self, CryptoError> {
-        let mut current = self.clone();
-        for &child in path.as_slice() {
-            current = current.derive_child(child)?;
+        let steps = path.as_slice();
+        if steps.is_empty() {
+            return Ok(self.clone());
+        }
+        let last = steps.len() - 1;
+        let mut current = self.derive_child_step(steps[0], last == 0)?;
+        for (i, &child) in steps.iter().enumerate().skip(1) {
+            current = current.derive_child_step(child, i == last)?;
         }
         Ok(current)
     }
@@ -463,6 +503,12 @@ impl ExtendedPubKey {
         self.child_number
     }
 
+    /// Returns the 32-byte chain code.
+    #[inline]
+    pub const fn chain_code(&self) -> &[u8; 32] {
+        &self.chain_code
+    }
+
     /// Returns the underlying secp256k1 [`PublicKey`].
     #[inline]
     pub const fn public_key(&self) -> PublicKey {
@@ -495,37 +541,55 @@ impl ExtendedPubKey {
             .checked_add(1)
             .ok_or(CryptoError::InvalidBip32("max depth 255 exceeded"))?;
 
+        let compressed = self.public_key.to_compressed_bytes();
         let mut mac =
             HmacSha512::new_from_slice(&self.chain_code).expect("HMAC accepts 32-byte key");
-        mac.update(&self.public_key.to_compressed_bytes());
+        mac.update(&compressed);
         mac.update(&child.to_u32().to_be_bytes());
-        let out: [u8; 64] = mac.finalize().into_bytes().into();
+        let mut raw_mac = mac.finalize().into_bytes();
 
         let mut il = [0u8; 32];
-        il.copy_from_slice(&out[..32]);
+        il.copy_from_slice(&raw_mac[..32]);
         let mut ir = [0u8; 32];
-        ir.copy_from_slice(&out[32..64]);
+        ir.copy_from_slice(&raw_mac[32..64]);
+        raw_mac.as_mut_slice().zeroize();
 
         let tweak_opt: Option<Scalar> = Scalar::from_repr(il.into()).into();
-        let tweak = tweak_opt.ok_or(CryptoError::InvalidBip32("derived tweak >= curve order"))?;
+        il.zeroize();
+        let mut tweak =
+            tweak_opt.ok_or(CryptoError::InvalidBip32("derived tweak >= curve order"))?;
         if bool::from(tweak.is_zero()) {
             return Err(CryptoError::InvalidBip32("derived tweak is zero"));
         }
 
         let parent_point = ProjectivePoint::from(*self.public_key.verifying_key().as_affine());
         let child_point = (ProjectivePoint::GENERATOR * tweak + parent_point).to_affine();
+        tweak.zeroize();
         let verifying = k256::ecdsa::VerifyingKey::from_affine(child_point)
             .map_err(|_| CryptoError::InvalidBip32("derived child point at infinity"))?;
-        let child_pk = PublicKey::from_slice(verifying.to_sec1_point(true).as_bytes())?;
+        let child_pk = PublicKey::from_verifying_key_compressed(verifying);
+
+        let h = hash160(&compressed);
+        let mut parent_fingerprint = [0u8; 4];
+        parent_fingerprint.copy_from_slice(&h.as_bytes()[..4]);
 
         Ok(Self {
             network: self.network,
             depth,
-            parent_fingerprint: self.fingerprint(),
+            parent_fingerprint,
             child_number: child.to_u32(),
             chain_code: ir,
             public_key: child_pk,
         })
+    }
+
+    /// Derives a non-hardened descendant extended public key along `path`.
+    pub fn derive_path(&self, path: &DerivationPath) -> Result<Self, CryptoError> {
+        let mut current = *self;
+        for &child in path.as_slice() {
+            current = current.derive_child(child)?;
+        }
+        Ok(current)
     }
 
     /// Serializes as canonical 78-byte BIP-32 extended public key payload.
@@ -573,7 +637,7 @@ impl ExtendedPubKey {
     }
 
     fn decode_inner(s: &str, expected: Option<Network>) -> Result<Self, CryptoError> {
-        let raw = base58check_decode(s)?;
+        let raw = Zeroizing::new(base58check_decode(s)?);
         let arr: &[u8; 78] = raw
             .as_slice()
             .try_into()
@@ -613,6 +677,228 @@ impl ExtendedPubKey {
             child_number,
             chain_code,
             public_key,
+        })
+    }
+}
+
+/// Precomputed BIP32 public branch deriver for fast watch-only / gap-limit scanning
+/// along a fixed normal branch (`m/44'/136'/account'/change/*`).
+///
+/// Caches the HMAC-SHA512 prefix state (`HMAC(chain_code, parent_compressed_pubkey || ...)`),
+/// parent `ProjectivePoint`, and parent fingerprint, and supports Montgomery batch
+/// affine normalization across batches of child indices via [`Self::derive_children_batch`].
+#[derive(Clone)]
+pub struct PubBranchDeriver {
+    network: Network,
+    child_depth: u8,
+    parent_fingerprint: [u8; 4],
+    mac_prefix: HmacSha512,
+    parent_point: ProjectivePoint,
+}
+
+impl PubBranchDeriver {
+    /// Initializes a branch deriver for normal children of `parent`.
+    pub fn new(parent: &ExtendedPubKey) -> Result<Self, CryptoError> {
+        let child_depth = parent
+            .depth
+            .checked_add(1)
+            .ok_or(CryptoError::InvalidBip32("max depth 255 exceeded"))?;
+        let compressed = parent.public_key.to_compressed_bytes();
+        let mut mac_prefix =
+            HmacSha512::new_from_slice(&parent.chain_code).expect("HMAC accepts 32-byte key");
+        mac_prefix.update(&compressed);
+        let h = hash160(&compressed);
+        let mut parent_fingerprint = [0u8; 4];
+        parent_fingerprint.copy_from_slice(&h.as_bytes()[..4]);
+        let parent_point = ProjectivePoint::from(*parent.public_key.verifying_key().as_affine());
+        Ok(Self {
+            network: parent.network,
+            child_depth,
+            parent_fingerprint,
+            mac_prefix,
+            parent_point,
+        })
+    }
+
+    /// Derives the normal child at `index` (`0..2^31`).
+    pub fn derive_child(&self, index: u32) -> Result<ExtendedPubKey, CryptoError> {
+        if index >= HARDENED_BIT {
+            return Err(CryptoError::InvalidBip32("normal child index >= 2^31"));
+        }
+        let mut mac = self.mac_prefix.clone();
+        mac.update(&index.to_be_bytes());
+        let raw_mac = mac.finalize().into_bytes();
+        let mut il = [0u8; 32];
+        il.copy_from_slice(&raw_mac[..32]);
+        let mut ir = [0u8; 32];
+        ir.copy_from_slice(&raw_mac[32..64]);
+
+        let tweak_opt: Option<Scalar> = Scalar::from_repr(il.into()).into();
+        let tweak = tweak_opt.ok_or(CryptoError::InvalidBip32("derived tweak >= curve order"))?;
+        if bool::from(tweak.is_zero()) {
+            return Err(CryptoError::InvalidBip32("derived tweak is zero"));
+        }
+        let child_point = (ProjectivePoint::GENERATOR * tweak + self.parent_point).to_affine();
+        let verifying = k256::ecdsa::VerifyingKey::from_affine(child_point)
+            .map_err(|_| CryptoError::InvalidBip32("derived child point at infinity"))?;
+        Ok(ExtendedPubKey {
+            network: self.network,
+            depth: self.child_depth,
+            parent_fingerprint: self.parent_fingerprint,
+            child_number: index,
+            chain_code: ir,
+            public_key: PublicKey::from_verifying_key_compressed(verifying),
+        })
+    }
+
+    /// Derives `count` consecutive normal children starting at `start_index`,
+    /// normalizing all `count` Jacobian points in a single Montgomery batch inversion.
+    pub fn derive_children_batch(
+        &self,
+        start_index: u32,
+        count: usize,
+    ) -> Result<Vec<ExtendedPubKey>, CryptoError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let last_index = u64::from(start_index) + (count as u64) - 1;
+        if last_index >= u64::from(HARDENED_BIT) {
+            return Err(CryptoError::InvalidBip32("normal child index >= 2^31"));
+        }
+        let mut proj = Vec::with_capacity(count);
+        let mut chain_codes = Vec::with_capacity(count);
+        for offset in 0..count {
+            let idx = start_index + offset as u32;
+            let mut mac = self.mac_prefix.clone();
+            mac.update(&idx.to_be_bytes());
+            let raw_mac = mac.finalize().into_bytes();
+            let mut il = [0u8; 32];
+            il.copy_from_slice(&raw_mac[..32]);
+            let mut ir = [0u8; 32];
+            ir.copy_from_slice(&raw_mac[32..64]);
+
+            let tweak_opt: Option<Scalar> = Scalar::from_repr(il.into()).into();
+            let tweak =
+                tweak_opt.ok_or(CryptoError::InvalidBip32("derived tweak >= curve order"))?;
+            if bool::from(tweak.is_zero()) {
+                return Err(CryptoError::InvalidBip32("derived tweak is zero"));
+            }
+            proj.push(ProjectivePoint::GENERATOR * tweak + self.parent_point);
+            chain_codes.push(ir);
+        }
+
+        let mut affines = alloc::vec![AffinePoint::IDENTITY; count];
+        ProjectivePoint::batch_normalize(&proj, &mut affines);
+
+        let mut out = Vec::with_capacity(count);
+        for (offset, (aff, chain_code)) in affines.into_iter().zip(chain_codes).enumerate() {
+            let verifying = k256::ecdsa::VerifyingKey::from_affine(aff)
+                .map_err(|_| CryptoError::InvalidBip32("derived child point at infinity"))?;
+            out.push(ExtendedPubKey {
+                network: self.network,
+                depth: self.child_depth,
+                parent_fingerprint: self.parent_fingerprint,
+                child_number: start_index + offset as u32,
+                chain_code,
+                public_key: PublicKey::from_verifying_key_compressed(verifying),
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Precomputed BIP32 private branch deriver for fast normal-child derivation
+/// along a fixed branch (`m/44'/136'/account'/change/*`), zeroized on drop.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct PrivBranchDeriver {
+    #[zeroize(skip)]
+    network: Network,
+    child_depth: u8,
+    parent_fingerprint: [u8; 4],
+    chain_code: [u8; 32],
+    parent_compressed_pk: [u8; 33],
+    parent_scalar: Scalar,
+}
+
+impl PrivBranchDeriver {
+    /// Initializes a private branch deriver for normal children of `parent`.
+    pub fn new(parent: &ExtendedPrivKey) -> Result<Self, CryptoError> {
+        let child_depth = parent
+            .depth
+            .checked_add(1)
+            .ok_or(CryptoError::InvalidBip32("max depth 255 exceeded"))?;
+        let parent_compressed_pk = parent.secret_key.public_key().to_compressed_bytes();
+        let h = hash160(&parent_compressed_pk);
+        let mut parent_fingerprint = [0u8; 4];
+        parent_fingerprint.copy_from_slice(&h.as_bytes()[..4]);
+        let mut parent_u256 = U256::from_be_slice(parent.secret_key.as_bytes());
+        let parent_scalar = <Scalar as Reduce<U256>>::reduce(&parent_u256);
+        parent_u256.zeroize();
+        Ok(Self {
+            network: parent.network,
+            child_depth,
+            parent_fingerprint,
+            chain_code: parent.chain_code,
+            parent_compressed_pk,
+            parent_scalar,
+        })
+    }
+
+    /// Derives the normal child [`ExtendedPrivKey`] at `index` (`0..2^31`) with
+    /// zero elliptic-curve scalar multiplications.
+    pub fn derive_child(&self, index: u32) -> Result<ExtendedPrivKey, CryptoError> {
+        if index >= HARDENED_BIT {
+            return Err(CryptoError::InvalidBip32("normal child index >= 2^31"));
+        }
+        let mut mac =
+            HmacSha512::new_from_slice(&self.chain_code).expect("HMAC accepts 32-byte key");
+        mac.update(&self.parent_compressed_pk);
+        mac.update(&index.to_be_bytes());
+        let mut raw_mac = mac.finalize().into_bytes();
+
+        let mut il = [0u8; 32];
+        il.copy_from_slice(&raw_mac[..32]);
+        let mut ir = [0u8; 32];
+        ir.copy_from_slice(&raw_mac[32..64]);
+        raw_mac.as_mut_slice().zeroize();
+
+        let tweak_opt: Option<Scalar> = Scalar::from_repr(il.into()).into();
+        il.zeroize();
+        let Some(mut tweak) = tweak_opt else {
+            ir.zeroize();
+            return Err(CryptoError::InvalidBip32("derived tweak >= curve order"));
+        };
+        if bool::from(tweak.is_zero()) {
+            ir.zeroize();
+            return Err(CryptoError::InvalidBip32("derived tweak is zero"));
+        }
+        let mut child_scalar = self.parent_scalar + tweak;
+        tweak.zeroize();
+        if bool::from(child_scalar.is_zero()) {
+            ir.zeroize();
+            return Err(CryptoError::InvalidBip32(
+                "derived child secret key is zero",
+            ));
+        }
+        let mut child_bytes: [u8; 32] = child_scalar.to_bytes().into();
+        child_scalar.zeroize();
+        let sk_res = SecretKey::from_bytes(child_bytes);
+        child_bytes.zeroize();
+        let secret_key = match sk_res {
+            Ok(sk) => sk,
+            Err(e) => {
+                ir.zeroize();
+                return Err(e);
+            }
+        };
+
+        Ok(ExtendedPrivKey {
+            network: self.network,
+            depth: self.child_depth,
+            parent_fingerprint: self.parent_fingerprint,
+            child_number: index,
+            chain_code: ir,
+            secret_key,
         })
     }
 }

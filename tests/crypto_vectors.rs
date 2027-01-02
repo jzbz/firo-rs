@@ -444,3 +444,87 @@ fn tampered_ecdsa_and_bls_signatures_fail_verification() {
         assert!(!bsig.verify(&other_pk, &digest, scheme).unwrap());
     }
 }
+
+#[test]
+fn high_s_compact_ecdsa_recovery_bip39_nfkd_and_bip32_batch_deriver() {
+    use firo_rs::crypto::bip32::{DerivationPath, PrivBranchDeriver, PubBranchDeriver};
+    use firo_rs::crypto::keys::PublicKey;
+    use firo_rs::crypto::mnemonic::Mnemonic;
+    use std::str::FromStr;
+
+    // 1. Regression for [CRYPTO-BUG-1]: PublicKey::recover_from_digest must recover the
+    //    exact signer PublicKey even when handed a valid unnormalized high-S compact signature!
+    let secp_n: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36,
+        0x41, 0x41,
+    ];
+    let sk = SecretKey::from_bytes([0x27; 32]).unwrap();
+    let pk = sk.public_key();
+    let digest = [0x5c; 32];
+    let (low_sig, recid) = sk.sign_digest_recoverable(&digest);
+    assert!(low_sig.is_low_s());
+    assert_eq!(
+        PublicKey::recover_from_digest(&digest, &low_sig, recid, true).unwrap(),
+        pk
+    );
+
+    // Construct the equivalent high-S signature (r, n - s) with flipped recovery parity `recid ^ 1`.
+    let mut compact = low_sig.to_compact();
+    let mut borrow = 0u16;
+    for i in (0..32).rev() {
+        let diff = (u16::from(secp_n[i]))
+            .wrapping_sub(u16::from(compact[32 + i]))
+            .wrapping_sub(borrow);
+        compact[32 + i] = diff as u8;
+        borrow = u16::from(diff > 0xff);
+    }
+    let high_sig = EcdsaSignature::from_compact(&compact).unwrap();
+    assert!(!high_sig.is_low_s());
+    assert_eq!(high_sig.normalize_s(), low_sig);
+    let recovered_high =
+        PublicKey::recover_from_digest(&digest, &high_sig, recid ^ 1, true).unwrap();
+    assert_eq!(recovered_high, pk);
+
+    // 2. BIP39 NFKD normalization accepts fullwidth ideographic spaces (U+3000) and matches ASCII spaces.
+    let ascii_phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    let nfkd_phrase = ascii_phrase.replace(' ', "\u{3000}");
+    let m_ascii = Mnemonic::parse(ascii_phrase).unwrap();
+    let m_nfkd = Mnemonic::parse(&nfkd_phrase).unwrap();
+    assert_eq!(m_ascii.to_entropy(), m_nfkd.to_entropy());
+    assert_eq!(
+        m_ascii.to_seed("ＡＢＣ"),
+        m_nfkd.to_seed("ABC"),
+        "BIP39 passphrase must also be NFKD-normalized"
+    );
+
+    // 3. Hardened DerivationPath grammar ('H' suffix, rejection of '+0').
+    assert_eq!(
+        DerivationPath::from_str("m/44H/136h/0'").unwrap(),
+        DerivationPath::from_str("m/44'/136'/0'").unwrap()
+    );
+    assert!(DerivationPath::from_str("m/+0").is_err());
+
+    // 4. PubBranchDeriver (single & batch) and PrivBranchDeriver match ExtendedPubKey/PrivKey.
+    let master = m_ascii.to_master_xprv("", Network::Mainnet).unwrap();
+    let branch_prv = master
+        .derive_path(&DerivationPath::from_str("m/44'/136'/0'/0").unwrap())
+        .unwrap();
+    let branch_pub = branch_prv.to_xpub();
+    let pub_deriver = PubBranchDeriver::new(&branch_pub).unwrap();
+    let prv_deriver = PrivBranchDeriver::new(&branch_prv).unwrap();
+
+    let batch_xpubs = pub_deriver.derive_children_batch(0, 70).unwrap();
+    assert_eq!(batch_xpubs.len(), 70);
+    for idx in 0..70u32 {
+        let cn = ChildNumber::normal(idx).unwrap();
+        let exp_xprv = branch_prv.derive_child(cn).unwrap();
+        let exp_xpub = branch_pub.derive_child(cn).unwrap();
+        assert_eq!(batch_xpubs[idx as usize], exp_xpub);
+        assert_eq!(pub_deriver.derive_child(idx).unwrap(), exp_xpub);
+        assert_eq!(
+            prv_deriver.derive_child(idx).unwrap().encode(),
+            exp_xprv.encode()
+        );
+    }
+}

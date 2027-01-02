@@ -32,7 +32,7 @@ pub mod special_tx;
 pub use error::EvoError;
 pub use llmq::{
     ChainLockSig, FinalCommitment, InstantSendLock, LlmqType, QuorumCommitmentTx,
-    build_commitment_hash, build_sign_hash,
+    adapt_spark_outpoints, build_commitment_hash, build_sign_hash, spark_ltag_hash,
 };
 pub use mnlist::{
     GetMnListDiff, MnListDiff, PartialMerkleTree, SimplifiedMnList, SimplifiedMnListEntry,
@@ -40,5 +40,5 @@ pub use mnlist::{
 pub use service::{DynBitSet, ServiceAddr};
 pub use special_tx::{
     CbTx, ProRegTx, ProUpRegTx, ProUpRevTx, ProUpServTx, RevocationReason, SporkAction,
-    SporkActionType, SporkTx, calc_tx_inputs_hash,
+    SporkActionType, SporkTx, calc_merkle_root_quorums, calc_tx_inputs_hash,
 };

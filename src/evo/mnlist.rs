@@ -3,22 +3,24 @@
 //!
 //! Matches `src/evo/simplifiedmns.h` and `src/merkleblock.h` in `firoorg/firo`.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use crate::crypto::BLS_PUBLIC_KEY_SIZE;
 use crate::hashes::{
     BlockHash, MerkleRoot, PubkeyHash, Txid, Uint256, compute_merkle_root_exact, sha256d_64,
+    sha256d_slices_x8,
 };
-use crate::primitives::Transaction;
 use crate::primitives::encoding::{
-    CompactSize, Decodable, Encodable, EncodeError, Read, Write, decode_bytes, decode_vec,
-    encode_bytes, encode_vec, serialize_hash,
+    CompactSize, Decodable, Encodable, EncodeError, Read, Write, decode_bytes_bounded, deserialize,
+    encode_bytes, encode_vec,
 };
+use crate::primitives::{Transaction, TxType};
 
 use crate::evo::error::EvoError;
 use crate::evo::llmq::{FinalCommitment, LlmqType};
 use crate::evo::service::ServiceAddr;
+use crate::evo::special_tx::CbTx;
 
 /// Bitcoin/Firo `CPartialMerkleTree` (used inside `CSimplifiedMNListDiff` and `merkleblock`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -160,10 +162,33 @@ impl Encodable for PartialMerkleTree {
 
 impl Decodable for PartialMerkleTree {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        const MAX_MERKLE_HASHES: u64 = 2_000_000 / 60;
+        const MAX_MERKLE_FLAG_BYTES: usize = 16_668;
+        const STEP: usize = 256;
+
+        let total_transactions = u32::consensus_decode(reader)?;
+        let hash_count = CompactSize::consensus_decode(reader)?.0;
+        if hash_count > MAX_MERKLE_HASHES {
+            return Err(EncodeError::OversizedVector { len: hash_count });
+        }
+        let total_h = hash_count as usize;
+        let initial_cap = reader
+            .remaining_hint()
+            .map_or_else(|| total_h.min(STEP), |rem| total_h.min(STEP).min(rem / 32));
+        let mut hashes = Vec::with_capacity(initial_cap);
+        for _ in 0..total_h {
+            let h = Uint256::consensus_decode(reader)?;
+            if hashes.len() == hashes.capacity() {
+                let remaining = total_h - hashes.len();
+                hashes.reserve_exact(remaining.min(hashes.capacity().max(STEP)));
+            }
+            hashes.push(h);
+        }
+        let flags = decode_bytes_bounded(reader, MAX_MERKLE_FLAG_BYTES)?;
         Ok(Self {
-            total_transactions: u32::consensus_decode(reader)?,
-            hashes: decode_vec(reader)?,
-            flags: decode_bytes(reader)?,
+            total_transactions,
+            hashes,
+            flags,
         })
     }
 }
@@ -186,9 +211,23 @@ pub struct SimplifiedMnListEntry {
 }
 
 impl SimplifiedMnListEntry {
+    /// Serializes this entry into its fixed 151-byte consensus wire layout on the stack.
+    pub fn to_wire_bytes(&self) -> [u8; 151] {
+        let mut raw = [0u8; 151];
+        raw[0..32].copy_from_slice(self.pro_reg_tx_hash.as_bytes());
+        raw[32..64].copy_from_slice(self.confirmed_hash.as_bytes());
+        raw[64..80].copy_from_slice(&self.service.ip);
+        raw[80..82].copy_from_slice(&self.service.port.to_be_bytes());
+        raw[82..130].copy_from_slice(&self.pub_key_operator);
+        raw[130..150].copy_from_slice(self.key_id_voting.as_bytes());
+        raw[150] = u8::from(self.is_valid);
+        raw
+    }
+
     /// Computes the consensus leaf hash (`CSimplifiedMNListEntry::CalcHash`).
     pub fn calc_hash(&self) -> Uint256 {
-        Uint256::from(serialize_hash(self))
+        let raw = self.to_wire_bytes();
+        Uint256::from(crate::hashes::Sha256d::hash(&raw))
     }
 }
 
@@ -264,6 +303,42 @@ pub struct MnListDiff {
     pub new_quorums: Vec<FinalCommitment>,
 }
 
+impl MnListDiff {
+    /// Verifies `cb_tx_merkle_tree` and `cb_tx` as a valid DIP4 coinbase transaction at leaf
+    /// index `0` (optionally checking against `expected_block_merkle_root`) and decodes its
+    /// [`CbTx`] extra payload.
+    pub fn verify_coinbase(
+        &self,
+        expected_block_merkle_root: Option<&MerkleRoot>,
+    ) -> Result<CbTx, EvoError> {
+        if self.cb_tx.version != Transaction::SPECIAL_VERSION
+            || self.cb_tx.tx_type != TxType::Coinbase
+            || !self.cb_tx.is_coinbase()
+        {
+            return Err(EvoError::InvalidMnList(
+                "MnListDiff cb_tx is not a valid DIP4 coinbase transaction",
+            ));
+        }
+        let (root, matches) = self.cb_tx_merkle_tree.extract_matches_with_indices()?;
+        if let Some(expected) = expected_block_merkle_root
+            && &root != expected
+        {
+            return Err(EvoError::InvalidMnList(
+                "MnListDiff partial merkle tree root does not match block header",
+            ));
+        }
+        let cb_txid = Uint256::from_bytes(self.cb_tx.txid().to_bytes());
+        if matches.as_slice() != [(0, cb_txid)] {
+            return Err(EvoError::InvalidMnList(
+                "MnListDiff partial merkle tree must prove cb_tx at leaf index 0",
+            ));
+        }
+        let cbtx: CbTx = deserialize(&self.cb_tx.extra_payload)?;
+        cbtx.validate()?;
+        Ok(cbtx)
+    }
+}
+
 impl Encodable for MnListDiff {
     fn consensus_encode<W: Write + ?Sized>(&self, writer: &mut W) -> Result<usize, EncodeError> {
         let mut n = self.base_block_hash.consensus_encode(writer)?;
@@ -284,17 +359,56 @@ impl Encodable for MnListDiff {
 
 impl Decodable for MnListDiff {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
+        const MAX_MNS_PER_DIFF: u64 = 100_000;
+        const MAX_DELETED_QUORUMS_PER_DIFF: u64 = 16_384;
         const MAX_NEW_QUORUMS_PER_DIFF: u64 = 2_048;
+        const STEP: usize = 256;
 
         let base_block_hash = BlockHash::consensus_decode(reader)?;
         let block_hash = BlockHash::consensus_decode(reader)?;
         let cb_tx_merkle_tree = PartialMerkleTree::consensus_decode(reader)?;
         let cb_tx = Transaction::consensus_decode(reader)?;
-        let deleted_mns = decode_vec(reader)?;
-        let mn_list = decode_vec(reader)?;
+
+        let del_mn_count = CompactSize::consensus_decode(reader)?.0;
+        if del_mn_count > MAX_MNS_PER_DIFF {
+            return Err(EncodeError::OversizedVector { len: del_mn_count });
+        }
+        let del_mn_total = del_mn_count as usize;
+        let del_cap = reader.remaining_hint().map_or_else(
+            || del_mn_total.min(STEP),
+            |rem| del_mn_total.min(STEP).min(rem / 32),
+        );
+        let mut deleted_mns = Vec::with_capacity(del_cap);
+        for _ in 0..del_mn_total {
+            let id = Txid::consensus_decode(reader)?;
+            if deleted_mns.len() == deleted_mns.capacity() {
+                let remaining = del_mn_total - deleted_mns.len();
+                deleted_mns.reserve_exact(remaining.min(deleted_mns.capacity().max(STEP)));
+            }
+            deleted_mns.push(id);
+        }
+
+        let mn_count = CompactSize::consensus_decode(reader)?.0;
+        if mn_count > MAX_MNS_PER_DIFF {
+            return Err(EncodeError::OversizedVector { len: mn_count });
+        }
+        let mn_total = mn_count as usize;
+        let mn_cap = reader.remaining_hint().map_or_else(
+            || mn_total.min(STEP),
+            |rem| mn_total.min(STEP).min(rem / 151),
+        );
+        let mut mn_list = Vec::with_capacity(mn_cap);
+        for _ in 0..mn_total {
+            let entry = SimplifiedMnListEntry::consensus_decode(reader)?;
+            if mn_list.len() == mn_list.capacity() {
+                let remaining = mn_total - mn_list.len();
+                mn_list.reserve_exact(remaining.min(mn_list.capacity().max(STEP)));
+            }
+            mn_list.push(entry);
+        }
 
         let raw_del_q_count = CompactSize::consensus_decode(reader)?.0;
-        if raw_del_q_count > (crate::primitives::encoding::MAX_VEC_SIZE / 33) as u64 {
+        if raw_del_q_count > MAX_DELETED_QUORUMS_PER_DIFF {
             return Err(EncodeError::OversizedVector {
                 len: raw_del_q_count,
             });
@@ -335,7 +449,7 @@ impl Decodable for MnListDiff {
 ///
 /// Entries are kept canonically ordered by `pro_reg_tx_hash` using raw byte-order
 /// `memcmp` (`*txid.as_bytes()`), matching `base_blob::Compare` in Firo Core.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SimplifiedMnList {
     /// Block hash at which this list is valid.
     pub block_hash: BlockHash,
@@ -344,7 +458,17 @@ pub struct SimplifiedMnList {
     /// Each value stores `(entry, entry.calc_hash().to_bytes())` so `calc_merkle_root`
     /// never re-hashes unchanged masternodes on every block diff.
     entries: BTreeMap<[u8; 32], (SimplifiedMnListEntry, [u8; 32])>,
+    /// Cached `(merkle_root, mutated)` when previously computed and unmutated since.
+    cached_root: Option<(MerkleRoot, bool)>,
 }
+
+impl PartialEq for SimplifiedMnList {
+    fn eq(&self, other: &Self) -> bool {
+        self.block_hash == other.block_hash && self.entries == other.entries
+    }
+}
+
+impl Eq for SimplifiedMnList {}
 
 impl SimplifiedMnList {
     /// Creates an empty masternode list at `block_hash`.
@@ -353,6 +477,7 @@ impl SimplifiedMnList {
         Self {
             block_hash,
             entries: BTreeMap::new(),
+            cached_root: None,
         }
     }
 
@@ -373,13 +498,19 @@ impl SimplifiedMnList {
         let key = *entry.pro_reg_tx_hash.as_bytes();
         let hash = entry.calc_hash().to_bytes();
         self.entries.insert(key, (entry, hash));
+        self.cached_root = None;
     }
 
     /// Removes an entry by `pro_reg_tx_hash`.
     pub fn remove(&mut self, pro_reg_tx_hash: &Txid) -> Option<SimplifiedMnListEntry> {
-        self.entries
+        let removed = self
+            .entries
             .remove(pro_reg_tx_hash.as_bytes())
-            .map(|(entry, _)| entry)
+            .map(|(entry, _)| entry);
+        if removed.is_some() {
+            self.cached_root = None;
+        }
+        removed
     }
 
     /// Looks up a masternode entry by `pro_reg_tx_hash`.
@@ -397,37 +528,131 @@ impl SimplifiedMnList {
     /// Computes the consensus `merkleRootMNList` matching `CSimplifiedMNList::CalcMerkleRoot`
     /// using cached per-entry hashes.
     pub fn calc_merkle_root(&self) -> (MerkleRoot, bool) {
+        if let Some(root) = self.cached_root {
+            return root;
+        }
         compute_merkle_root_exact(self.entries.values().map(|(_, h)| *h))
     }
 
-    /// Applies an [`MnListDiff`] in place without cloning the underlying masternode map.
+    /// Computes and caches the consensus `merkleRootMNList` on `self`.
+    pub fn calc_merkle_root_cached(&mut self) -> (MerkleRoot, bool) {
+        if let Some(root) = self.cached_root {
+            return root;
+        }
+        let root = compute_merkle_root_exact(self.entries.values().map(|(_, h)| *h));
+        self.cached_root = Some(root);
+        root
+    }
+
+    /// Applies an [`MnListDiff`] atomically in place without cloning the underlying masternode map.
     ///
-    /// Follows the same `BlockHash::ZERO` genesis-bootstrap rule as [`Self::apply_diff`].
+    /// Validates `base_block_hash`, checks that `deleted_mns` contains no duplicates or unknown
+    /// masternodes, checks that `mn_list` contains no duplicate `pro_reg_tx_hash`es or overlap
+    /// with `deleted_mns`, and batch-hashes incoming entries 8-at-a-time before mutating `self`.
     pub fn apply_diff_mut(&mut self, diff: &MnListDiff) -> Result<(), EvoError> {
-        if !self.block_hash.is_zero() && diff.base_block_hash != self.block_hash {
+        let is_uninit_genesis = self.block_hash.is_zero() && self.entries.is_empty();
+        if !is_uninit_genesis && diff.base_block_hash != self.block_hash {
             return Err(EvoError::InvalidMnList(
                 "MNListDiff base_block_hash does not match current list",
             ));
         }
-        self.block_hash = diff.block_hash;
+
+        let mut seen_deleted = BTreeSet::new();
         for deleted in &diff.deleted_mns {
-            self.remove(deleted);
+            let key = deleted.as_bytes();
+            if !seen_deleted.insert(*key) {
+                return Err(EvoError::InvalidMnList(
+                    "duplicate pro_reg_tx_hash in deleted_mns",
+                ));
+            }
+            if !self.entries.contains_key(key) {
+                return Err(EvoError::InvalidMnList(
+                    "deleted_mns references unknown masternode",
+                ));
+            }
         }
+
+        let mut seen_added = BTreeSet::new();
         for entry in &diff.mn_list {
-            self.upsert(entry.clone());
+            let key = *entry.pro_reg_tx_hash.as_bytes();
+            if seen_deleted.contains(&key) {
+                return Err(EvoError::InvalidMnList(
+                    "pro_reg_tx_hash present in both deleted_mns and mn_list",
+                ));
+            }
+            if !seen_added.insert(key) {
+                return Err(EvoError::InvalidMnList(
+                    "duplicate pro_reg_tx_hash in mn_list",
+                ));
+            }
         }
+
+        // All validations passed; mutate atomically.
+        for deleted in &diff.deleted_mns {
+            self.entries.remove(deleted.as_bytes());
+        }
+
+        let mut i = 0usize;
+        while i + 8 <= diff.mn_list.len() {
+            let w0 = diff.mn_list[i].to_wire_bytes();
+            let w1 = diff.mn_list[i + 1].to_wire_bytes();
+            let w2 = diff.mn_list[i + 2].to_wire_bytes();
+            let w3 = diff.mn_list[i + 3].to_wire_bytes();
+            let w4 = diff.mn_list[i + 4].to_wire_bytes();
+            let w5 = diff.mn_list[i + 5].to_wire_bytes();
+            let w6 = diff.mn_list[i + 6].to_wire_bytes();
+            let w7 = diff.mn_list[i + 7].to_wire_bytes();
+            let slices: [&[u8]; 8] = [&w0, &w1, &w2, &w3, &w4, &w5, &w6, &w7];
+            let digests = sha256d_slices_x8(&slices);
+            for lane in 0..8 {
+                let entry = diff.mn_list[i + lane].clone();
+                let key = *entry.pro_reg_tx_hash.as_bytes();
+                self.entries.insert(key, (entry, digests[lane]));
+            }
+            i += 8;
+        }
+        while i < diff.mn_list.len() {
+            let entry = diff.mn_list[i].clone();
+            let key = *entry.pro_reg_tx_hash.as_bytes();
+            let hash = entry.calc_hash().to_bytes();
+            self.entries.insert(key, (entry, hash));
+            i += 1;
+        }
+
+        self.block_hash = diff.block_hash;
+        self.cached_root = None;
         Ok(())
+    }
+
+    /// Applies an [`MnListDiff`] and verifies its coinbase proof (`cb_tx_merkle_tree` + `CbTx`)
+    /// as well as the resulting `merkle_root_mn_list` (rolling back if the Merkle root mismatches).
+    pub fn apply_diff_verified(
+        &mut self,
+        diff: &MnListDiff,
+        expected_block_merkle_root: Option<&MerkleRoot>,
+    ) -> Result<CbTx, EvoError> {
+        let cbtx = diff.verify_coinbase(expected_block_merkle_root)?;
+        let mut candidate = self.clone();
+        candidate.apply_diff_mut(diff)?;
+        let (root, mutated) = candidate.calc_merkle_root_cached();
+        if mutated || root != cbtx.merkle_root_mn_list {
+            return Err(EvoError::InvalidMnList(
+                "computed SimplifiedMnList merkle root does not match CbTx.merkle_root_mn_list",
+            ));
+        }
+        *self = candidate;
+        Ok(cbtx)
     }
 
     /// Applies an [`MnListDiff`] to produce the updated [`SimplifiedMnList`] at `diff.block_hash`.
     ///
-    /// When `self.block_hash` is [`BlockHash::ZERO`] (an uninitialized list created via
-    /// [`Self::new(BlockHash::ZERO)`](Self::new)), the `diff.base_block_hash` check is skipped
-    /// so callers can bootstrap from a genesis-anchored `mnlistdiff` (whose `base_block_hash` is
-    /// the non-zero genesis hash) and verify the resulting root against `CbTx::merkle_root_mn_list`.
-    /// Once `self.block_hash` is non-zero, `diff.base_block_hash` must match `self.block_hash`.
+    /// When `self.block_hash` is [`BlockHash::ZERO`] and `self.is_empty()` (an uninitialized list
+    /// created via [`Self::new(BlockHash::ZERO)`](Self::new)), the `diff.base_block_hash` check is
+    /// skipped so callers can bootstrap from a genesis-anchored `mnlistdiff` and verify the
+    /// resulting root against `CbTx::merkle_root_mn_list`.
     pub fn apply_diff(&self, diff: &MnListDiff) -> Result<Self, EvoError> {
-        if !self.block_hash.is_zero() && diff.base_block_hash != self.block_hash {
+        let is_uninit_genesis = self.block_hash.is_zero() && self.entries.is_empty();
+        if !is_uninit_genesis && diff.base_block_hash != self.block_hash {
             return Err(EvoError::InvalidMnList(
                 "MNListDiff base_block_hash does not match current list",
             ));

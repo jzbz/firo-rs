@@ -185,7 +185,15 @@ impl DynBitSet {
     /// Returns `true` if any bit in `start..self.len()` is set.
     #[inline]
     pub fn any_set_from(&self, start: usize) -> bool {
-        (start..self.bit_len).any(|i| self.get(i))
+        if start >= self.bit_len {
+            return false;
+        }
+        let first_byte = start / 8;
+        let first_mask = !((1u8 << (start % 8)) - 1);
+        if (self.bytes[first_byte] & first_mask) != 0 {
+            return true;
+        }
+        self.bytes[first_byte + 1..].iter().any(|&b| b != 0)
     }
 
     /// Expands the bitset into a `Vec<bool>`.

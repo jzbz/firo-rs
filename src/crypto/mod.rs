@@ -37,7 +37,10 @@ pub mod message;
 pub mod mnemonic;
 pub mod sighash;
 
-pub use bip32::{ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedPubKey, HARDENED_BIT};
+pub use bip32::{
+    ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedPubKey, HARDENED_BIT, PrivBranchDeriver,
+    PubBranchDeriver,
+};
 #[cfg(feature = "bls")]
 pub use bls::{
     BASIC_SCHEME_DST, BLS_ID_SIZE, BLS_PUBLIC_KEY_SIZE, BLS_SECRET_KEY_SIZE, BLS_SIGNATURE_SIZE,
