@@ -544,11 +544,30 @@ impl SparkAddress {
         ivk: &IncomingViewKey,
         rng: &mut impl CryptoRng,
     ) -> Result<OwnershipProof, SparkError> {
+        if self.q1.is_identity() || self.q2.is_identity() {
+            return Err(SparkError::InvalidAddress(
+                "Spark address contains identity point",
+            ));
+        }
+        if ivk.s1() != spend_key.s1 {
+            return Err(SparkError::InvalidProof(
+                "IncomingViewKey does not match SpendKey",
+            ));
+        }
+        let i = ivk.get_diversifier(&self.d)?;
+        let h_div = hash_div(&self.d);
+        let q2_exp = Zeroizing::new(hash_q2(spend_key.s1, SparkScalar::from_u64(i)) + spend_key.s2);
+        if h_div * spend_key.s1 != self.q1 || params.f * *q2_exp + params.g * spend_key.r != self.q2
+        {
+            return Err(SparkError::InvalidProof(
+                "ownership witness does not match SparkAddress",
+            ));
+        }
+
         let a_rand = Zeroizing::new(SparkScalar::random(rng));
         let b_rand = Zeroizing::new(SparkScalar::random(rng));
         let c_rand = Zeroizing::new(SparkScalar::random(rng));
 
-        let h_div = hash_div(&self.d);
         let a_pt = h_div * *a_rand + params.g * *b_rand + params.f * *c_rand;
         if a_pt.is_identity() {
             return Err(SparkError::InvalidProof("ownership commitment is identity"));
@@ -562,10 +581,12 @@ impl SparkAddress {
         }
         let x_sqr = x.square();
 
-        let i = ivk.get_diversifier(&self.d)?;
-        let t1 = *a_rand + x * spend_key.s1;
-        let t2 = *b_rand + x_sqr * spend_key.r;
-        let t3 = *c_rand + x_sqr * (hash_q2(spend_key.s1, SparkScalar::from_u64(i)) + spend_key.s2);
+        let xs1 = Zeroizing::new(x * spend_key.s1);
+        let xr = Zeroizing::new(x_sqr * spend_key.r);
+        let xq2 = Zeroizing::new(x_sqr * *q2_exp);
+        let t1 = *a_rand + *xs1;
+        let t2 = *b_rand + *xr;
+        let t3 = *c_rand + *xq2;
 
         Ok(OwnershipProof {
             a: a_pt,

@@ -2,7 +2,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo bench -p firo-rs --features full --bench spark_and_pow
+//! cargo bench --features full --bench spark_and_pow
 //! ```
 
 #![allow(missing_docs)]
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Duration;
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use firo_rs::hashes::Uint256;
 use firo_rs::pow::{EpochContext, clamped_epoch_number, firopow_hash, reverse_32, verify_header};
 use firo_rs::primitives::{Block, HeaderPow, Network};
@@ -302,25 +302,29 @@ fn bench_spark_v2(c: &mut Criterion) {
 
     group.sample_size(10);
     group.bench_function("spend_prove_1in_2out_n8_m5_set16", |b| {
-        b.iter(|| {
-            let tx = SpendTransaction::prove_prepared(
-                black_box(prepared),
-                black_box(&alice_fvk),
-                black_box(&alice_sk),
-                black_box(&inputs),
-                black_box(&cover_set_data_16),
-                black_box(&cover_sets_16),
-                fee,
-                0,
-                black_box(&outputs),
-                SpendTransactionVersion::V2,
-                ext_commit,
-                block_hashes.clone(),
-                &mut UnwrapErr(SysRng),
-            )
-            .unwrap();
-            black_box(tx)
-        });
+        b.iter_batched(
+            || block_hashes.clone(),
+            |bh| {
+                let tx = SpendTransaction::prove_prepared(
+                    black_box(prepared),
+                    black_box(&alice_fvk),
+                    black_box(&alice_sk),
+                    black_box(&inputs),
+                    black_box(&cover_set_data_16),
+                    black_box(&cover_sets_16),
+                    fee,
+                    0,
+                    black_box(&outputs),
+                    SpendTransactionVersion::V2,
+                    ext_commit,
+                    bh,
+                    &mut UnwrapErr(SysRng),
+                )
+                .unwrap();
+                black_box(tx)
+            },
+            BatchSize::SmallInput,
+        );
     });
 
     group.bench_function("spend_verify_1in_2out_n8_m5_set16", |b| {
@@ -339,25 +343,29 @@ fn bench_spark_v2(c: &mut Criterion) {
     });
 
     group.bench_function("spend_prove_1in_2out_n8_m5_set1024", |b| {
-        b.iter(|| {
-            let tx = SpendTransaction::prove_prepared(
-                black_box(prepared),
-                black_box(&alice_fvk),
-                black_box(&alice_sk),
-                black_box(&inputs),
-                black_box(&cover_set_data_1024),
-                black_box(&cover_sets_1024),
-                fee,
-                0,
-                black_box(&outputs),
-                SpendTransactionVersion::V2,
-                ext_commit,
-                block_hashes.clone(),
-                &mut UnwrapErr(SysRng),
-            )
-            .unwrap();
-            black_box(tx)
-        });
+        b.iter_batched(
+            || block_hashes.clone(),
+            |bh| {
+                let tx = SpendTransaction::prove_prepared(
+                    black_box(prepared),
+                    black_box(&alice_fvk),
+                    black_box(&alice_sk),
+                    black_box(&inputs),
+                    black_box(&cover_set_data_1024),
+                    black_box(&cover_sets_1024),
+                    fee,
+                    0,
+                    black_box(&outputs),
+                    SpendTransactionVersion::V2,
+                    ext_commit,
+                    bh,
+                    &mut UnwrapErr(SysRng),
+                )
+                .unwrap();
+                black_box(tx)
+            },
+            BatchSize::SmallInput,
+        );
     });
 
     group.bench_function("spend_verify_1in_2out_n8_m5_set1024", |b| {

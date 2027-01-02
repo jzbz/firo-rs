@@ -329,3 +329,262 @@ fn tampered_aead_ownership_proof_and_point_edge_cases() {
     .unwrap();
     assert!(coin.identify(&params, &other_ivk).is_err());
 }
+
+#[test]
+fn blame_cross_tx_tag_squatting_missing_cover_set_and_oom_coin_decode_regressions() {
+    use firo_rs::primitives::Network;
+    use firo_rs::primitives::encoding::{CompactSize, EncodeError, serialize};
+    use firo_rs::spark::{
+        SparkNameOperation, SparkNameTxData, normalize_spark_name, spark_name_ownership_message,
+        spark_name_transfer_message,
+    };
+
+    let params = Params::test_params();
+    let mut rng = UnwrapErr(SysRng);
+
+    // 1. Coin::decode_with_memo_bytes rejects oversized declared AEAD ciphertext immediately
+    //    without reading/allocating 32 MiB from the stream!
+    let mut hostile_coin_bytes = Vec::new();
+    hostile_coin_bytes.push(0u8); // CoinType::Mint
+    for _ in 0..3 {
+        hostile_coin_bytes.extend_from_slice(&SparkPoint::GENERATOR.to_bytes());
+    }
+    // Declare 16 MiB ciphertext with 0 bytes following -> must return InvalidData("bad Spark coin ciphertext length"), NOT UnexpectedEof!
+    hostile_coin_bytes.extend_from_slice(&serialize(&CompactSize(16 * 1024 * 1024)));
+    let mut cur = hostile_coin_bytes.as_slice();
+    assert_eq!(
+        Coin::decode_with_memo_bytes(&mut cur, params.memo_bytes),
+        Err(EncodeError::InvalidData("bad Spark coin ciphertext length"))
+    );
+
+    // 2. SparkAddress::prove_ownership rejects mismatched SpendKey / SparkAddress witness.
+    let sk_a = SpendKey::random(&mut rng);
+    let fvk_a = sk_a.full_view_key(&params);
+    let ivk_a = fvk_a.incoming_view_key();
+    let addr_a = ivk_a.address(0, &params);
+
+    let sk_b = SpendKey::random(&mut rng);
+    let ivk_b = sk_b.incoming_view_key(&params);
+    let addr_b = ivk_b.address(0, &params);
+    assert!(
+        addr_b
+            .prove_ownership(&params, SparkScalar::ONE, &sk_a, &ivk_a, &mut rng)
+            .is_err()
+    );
+    assert!(
+        addr_a
+            .prove_ownership(&params, SparkScalar::ONE, &sk_a, &ivk_b, &mut rng)
+            .is_err()
+    );
+
+    // 3. MintTransaction::verify_batch unified MSM verifies valid multi-tx batches and rejects
+    //    tampered or identity-statement mints with Ok(false).
+    let mint1 = MintTransaction::new(
+        &params,
+        &[MintedCoinData {
+            address: addr_a,
+            v: 100_000,
+            memo: "m1".to_string(),
+        }],
+        b"ctx1",
+        &mut rng,
+    )
+    .unwrap();
+    let mint2 = MintTransaction::new(
+        &params,
+        &[MintedCoinData {
+            address: addr_a,
+            v: 200_000,
+            memo: "m2".to_string(),
+        }],
+        b"ctx2",
+        &mut rng,
+    )
+    .unwrap();
+    let mint3 = MintTransaction::new(
+        &params,
+        &[MintedCoinData {
+            address: addr_a,
+            v: 300_000,
+            memo: "m3".to_string(),
+        }],
+        b"ctx3",
+        &mut rng,
+    )
+    .unwrap();
+    assert!(
+        MintTransaction::verify_batch(&[mint1.clone(), mint2.clone(), mint3.clone()], &params)
+            .unwrap()
+    );
+    let mut id_stmt_mint = mint2.clone();
+    id_stmt_mint.coins[0].c = params.g * SparkScalar::from_u64(id_stmt_mint.coins[0].v);
+    assert!(!id_stmt_mint.verify(&params).unwrap());
+    assert!(!MintTransaction::verify_batch(&[mint1.clone(), id_stmt_mint], &params).unwrap());
+
+    // 4. [SPARK-BUG-1] Regression: `[tx0(tagA), tx1(tagA, tagB), tx2(tagB)]` MUST blame ONLY index 1
+    //    (not index 2!), and a tx referencing an unknown cover_set_id is blamed instead of aborting!
+    let all_coins = vec![
+        mint1.coins[0].clone(),
+        mint2.coins[0].clone(),
+        mint3.coins[0].clone(),
+    ];
+    let recs: Vec<_> = all_coins
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let id = c.identify(&params, &ivk_a).unwrap();
+            let rec = c.recover(&params, &fvk_a, &id).unwrap();
+            InputCoinData {
+                cover_set_id: 1,
+                index: idx,
+                s: rec.s,
+                tag: rec.tag,
+                v: id.v,
+                k: id.k,
+            }
+        })
+        .collect();
+    let mut cover_sets = BTreeMap::new();
+    cover_sets.insert(1u64, all_coins);
+    let mut cover_set_data = BTreeMap::new();
+    cover_set_data.insert(
+        1u64,
+        CoverSetData {
+            cover_set_size: 3,
+            cover_set_representation: vec![0xcc; 64],
+        },
+    );
+    let mut block_hashes = BTreeMap::new();
+    block_hashes.insert(1u64, Uint256::from_bytes([0x22; 32]));
+
+    let tx0 = SpendTransaction::prove(
+        &params,
+        &fvk_a,
+        &sk_a,
+        &[recs[0].clone()],
+        &cover_set_data,
+        &cover_sets,
+        1_000,
+        0,
+        &[OutputCoinData {
+            address: addr_a,
+            v: 99_000,
+            memo: "o0".to_string(),
+        }],
+        SpendTransactionVersion::V2,
+        Uint256::ZERO,
+        block_hashes.clone(),
+        &mut rng,
+    )
+    .unwrap();
+    let tx1_squatter = SpendTransaction::prove(
+        &params,
+        &fvk_a,
+        &sk_a,
+        &[recs[0].clone(), recs[1].clone()],
+        &cover_set_data,
+        &cover_sets,
+        1_000,
+        0,
+        &[OutputCoinData {
+            address: addr_a,
+            v: 299_000,
+            memo: "o1".to_string(),
+        }],
+        SpendTransactionVersion::V2,
+        Uint256::ZERO,
+        block_hashes.clone(),
+        &mut rng,
+    )
+    .unwrap();
+    let tx2_innocent = SpendTransaction::prove(
+        &params,
+        &fvk_a,
+        &sk_a,
+        &[recs[1].clone()],
+        &cover_set_data,
+        &cover_sets,
+        1_000,
+        0,
+        &[OutputCoinData {
+            address: addr_a,
+            v: 199_000,
+            memo: "o2".to_string(),
+        }],
+        SpendTransactionVersion::V2,
+        Uint256::ZERO,
+        block_hashes,
+        &mut rng,
+    )
+    .unwrap();
+
+    let blamed = SpendTransaction::verify_batch_with_blame(
+        &params,
+        &[tx0.clone(), tx1_squatter, tx2_innocent.clone()],
+        &cover_sets,
+        false,
+        &mut rng,
+    )
+    .unwrap();
+    assert_eq!(blamed, vec![1]);
+    assert!(
+        SpendTransaction::verify_batch(
+            &params,
+            &[tx0.clone(), tx2_innocent],
+            &cover_sets,
+            false,
+            &mut rng
+        )
+        .unwrap()
+    );
+
+    // Missing cover_set_id in one tx is blamed cleanly without aborting the batch.
+    let mut bad_sid_tx = tx0.clone();
+    bad_sid_tx.cover_set_ids = vec![999_999];
+    assert_eq!(
+        SpendTransaction::verify_batch_with_blame(
+            &params,
+            &[tx0, bad_sid_tx],
+            &cover_sets,
+            false,
+            &mut rng,
+        )
+        .unwrap(),
+        vec![1]
+    );
+
+    // 5. SparkNameTxData rejects self-transfers, pre-activation height, and verifies proofs.
+    assert_eq!(normalize_spark_name("Alice.FIRO"), "alice.firo");
+    let tx_digest = Uint256::from_bytes([0x12; 32]);
+    let mut sn = SparkNameTxData {
+        version: 2,
+        inputs_hash: Uint256::from_bytes([0x34; 32]),
+        name: "alice".to_string(),
+        spark_address: addr_b.encode(Network::Mainnet),
+        address_ownership_proof: Vec::new(),
+        validity_blocks: 210_240,
+        additional_info: Vec::new(),
+        hash_failsafe: 0,
+        operation: SparkNameOperation::Transfer,
+        old_spark_address: addr_a.encode(Network::Mainnet),
+        transfer_ownership_proof: Vec::new(),
+    };
+    let addr_msg = spark_name_ownership_message(&tx_digest, true).unwrap();
+    let xfer_msg = spark_name_transfer_message(&sn).unwrap();
+    sn.address_ownership_proof = serialize(
+        &addr_b
+            .prove_ownership(&params, addr_msg, &sk_b, &ivk_b, &mut rng)
+            .unwrap(),
+    );
+    sn.transfer_ownership_proof = serialize(
+        &addr_a
+            .prove_ownership(&params, xfer_msg, &sk_a, &ivk_a, &mut rng)
+            .unwrap(),
+    );
+    assert!(sn.verify_proofs(&params, &tx_digest, true, true).unwrap());
+    assert!(sn.validate_syntax_at_height(Network::Mainnet, 0).is_err());
+
+    let mut self_xfer = sn;
+    self_xfer.old_spark_address = self_xfer.spark_address.clone();
+    assert!(self_xfer.validate_syntax().is_err());
+}

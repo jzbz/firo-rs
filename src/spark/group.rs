@@ -176,7 +176,10 @@ const fn optimal_glv_window(n_half: usize) -> usize {
 
 /// Computes the secp256k1 GLV endomorphism `phi(x, y) = (beta * x, y)` in affine form.
 #[inline]
-fn affine_endomorphism(p: &AffinePoint) -> AffinePoint {
+pub(crate) fn affine_endomorphism(p: &AffinePoint) -> AffinePoint {
+    if bool::from(p.is_identity()) {
+        return AffinePoint::IDENTITY;
+    }
     #[cfg(feature = "std")]
     let beta = *{
         static BETA: std::sync::OnceLock<FieldElement> = std::sync::OnceLock::new();
@@ -308,21 +311,26 @@ fn msm_affine_glv_inner(
         }
     }
 
-    msm_half_terms_inner(scratch, zeroize_scalars)
+    msm_half_terms_inner(scratch, zeroize_scalars, true)
 }
 
 /// Pre-decomposed GLV scalar pair `((k1, neg1), (k2, neg2))`.
 pub(crate) type GlvSplit = ((u128, bool), (u128, bool));
 
 /// Evaluates a GLV-accelerated signed-digit Pippenger MSM over pre-split
-/// [`GlvSplit`] scalar pairs so callers running two MSMs with the same scalars
-/// (such as Grootle `S` and `V` offset sets) decompose scalars once.
-pub(crate) fn msm_affine_pre_split(
+/// [`GlvSplit`] scalar pairs and precomputed `phi(P) = (beta * x, y)` affine points,
+/// allowing callers running multiple MSMs over the same point basis (such as Grootle
+/// `S` and `V` offset sets across `m` columns) to compute `phi(P)` once and disable
+/// nested window parallelism when an outer `rayon` loop is already active.
+pub(crate) fn msm_affine_pre_split_with_phi(
     affine_pts: &[AffinePoint],
+    phi_pts: &[AffinePoint],
     splits: &[GlvSplit],
     scratch: &mut MsmScratch,
     zeroize_scalars: bool,
+    allow_parallel: bool,
 ) -> SparkPoint {
+    debug_assert_eq!(affine_pts.len(), phi_pts.len());
     debug_assert_eq!(affine_pts.len(), splits.len());
     scratch.half_scalars.clear();
     scratch.half_points.clear();
@@ -333,7 +341,9 @@ pub(crate) fn msm_affine_pre_split(
         .half_points
         .reserve(affine_pts.len().saturating_mul(2));
 
-    for (pt, &((k1, neg1), (k2, neg2))) in affine_pts.iter().zip(splits.iter()) {
+    for ((pt, phi), &((k1, neg1), (k2, neg2))) in
+        affine_pts.iter().zip(phi_pts.iter()).zip(splits.iter())
+    {
         if bool::from(pt.is_identity()) {
             continue;
         }
@@ -343,17 +353,24 @@ pub(crate) fn msm_affine_pre_split(
             scratch.half_points.push(p1);
         }
         if k2 != 0 {
-            let phi = affine_endomorphism(pt);
-            let p2 = if neg2 { -phi } else { phi };
+            let p2 = if neg2 { -(*phi) } else { *phi };
             scratch.half_scalars.push(k2);
             scratch.half_points.push(p2);
         }
     }
 
-    SparkPoint(msm_half_terms_inner(scratch, zeroize_scalars))
+    SparkPoint(msm_half_terms_inner(
+        scratch,
+        zeroize_scalars,
+        allow_parallel,
+    ))
 }
 
-fn msm_half_terms_inner(scratch: &mut MsmScratch, zeroize_scalars: bool) -> ProjectivePoint {
+fn msm_half_terms_inner(
+    scratch: &mut MsmScratch,
+    zeroize_scalars: bool,
+    allow_parallel: bool,
+) -> ProjectivePoint {
     let n_half = scratch.half_scalars.len();
     if n_half == 0 {
         return ProjectivePoint::IDENTITY;
@@ -373,30 +390,36 @@ fn msm_half_terms_inner(scratch: &mut MsmScratch, zeroize_scalars: bool) -> Proj
     let mut window_nonempty = [false; 33];
 
     #[cfg(feature = "parallel")]
-    let ran_parallel = if n_half >= 1024 && num_windows >= 2 {
+    let ran_parallel = if allow_parallel && n_half >= 1024 && num_windows >= 2 {
         use rayon::prelude::*;
         let half_scalars = scratch.half_scalars.as_slice();
         let half_points = scratch.half_points.as_slice();
-        // Precompute signed-digit window carries per scalar in O(n_half * num_windows) bit ops
-        // (or extract window digit directly with carry-in = bit (bit_shift - 1) of previous window:
-        // carry_in(win_idx) is 1 iff the lower `bit_shift` bits of scalar exceed 2^(bit_shift - 1)...
-        // wait: exact carry_in into window `k` equals 1 iff `scalar mod 2^(k*w) >= 2^(k*w - 1)`?
-        // Actually signed-digit recoding with digits in [-2^(w-1)..=2^(w-1)] has carry into window `k`:
-        // compute exact carry_in from lower windows per scalar in a tiny register loop per window!).
         let results: Vec<(ProjectivePoint, bool)> = (0..num_windows)
             .into_par_iter()
             .map(|win_idx| {
                 let mut buckets = alloc::vec![ProjectivePoint::IDENTITY; num_buckets];
                 let mut populated = alloc::vec![false; num_buckets];
                 let bit_shift = win_idx * w;
+                // Closed-form O(1) carry into window `win_idx`: in balanced radix-2^w
+                // recoding (digits in [-2^(w-1)..=2^(w-1)]), carry_in(k) == 1 iff
+                // `(sc mod 2^(k*w)) > ((2^(k*w) - 1) / (2^w - 1)) * 2^(w - 1)`.
+                let (has_carry_thresh, low_mask, carry_thresh) = if bit_shift == 0 {
+                    (false, 0u128, 0u128)
+                } else {
+                    let lm = if bit_shift >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << bit_shift) - 1
+                    };
+                    (true, lm, (lm / mask) << (w - 1))
+                };
                 for i in 0..n_half {
                     let sc = half_scalars[i];
-                    let mut carry = 0u32;
-                    for prev in 0..win_idx {
-                        let sh = prev * w;
-                        let raw = ((sc >> sh) & mask) as u32;
-                        carry = u32::from(raw + carry > half_radix);
-                    }
+                    let carry = if has_carry_thresh {
+                        u32::from((sc & low_mask) > carry_thresh)
+                    } else {
+                        0
+                    };
                     let raw = if bit_shift < 128 {
                         ((sc >> bit_shift) & mask) as u32
                     } else {
@@ -462,7 +485,10 @@ fn msm_half_terms_inner(scratch: &mut MsmScratch, zeroize_scalars: bool) -> Proj
         false
     };
     #[cfg(not(feature = "parallel"))]
-    let ran_parallel = false;
+    let ran_parallel = {
+        let _ = allow_parallel;
+        false
+    };
 
     if !ran_parallel {
         scratch.carries.clear();
@@ -1101,18 +1127,22 @@ mod tests {
         });
         assert_eq!(idx, batch_pts.len());
 
-        // Test edge scalars (0, +1, -1, n-1 with top bit set) and larger window tiers.
-        for count in [1usize, 15, 24, 60, 150] {
+        // Test edge scalars (0, +1, -1, n-1 with top bit set, carry-threshold boundaries)
+        // and larger window tiers including >= 1024 half-terms (`count = 600`, `w = 8`,
+        // `bit_shift = 128` under `feature = "parallel"`).
+        for count in [1usize, 15, 24, 60, 150, 600] {
             let mut pts = Vec::with_capacity(count);
             let mut scs = Vec::with_capacity(count);
             let mut exp = SparkPoint::IDENTITY;
             let mut cur_p = g;
             for i in 0..count {
-                let s = match i % 5 {
+                let s = match i % 7 {
                     0 => SparkScalar::ZERO,
                     1 => SparkScalar::ONE,
                     2 => -SparkScalar::ONE,
                     3 => -SparkScalar::from_u64((i as u64) + 2), // high MSB scalars
+                    4 => SparkScalar::from_bytes(&[0x80; 32]).unwrap(), // w=8 carry threshold
+                    5 => SparkScalar::from_bytes(&[0x88; 32]).unwrap(), // w=4 carry threshold
                     _ => SparkScalar::from_u64((i as u64) * 1_000_003 + 17),
                 };
                 let p = if i == 4 { SparkPoint::IDENTITY } else { cur_p };

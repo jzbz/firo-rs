@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 use crate::primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, encode_vec};
 use k256::AffinePoint;
 use rand_core::CryptoRng;
-use zeroize::Zeroizing;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::spark::decode_bounded_vec;
 use crate::spark::error::SparkError;
@@ -118,7 +119,15 @@ impl<'a> GrootleRef<'a> {
             .ok()
             .and_then(|mu| n.checked_pow(mu))
             .is_some();
-        if n < 2 || m < 2 || !pow_ok || gi.len() != nm || hi.len() != nm {
+        if n < 2
+            || m < 2
+            || !pow_ok
+            || gi.len() != nm
+            || hi.len() != nm
+            || h.is_identity()
+            || gi.iter().any(SparkPoint::is_identity)
+            || hi.iter().any(SparkPoint::is_identity)
+        {
             return Err(SparkError::InvalidProof("invalid Grootle parameters"));
         }
         Ok(Self { h, gi, hi, n, m })
@@ -403,6 +412,14 @@ impl GrootleRef<'_> {
         let v_off_aff = SparkPoint::batch_to_affine_vartime(&v_offset);
         drop(s_offset);
         drop(v_offset);
+        let s_off_phi: Vec<AffinePoint> = s_off_aff
+            .iter()
+            .map(crate::spark::group::affine_endomorphism)
+            .collect();
+        let v_off_phi: Vec<AffinePoint> = v_off_aff
+            .iter()
+            .map(crate::spark::group::affine_endomorphism)
+            .collect();
 
         let rho_s = Zeroizing::new(
             (0..self.m)
@@ -416,7 +433,8 @@ impl GrootleRef<'_> {
         );
 
         // Pre-split each `p_col` ONCE per j and evaluate all `2 * m` independent cover-set
-        // MSMs (in parallel under `feature = "parallel"`).
+        // MSMs (in parallel under `feature = "parallel"`, with inner window parallelism
+        // disabled so we don't spawn nested Rayon jobs or allocate 2*m*num_windows bucket tables).
         #[cfg(feature = "parallel")]
         let (x_pts, x1_pts) = {
             use rayon::prelude::*;
@@ -433,13 +451,19 @@ impl GrootleRef<'_> {
                     let j = job % self.m;
                     let is_v = job >= self.m;
                     let mut local_scratch = MsmScratch::with_capacity(size.saturating_mul(2));
-                    let pts = if is_v { &v_off_aff } else { &s_off_aff };
+                    let (pts, phis) = if is_v {
+                        (&v_off_aff, &v_off_phi)
+                    } else {
+                        (&s_off_aff, &s_off_phi)
+                    };
                     let rho = if is_v { rho_v[j] } else { rho_s[j] };
-                    crate::spark::group::msm_affine_pre_split(
+                    crate::spark::group::msm_affine_pre_split_with_phi(
                         pts,
+                        phis,
                         &splits_by_j[j],
                         &mut local_scratch,
                         true,
+                        false,
                     ) + self.h * rho
                 })
                 .collect();
@@ -458,18 +482,22 @@ impl GrootleRef<'_> {
                 splits.clear();
                 splits.extend(p_col.iter().map(|sc| sc.split_lambda_signed()));
                 x_pts.push(
-                    crate::spark::group::msm_affine_pre_split(
+                    crate::spark::group::msm_affine_pre_split_with_phi(
                         &s_off_aff,
+                        &s_off_phi,
                         &splits,
                         &mut msm_scratch,
+                        true,
                         true,
                     ) + self.h * rho_s[j],
                 );
                 x1_pts.push(
-                    crate::spark::group::msm_affine_pre_split(
+                    crate::spark::group::msm_affine_pre_split_with_phi(
                         &v_off_aff,
+                        &v_off_phi,
                         &splits,
                         &mut msm_scratch,
+                        true,
                         true,
                     ) + self.h * rho_v[j],
                 );
@@ -562,9 +590,49 @@ impl GrootleRef<'_> {
                 && sizes.is_empty();
         }
 
-        let bind_weight = SparkScalar::random(rng);
+        if s1_batch.len() != proofs.len()
+            || v1_batch.len() != proofs.len()
+            || roots.len() != proofs.len()
+            || sizes.len() != proofs.len()
+        {
+            return false;
+        }
+        let mut rng_entropy = [0u8; 32];
+        rng.fill_bytes(&mut rng_entropy);
+        let mut seed_hasher = Sha256::new();
+        seed_hasher.update(b"FIRO_GROOTLE_VERIFY_BATCH_V1");
+        seed_hasher.update(rng_entropy);
+        rng_entropy.zeroize();
+        seed_hasher.update((proofs.len() as u64).to_le_bytes());
+        for t in 0..proofs.len() {
+            seed_hasher.update(s1_batch[t].to_bytes());
+            seed_hasher.update(v1_batch[t].to_bytes());
+            seed_hasher.update((roots[t].len() as u64).to_le_bytes());
+            seed_hasher.update(roots[t]);
+            seed_hasher.update((sizes[t] as u64).to_le_bytes());
+            seed_hasher.update(proofs[t].a.to_bytes());
+            seed_hasher.update(proofs[t].b.to_bytes());
+            seed_hasher.update(proofs[t].z.to_bytes());
+            seed_hasher.update(proofs[t].z_s.to_bytes());
+            seed_hasher.update(proofs[t].z_v.to_bytes());
+        }
+        let seed: [u8; 32] = seed_hasher.finalize().into();
+        let mut weight_counter = 0u64;
+        let mut next_weight = || loop {
+            let mut wh = Sha256::new();
+            wh.update(seed);
+            wh.update(weight_counter.to_le_bytes());
+            weight_counter = weight_counter.wrapping_add(1);
+            let digest: [u8; 32] = wh.finalize().into();
+            let w = SparkScalar::from_bytes_mod_order(&digest);
+            if !w.is_zero() {
+                break w;
+            }
+        };
+
+        let bind_weight = next_weight();
         let weights: Vec<(SparkScalar, SparkScalar)> = (0..proofs.len())
-            .map(|_| (SparkScalar::random(rng), SparkScalar::random(rng)))
+            .map(|_| (next_weight(), next_weight()))
             .collect();
 
         let nm = self.n * self.m;

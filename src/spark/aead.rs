@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 
 use crate::primitives::encoding::{
-    CompactSize, Decodable, Encodable, EncodeError, MAX_VEC_SIZE, Read, Write, decode_bytes,
-    encode_bytes,
+    CompactSize, Decodable, Encodable, EncodeError, MAX_VEC_SIZE, Read, Write,
+    decode_bytes_bounded, encode_bytes,
 };
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
@@ -50,9 +50,39 @@ fn decode_fixed_bytes<const N: usize, R: Read + ?Sized>(
     Ok(out)
 }
 
+/// Maximum ciphertext size permitted when decoding standalone [`AeadEncryptedData`]
+/// (Spark coin ciphertexts with `memo_bytes <= 251` are at most `311` bytes).
+pub const MAX_AEAD_CIPHERTEXT_LEN: usize = 1024;
+
 impl Decodable for AeadEncryptedData {
     fn consensus_decode<R: Read + ?Sized>(reader: &mut R) -> Result<Self, EncodeError> {
-        let ciphertext = decode_bytes(reader)?;
+        let ciphertext = decode_bytes_bounded(reader, MAX_AEAD_CIPHERTEXT_LEN)?;
+        let tag = decode_fixed_bytes::<AEAD_TAG_SIZE, _>(reader, "bad AEAD tag size")?;
+        let key_commitment =
+            decode_fixed_bytes::<AEAD_COMMIT_SIZE, _>(reader, "bad AEAD key commitment size")?;
+        Ok(Self {
+            ciphertext,
+            tag,
+            key_commitment,
+        })
+    }
+}
+
+impl AeadEncryptedData {
+    /// Decodes an [`AeadEncryptedData`] checking the exact expected `ciphertext` length
+    /// before allocating or reading ciphertext bytes from `reader`.
+    pub(crate) fn decode_with_exact_ciphertext_len<R: Read + ?Sized>(
+        reader: &mut R,
+        exact_len: usize,
+    ) -> Result<Self, EncodeError> {
+        let len = CompactSize::consensus_decode(reader)?.0;
+        if len > MAX_VEC_SIZE as u64 {
+            return Err(EncodeError::OversizedVector { len });
+        }
+        if len != exact_len as u64 {
+            return Err(EncodeError::InvalidData("bad Spark coin ciphertext length"));
+        }
+        let ciphertext = reader.read_vec(exact_len)?;
         let tag = decode_fixed_bytes::<AEAD_TAG_SIZE, _>(reader, "bad AEAD tag size")?;
         let key_commitment =
             decode_fixed_bytes::<AEAD_COMMIT_SIZE, _>(reader, "bad AEAD key commitment size")?;

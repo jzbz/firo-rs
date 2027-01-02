@@ -5,10 +5,12 @@ use alloc::vec::Vec;
 
 use crate::primitives::encoding::{Decodable, Encodable, EncodeError, serialize};
 use rand_core::CryptoRng;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::spark::coin::{Coin, CoinType};
 use crate::spark::error::SparkError;
+use crate::spark::group::{MsmScratch, SparkPoint, UnifiedMsmAccum};
 use crate::spark::keys::SparkAddress;
 use crate::spark::params::Params;
 use crate::spark::scalar::SparkScalar;
@@ -90,8 +92,23 @@ impl MintTransaction {
     /// (`CoinType::Mint`, `v <= MAX_MONEY`, total `<= MAX_MONEY`, unique `coin.hash()`, and
     /// Schnorr proof verification; permits `v == 0` and identity `S`/`K` like Core consensus).
     pub fn verify(&self, params: &Params) -> Result<bool, SparkError> {
-        if self.coins.is_empty() {
+        if params.g.is_identity() || params.h.is_identity() {
+            return Err(SparkError::InvalidProof("mint generator is identity"));
+        }
+        let Some(value_statement) = self.build_value_statement(params) else {
             return Ok(false);
+        };
+        let schnorr = Schnorr::new(params.h);
+        match schnorr.verify(&value_statement, &self.value_proof) {
+            Ok(ok) => Ok(ok),
+            Err(SparkError::InvalidProof(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn build_value_statement(&self, params: &Params) -> Option<Vec<SparkPoint>> {
+        if self.coins.is_empty() {
+            return None;
         }
         let mut total_value: u64 = 0;
         let mut value_statement = Vec::with_capacity(self.coins.len());
@@ -99,22 +116,23 @@ impl MintTransaction {
         let neg_g = -params.g;
         for coin in &self.coins {
             if coin.coin_type != CoinType::Mint || coin.v > crate::primitives::MAX_MONEY {
-                return Ok(false);
+                return None;
             }
-            let Some(next_total) = total_value.checked_add(coin.v) else {
-                return Ok(false);
-            };
+            let next_total = total_value.checked_add(coin.v)?;
             if next_total > crate::primitives::MAX_MONEY {
-                return Ok(false);
+                return None;
             }
             total_value = next_total;
             if self.coins.len() > 1 && !seen_hashes.insert(coin.hash()) {
-                return Ok(false);
+                return None;
             }
-            value_statement.push(coin.c + neg_g.mul_vartime(SparkScalar::from_u64(coin.v)));
+            let stmt = coin.c + neg_g.mul_vartime(SparkScalar::from_u64(coin.v));
+            if stmt.is_identity() {
+                return None;
+            }
+            value_statement.push(stmt);
         }
-        let schnorr = Schnorr::new(params.h);
-        schnorr.verify(&value_statement, &self.value_proof)
+        Some(value_statement)
     }
 
     /// Strict wallet/policy verification: in addition to [`Self::verify`], rejects
@@ -139,7 +157,7 @@ impl MintTransaction {
                 let s_pts: Vec<_> = self.coins.iter().map(|c| c.s).collect();
                 let mut seen_s = alloc::collections::BTreeSet::new();
                 let mut dup = false;
-                crate::spark::group::SparkPoint::for_each_bytes_batch(&s_pts, |bytes| {
+                SparkPoint::for_each_bytes_batch(&s_pts, |bytes| {
                     if !seen_s.insert(*bytes) {
                         dup = true;
                     }
@@ -152,25 +170,109 @@ impl MintTransaction {
         self.verify(params)
     }
 
-    /// Verifies a batch of [`MintTransaction`] proofs, using `rayon` parallelism when the
-    /// `parallel` feature is enabled.
+    /// Verifies a batch of [`MintTransaction`] proofs in a single unified GLV-Pippenger
+    /// multi-scalar multiplication with transcript-bound weights (using `rayon` statement
+    /// preparation when the `parallel` feature is enabled).
     pub fn verify_batch(txs: &[Self], params: &Params) -> Result<bool, SparkError> {
+        if params.g.is_identity() || params.h.is_identity() {
+            return Err(SparkError::InvalidProof("mint generator is identity"));
+        }
+        match txs.len() {
+            0 => return Ok(true),
+            1 => return txs[0].verify(params),
+            _ => {}
+        }
+
         #[cfg(feature = "parallel")]
-        {
+        let statements: Option<Vec<Vec<SparkPoint>>> = {
             use rayon::prelude::*;
             txs.par_iter()
-                .try_fold(|| true, |acc, tx| Ok(acc && tx.verify(params)?))
-                .try_reduce(|| true, |a, b| Ok(a && b))
-        }
+                .map(|tx| tx.build_value_statement(params))
+                .collect()
+        };
         #[cfg(not(feature = "parallel"))]
-        {
-            for tx in txs {
-                if !tx.verify(params)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+        let statements: Option<Vec<Vec<SparkPoint>>> = txs
+            .iter()
+            .map(|tx| tx.build_value_statement(params))
+            .collect();
+
+        let Some(statements) = statements else {
+            return Ok(false);
+        };
+
+        // Bind every proof commitment, response, and statement point into deterministic
+        // batch weights so no cross-transaction linear cancellation can be forged.
+        let mut seed_hasher = Sha256::new();
+        seed_hasher.update(b"FIRO_SPARK_MINT_BATCH_V1");
+        seed_hasher.update((txs.len() as u64).to_le_bytes());
+        let total_pts: usize = statements.iter().map(Vec::len).sum();
+        for (tx, stmt) in txs.iter().zip(statements.iter()) {
+            seed_hasher.update((stmt.len() as u64).to_le_bytes());
+            SparkPoint::for_each_bytes_batch(stmt, |b| seed_hasher.update(b));
+            seed_hasher.update(tx.value_proof.a.to_bytes());
+            seed_hasher.update(tx.value_proof.t.to_bytes());
         }
+        let seed: [u8; 32] = seed_hasher.finalize().into();
+
+        let schnorr = Schnorr::new(params.h);
+        let mut h_acc = SparkScalar::ZERO;
+        let mut accum = UnifiedMsmAccum::with_capacity(0, total_pts + txs.len() + 1);
+        let mut counter = 0u64;
+        for (idx, (tx, stmt)) in txs.iter().zip(statements.iter()).enumerate() {
+            let weight = if idx == 0 {
+                SparkScalar::ONE
+            } else {
+                loop {
+                    let mut wh = Sha256::new();
+                    wh.update(seed);
+                    wh.update(counter.to_le_bytes());
+                    counter = counter.wrapping_add(1);
+                    let digest: [u8; 32] = wh.finalize().into();
+                    let w = SparkScalar::from_bytes_mod_order(&digest);
+                    if !w.is_zero() {
+                        break w;
+                    }
+                }
+            };
+            if schnorr
+                .accumulate(stmt, &tx.value_proof, weight, &mut h_acc, &mut accum)
+                .is_err()
+            {
+                return Ok(false);
+            }
+        }
+        accum.push_point(params.h, h_acc);
+        let mut scratch = MsmScratch::with_capacity(total_pts + txs.len() + 1);
+        Ok(accum.finish(&mut scratch).is_identity())
+    }
+
+    /// Extracts all `OP_SPARKMINT` (`0xc1`) outputs from `outputs` in order and
+    /// deserializes them into a [`MintTransaction`] (permissive trailing-byte mode
+    /// matching Firo Core `MintTransaction::setMintTransaction`).
+    pub fn from_tx_outputs(
+        outputs: &[crate::primitives::TxOut],
+        memo_bytes: usize,
+    ) -> Result<Self, EncodeError> {
+        let streams: Vec<&[u8]> = outputs
+            .iter()
+            .filter(|o| o.script_pubkey.is_spark_mint())
+            .map(|o| &o.script_pubkey.as_bytes()[1..])
+            .collect();
+        Self::deserialize_coin_streams(&streams, memo_bytes)
+    }
+
+    /// Strict variant of [`Self::from_tx_outputs`] rejecting trailing unconsumed bytes
+    /// in any `OP_SPARKMINT` output script.
+    pub fn from_tx_outputs_strict(
+        outputs: &[crate::primitives::TxOut],
+        memo_bytes: usize,
+    ) -> Result<Self, EncodeError> {
+        let streams: Vec<&[u8]> = outputs
+            .iter()
+            .filter(|o| o.script_pubkey.is_spark_mint())
+            .map(|o| &o.script_pubkey.as_bytes()[1..])
+            .collect();
+        Self::deserialize_coin_streams_strict(&streams, memo_bytes)
     }
 
     /// Serializes each coin payload for `OP_SPARKMINT` outputs, appending `value_proof`

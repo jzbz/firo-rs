@@ -8,6 +8,7 @@ use crate::primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write
 use k256::AffinePoint;
 use k256::elliptic_curve::subtle::{Choice, ConditionallySelectable};
 use rand_core::CryptoRng;
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::spark::decode_bounded_vec;
@@ -121,7 +122,14 @@ impl<'a> BpPlusRef<'a> {
         hi: &'a [SparkPoint],
         bit_len: usize,
     ) -> Result<Self, SparkError> {
-        if gi.len() != hi.len() || !is_nonzero_pow2(bit_len) || bit_len > 128 || gi.len() < bit_len
+        if gi.len() != hi.len()
+            || !is_nonzero_pow2(bit_len)
+            || bit_len > 128
+            || gi.len() < bit_len
+            || g.is_identity()
+            || h.is_identity()
+            || gi.iter().any(SparkPoint::is_identity)
+            || hi.iter().any(SparkPoint::is_identity)
         {
             return Err(SparkError::InvalidProof("invalid BPPlus parameters"));
         }
@@ -454,8 +462,12 @@ impl BpPlusRef<'_> {
             b1.truncate(n1);
 
             if n1 > 1 {
-                gi1_aff = SparkPoint::batch_to_affine_vartime(&gi1);
-                hi1_aff = SparkPoint::batch_to_affine_vartime(&hi1);
+                let mut combined = Vec::with_capacity(2 * n1);
+                combined.extend_from_slice(&gi1);
+                combined.extend_from_slice(&hi1);
+                let mut combined_aff = SparkPoint::batch_to_affine_vartime(&combined);
+                hi1_aff = combined_aff.split_off(n1);
+                gi1_aff = combined_aff;
             }
 
             *alpha1 = d_l * e.square() + *alpha1 + d_r * e_inv.square();
@@ -468,11 +480,11 @@ impl BpPlusRef<'_> {
         let d_rand = Zeroizing::new(SparkScalar::random(rng));
         let eta_rand = Zeroizing::new(SparkScalar::random(rng));
 
-        let proof_a1 = gi1[0] * *r_rand
-            + hi1[0] * *s_rand
-            + self.g * (*r_rand * y * b1[0] + *s_rand * y * a1[0])
-            + self.h * *d_rand;
-        let proof_b = self.g * (*r_rand * y * *s_rand) + self.h * *eta_rand;
+        let g_a1_scalar = Zeroizing::new(*r_rand * y * b1[0] + *s_rand * y * a1[0]);
+        let g_b_scalar = Zeroizing::new(*r_rand * y * *s_rand);
+        let proof_a1 =
+            gi1[0] * *r_rand + hi1[0] * *s_rand + self.g * *g_a1_scalar + self.h * *d_rand;
+        let proof_b = self.g * *g_b_scalar + self.h * *eta_rand;
 
         tr.add_point("A1", &proof_a1);
         tr.add_point("B", &proof_b);
@@ -516,6 +528,26 @@ impl BpPlusRef<'_> {
         if proofs.is_empty() {
             return true;
         }
+        let mut rng_entropy = [0u8; 32];
+        rng.fill_bytes(&mut rng_entropy);
+        let mut seed_hasher = Sha256::new();
+        seed_hasher.update(b"FIRO_BPPLUS_VERIFY_BATCH_V1");
+        seed_hasher.update(rng_entropy);
+        rng_entropy.zeroize();
+        seed_hasher.update((proofs.len() as u64).to_le_bytes());
+        for (cs, p) in unpadded_c_batch.iter().zip(proofs.iter()) {
+            seed_hasher.update((cs.len() as u64).to_le_bytes());
+            SparkPoint::for_each_bytes_batch(cs, |b| seed_hasher.update(b));
+            seed_hasher.update(p.a.to_bytes());
+            seed_hasher.update(p.a1.to_bytes());
+            seed_hasher.update(p.b.to_bytes());
+            seed_hasher.update(p.r1.to_bytes());
+            seed_hasher.update(p.s1.to_bytes());
+            seed_hasher.update(p.d1.to_bytes());
+        }
+        let seed: [u8; 32] = seed_hasher.finalize().into();
+        let mut weight_counter = 0u64;
+
         let mut g_acc = SparkScalar::ZERO;
         let mut h_acc = SparkScalar::ZERO;
         let mut accum = UnifiedMsmAccum::with_capacity(0, 256);
@@ -524,7 +556,17 @@ impl BpPlusRef<'_> {
             None,
             unpadded_c_batch,
             proofs,
-            || SparkScalar::random(rng),
+            || loop {
+                let mut wh = Sha256::new();
+                wh.update(seed);
+                wh.update(weight_counter.to_le_bytes());
+                weight_counter = weight_counter.wrapping_add(1);
+                let digest: [u8; 32] = wh.finalize().into();
+                let w = SparkScalar::from_bytes_mod_order(&digest);
+                if !w.is_zero() {
+                    break w;
+                }
+            },
             &mut g_acc,
             &mut h_acc,
             &mut accum,

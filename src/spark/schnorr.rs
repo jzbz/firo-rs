@@ -75,13 +75,16 @@ impl Schnorr {
         y_points: &[SparkPoint],
         rng: &mut impl CryptoRng,
     ) -> Result<SchnorrProof, SparkError> {
-        if ys.len() != y_points.len() {
+        if self.g.is_identity() {
+            return Err(SparkError::InvalidProof("Schnorr generator is identity"));
+        }
+        if ys.is_empty() || ys.len() != y_points.len() {
             return Err(SparkError::InvalidProof(
                 "mismatched Schnorr statement sizes",
             ));
         }
         for (&y, &yp) in ys.iter().zip(y_points.iter()) {
-            if self.g * y != yp {
+            if yp.is_identity() || self.g * y != yp {
                 return Err(SparkError::InvalidProof("invalid Schnorr witness"));
             }
         }
@@ -95,7 +98,11 @@ impl Schnorr {
         y_points: &[SparkPoint],
         rng: &mut impl CryptoRng,
     ) -> Result<SchnorrProof, SparkError> {
-        debug_assert_eq!(ys.len(), y_points.len());
+        if self.g.is_identity() || ys.is_empty() || ys.len() != y_points.len() {
+            return Err(SparkError::InvalidProof(
+                "invalid Schnorr generator or statement sizes",
+            ));
+        }
         let mut r = SparkScalar::random(rng);
         let a = self.g * r;
         let c = self.challenge(y_points, a);
@@ -132,6 +139,11 @@ impl Schnorr {
         y_points: &[SparkPoint],
         proof: &SchnorrProof,
     ) -> Result<bool, SparkError> {
+        if self.g.is_identity() || y_points.is_empty() {
+            return Err(SparkError::InvalidProof(
+                "empty Schnorr statement or identity generator",
+            ));
+        }
         for yp in y_points {
             if yp.is_identity() {
                 return Err(SparkError::InvalidProof(
@@ -181,6 +193,11 @@ impl Schnorr {
         g_acc: &mut SparkScalar,
         accum: &mut UnifiedMsmAccum,
     ) -> Result<(), SparkError> {
+        if self.g.is_identity() || y_points.is_empty() {
+            return Err(SparkError::InvalidProof(
+                "empty Schnorr statement or identity generator",
+            ));
+        }
         for yp in y_points {
             if yp.is_identity() {
                 return Err(SparkError::InvalidProof(

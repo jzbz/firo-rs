@@ -1,13 +1,13 @@
 //! Spark Name alias payload (`CSparkNameTxData`) appended after the
 //! [`SpendTransaction`](crate::spark::SpendTransaction) payload inside `Transaction::extra_payload`
-//! for `TxType::Spark` (`8`) and `TxType::SparkV2` (`9`) transactions, matching
+//! for `TxType::Spark` (`9`) and `TxType::SparkV2` (`11`) transactions, matching
 //! `src/sparkname.h` and `src/sparkname.cpp` in `firoorg/firo`.
 
 use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::hashes::{Sha256d, Uint256};
+use crate::hashes::{Sha256d, Sha256dEngine, Uint256};
 use crate::primitives::encoding::{
     Decodable, Encodable, EncodeError, Read, Write, decode_bytes_bounded, encode_bytes, serialize,
 };
@@ -15,6 +15,7 @@ use crate::primitives::{COIN, Network};
 
 use crate::spark::error::SparkError;
 use crate::spark::keys::{OwnershipProof, SparkAddress};
+use crate::spark::params::Params;
 use crate::spark::scalar::SparkScalar;
 
 /// Maximum Spark Name length in characters (`1..=20`, ASCII alphanumeric, `'-'`, or `'.'`).
@@ -74,7 +75,7 @@ impl SparkNameOperation {
 /// Spark Name payload (`CSparkNameTxData` in `src/sparkname.h`).
 ///
 /// Appended directly after the Spark spend payload inside `Transaction::extra_payload`
-/// on `TxType::Spark` (`8`) and `TxType::SparkV2` (`9`) transactions.
+/// on `TxType::Spark` (`9`) and `TxType::SparkV2` (`11`) transactions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparkNameTxData {
     /// Payload version (`1` or `2`; current is `2`).
@@ -141,6 +142,11 @@ impl SparkNameTxData {
         network: Network,
         height: u32,
     ) -> Result<(), SparkError> {
+        if height < network.params().spark_names_start_block {
+            return Err(SparkError::InvalidSparkName(
+                "Spark Names are not active at this height",
+            ));
+        }
         if self.version >= 2 && height < network.spark_names_v2_start_block() {
             return Err(SparkError::InvalidSparkName(
                 "Spark Name v2 is not active at this height",
@@ -201,6 +207,14 @@ impl SparkNameTxData {
                         "Transfer requires non-empty old_spark_address and transfer_ownership_proof",
                     ));
                 }
+                if self
+                    .old_spark_address
+                    .eq_ignore_ascii_case(&self.spark_address)
+                {
+                    return Err(SparkError::InvalidSparkName(
+                        "Transfer old and new Spark addresses must differ",
+                    ));
+                }
             }
             SparkNameOperation::Register => {
                 if !self.old_spark_address.is_empty() || !self.transfer_ownership_proof.is_empty() {
@@ -245,12 +259,12 @@ impl SparkNameTxData {
         expected_network: Option<Network>,
         require_canonical_proof: bool,
     ) -> Result<(), SparkError> {
-        let new_net = match expected_network {
-            Some(net) => {
-                let _ = SparkAddress::decode_for_network(&self.spark_address, net)?;
-                net
-            }
-            None => SparkAddress::decode(&self.spark_address)?.1,
+        let (new_addr, new_net) = match expected_network {
+            Some(net) => (
+                SparkAddress::decode_for_network(&self.spark_address, net)?,
+                net,
+            ),
+            None => SparkAddress::decode(&self.spark_address)?,
         };
         if require_canonical_proof {
             let _ = self.decode_address_ownership_proof()?;
@@ -258,16 +272,21 @@ impl SparkNameTxData {
             let _ = self.decode_address_ownership_proof_permissive()?;
         }
         if self.operation == SparkNameOperation::Transfer {
-            let old_net = match expected_network {
-                Some(net) => {
-                    let _ = SparkAddress::decode_for_network(&self.old_spark_address, net)?;
-                    net
-                }
-                None => SparkAddress::decode(&self.old_spark_address)?.1,
+            let (old_addr, old_net) = match expected_network {
+                Some(net) => (
+                    SparkAddress::decode_for_network(&self.old_spark_address, net)?,
+                    net,
+                ),
+                None => SparkAddress::decode(&self.old_spark_address)?,
             };
             if old_net != new_net {
                 return Err(SparkError::InvalidSparkName(
                     "Transfer old and new Spark addresses belong to different networks",
+                ));
+            }
+            if old_addr == new_addr {
+                return Err(SparkError::InvalidSparkName(
+                    "Transfer old and new Spark addresses must differ",
                 ));
             }
             if require_canonical_proof {
@@ -279,17 +298,55 @@ impl SparkNameTxData {
         Ok(())
     }
 
+    /// Cryptographically verifies `address_ownership_proof` against `tx_hash_without_own_proof`
+    /// (and `transfer_ownership_proof` against [`spark_name_transfer_message`] for `Transfer`),
+    /// matching `CSparkNameManager::CheckSparkNameTx`.
+    pub fn verify_proofs(
+        &self,
+        params: &Params,
+        tx_hash_without_own_proof: &Uint256,
+        is_v2_spend: bool,
+        require_canonical_proof: bool,
+    ) -> Result<bool, SparkError> {
+        let (new_addr, _) = SparkAddress::decode(&self.spark_address)?;
+        let addr_proof = if require_canonical_proof {
+            self.decode_address_ownership_proof()?
+        } else {
+            self.decode_address_ownership_proof_permissive()?
+        };
+        let addr_msg = spark_name_ownership_message(tx_hash_without_own_proof, is_v2_spend)?;
+        if !new_addr.verify_ownership(params, addr_msg, &addr_proof)? {
+            return Ok(false);
+        }
+        if self.operation == SparkNameOperation::Transfer {
+            let (old_addr, _) = SparkAddress::decode(&self.old_spark_address)?;
+            if old_addr == new_addr {
+                return Ok(false);
+            }
+            let xfer_proof = if require_canonical_proof {
+                self.decode_transfer_ownership_proof()?
+            } else {
+                self.decode_transfer_ownership_proof_permissive()?
+            };
+            let xfer_msg = spark_name_transfer_message(self)?;
+            if !old_addr.verify_ownership(params, xfer_msg, &xfer_proof)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Decodes `address_ownership_proof` into an [`OwnershipProof`], enforcing canonical
     /// round-trip wire encoding (`IsCanonicalOwnershipProof` in `src/sparkname.cpp:25`).
     pub fn decode_address_ownership_proof(&self) -> Result<OwnershipProof, SparkError> {
         decode_canonical_ownership_proof(&self.address_ownership_proof)
     }
 
-    /// Decodes `address_ownership_proof` permissively (for pre-ChaumV2 historical blocks).
+    /// Decodes `address_ownership_proof` permissively, ignoring trailing bytes (matching
+    /// historical pre-ChaumV2 `CDataStream` deserialization in `firod`).
     pub fn decode_address_ownership_proof_permissive(&self) -> Result<OwnershipProof, SparkError> {
-        Ok(crate::primitives::deserialize(
-            &self.address_ownership_proof,
-        )?)
+        let (proof, _) = crate::primitives::deserialize_partial(&self.address_ownership_proof)?;
+        Ok(proof)
     }
 
     /// Decodes `transfer_ownership_proof` into an [`OwnershipProof`], enforcing canonical
@@ -298,11 +355,11 @@ impl SparkNameTxData {
         decode_canonical_ownership_proof(&self.transfer_ownership_proof)
     }
 
-    /// Decodes `transfer_ownership_proof` permissively (for pre-ChaumV2 historical blocks).
+    /// Decodes `transfer_ownership_proof` permissively, ignoring trailing bytes (matching
+    /// historical pre-ChaumV2 `CDataStream` deserialization in `firod`).
     pub fn decode_transfer_ownership_proof_permissive(&self) -> Result<OwnershipProof, SparkError> {
-        Ok(crate::primitives::deserialize(
-            &self.transfer_ownership_proof,
-        )?)
+        let (proof, _) = crate::primitives::deserialize_partial(&self.transfer_ownership_proof)?;
+        Ok(proof)
     }
 }
 
@@ -312,6 +369,14 @@ fn decode_canonical_ownership_proof(raw: &[u8]) -> Result<OwnershipProof, SparkE
         return Err(SparkError::InvalidProof("non-canonical ownership proof"));
     }
     Ok(proof)
+}
+
+/// Canonicalizes a Spark Name for case-insensitive index lookups (`boost::to_lower_copy`
+/// in `CSparkNameManager`).
+#[inline]
+#[must_use]
+pub fn normalize_spark_name(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 /// Validates Spark Name syntax (`CSparkNameManager::IsSparkNameValid`):
@@ -344,18 +409,59 @@ pub fn spark_name_fee_sat(name_len: usize, validity_blocks: u32) -> Result<u64, 
         .ok_or(SparkError::InvalidSparkName("Spark Name fee overflow"))
 }
 
+/// Encodes `data` with both ownership proof vectors cleared directly into `writer`
+/// without cloning `SparkNameTxData`.
+fn encode_cleared_spark_name_data<W: Write + ?Sized>(
+    data: &SparkNameTxData,
+    writer: &mut W,
+) -> Result<usize, EncodeError> {
+    if !(1..=2).contains(&data.version) {
+        return Err(EncodeError::InvalidData("unsupported Spark Name version"));
+    }
+    if data.version == 1
+        && (data.operation != SparkNameOperation::Register
+            || !data.old_spark_address.is_empty()
+            || !data.transfer_ownership_proof.is_empty())
+    {
+        return Err(EncodeError::InvalidData(
+            "Spark Name v1 only supports Register without transfer fields",
+        ));
+    }
+    if data.version == 2
+        && data.operation != SparkNameOperation::Transfer
+        && (!data.old_spark_address.is_empty() || !data.transfer_ownership_proof.is_empty())
+    {
+        return Err(EncodeError::InvalidData(
+            "non-Transfer Spark Name cannot carry transfer fields",
+        ));
+    }
+
+    let mut n = data.version.consensus_encode(writer)?;
+    n += data.inputs_hash.consensus_encode(writer)?;
+    n += data.name.consensus_encode(writer)?;
+    n += data.spark_address.consensus_encode(writer)?;
+    n += encode_bytes(&[], writer)?;
+    n += data.validity_blocks.consensus_encode(writer)?;
+    n += encode_bytes(&data.additional_info, writer)?;
+    n += data.hash_failsafe.consensus_encode(writer)?;
+    if data.version >= 2 {
+        n += (data.operation as u8).consensus_encode(writer)?;
+        if data.operation == SparkNameOperation::Transfer {
+            n += data.old_spark_address.consensus_encode(writer)?;
+            n += encode_bytes(&[], writer)?;
+        }
+    }
+    Ok(n)
+}
+
 /// Computes `CSparkNameManager::GetSparkNameCommitment` (`src/sparkname.cpp`):
 /// `SHA256d(CompactSize(24) || "FiroSparkNameExtensionV1" || ser(committed))`,
 /// where both ownership proof vectors are cleared.
 pub fn spark_name_commitment(data: &SparkNameTxData) -> Uint256 {
-    let mut committed = data.clone();
-    committed.address_ownership_proof.clear();
-    committed.transfer_ownership_proof.clear();
-
-    let mut buf = Vec::with_capacity(256);
-    let _ = encode_bytes(b"FiroSparkNameExtensionV1", &mut buf);
-    let _ = committed.consensus_encode(&mut buf);
-    Uint256::from_bytes(*Sha256d::hash(&buf).as_bytes())
+    let mut engine = Sha256dEngine::new();
+    let _ = encode_bytes(b"FiroSparkNameExtensionV1", &mut engine);
+    let _ = encode_cleared_spark_name_data(data, &mut engine);
+    Uint256::from(engine.finalize())
 }
 
 /// Computes `CSparkNameManager::GetSparkNameOwnershipMessage` (`src/sparkname.cpp`):
@@ -370,30 +476,26 @@ pub fn spark_name_ownership_message(
         be.reverse();
         return SparkScalar::from_bytes(&be);
     }
-    let mut buf = Vec::with_capacity(1 + 27 + 32);
-    let _ = encode_bytes(b"SparkNameOwnershipMessageV2", &mut buf);
-    buf.extend_from_slice(digest.as_bytes());
-    let seed = Sha256d::hash(&buf);
+    let mut engine = Sha256dEngine::new();
+    encode_bytes(b"SparkNameOwnershipMessageV2", &mut engine)?;
+    engine.input(digest.as_bytes());
+    let seed = engine.finalize();
     SparkScalar::member_from_seed(seed.as_bytes())
 }
 
 /// Computes the Spark Name transfer ownership proof message (`src/sparkname.cpp`):
 /// `Scalar::SetHex(SHA256d("SparkNameTransferProof\0" || ser(old_addr) || ser(new_addr) || SHA256d(ser(cleared))).ToString())`.
 pub fn spark_name_transfer_message(data: &SparkNameTxData) -> Result<SparkScalar, SparkError> {
-    let mut cleared = data.clone();
-    cleared.address_ownership_proof.clear();
-    cleared.transfer_ownership_proof.clear();
+    let mut cleared_engine = Sha256dEngine::new();
+    encode_cleared_spark_name_data(data, &mut cleared_engine)?;
+    let data_hash = cleared_engine.finalize();
 
-    let mut cleared_bytes = Vec::with_capacity(256);
-    let _ = cleared.consensus_encode(&mut cleared_bytes);
-    let data_hash = Sha256d::hash(&cleared_bytes);
-
-    let mut buf = Vec::with_capacity(23 + 320 + 32);
-    buf.extend_from_slice(b"SparkNameTransferProof\0");
-    let _ = data.old_spark_address.consensus_encode(&mut buf);
-    let _ = data.spark_address.consensus_encode(&mut buf);
-    buf.extend_from_slice(data_hash.as_bytes());
-    let mut be = *Sha256d::hash(&buf).as_bytes();
+    let mut engine = Sha256dEngine::new();
+    engine.input(b"SparkNameTransferProof\0");
+    data.old_spark_address.consensus_encode(&mut engine)?;
+    data.spark_address.consensus_encode(&mut engine)?;
+    engine.input(data_hash.as_bytes());
+    let mut be = *engine.finalize().as_bytes();
     be.reverse();
     SparkScalar::from_bytes(&be)
 }

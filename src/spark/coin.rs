@@ -321,11 +321,13 @@ impl Coin {
             return Err(SparkError::InvalidCoin("memo exceeds maximum length"));
         }
 
-        let hk = hash_k(nonce_k);
+        let mut hk = hash_k(nonce_k);
         let hv = hash_val(nonce_k);
         let h_hv = params.h * hv;
         let k_point = hash_div(&address.d) * hk;
-        let s_point = params.f * hash_ser(nonce_k, &serial_context) + address.q2;
+        let mut h_ser = hash_ser(nonce_k, &serial_context);
+        let s_point = params.f * h_ser + address.q2;
+        h_ser.zeroize();
         let c_point = params.g * SparkScalar::from_u64(v) + h_hv;
 
         let mut padded_memo = Vec::with_capacity(1 + params.memo_bytes);
@@ -334,6 +336,7 @@ impl Coin {
         padded_memo.resize(1 + params.memo_bytes, 0u8);
 
         let prekey = address.q1 * hk;
+        hk.zeroize();
         let r_encrypted = match coin_type {
             CoinType::Mint => {
                 let rec = MintCoinRecipientData {
@@ -380,6 +383,9 @@ impl Coin {
         params: &Params,
         ivk: &IncomingViewKey,
     ) -> Result<IdentifiedCoinData, SparkError> {
+        if self.k.is_identity() {
+            return Err(SparkError::AeadError("identity coin recovery key"));
+        }
         let prekey = self.k * ivk.s1();
         let mut prekey_bytes = prekey.to_bytes();
         let res = self.identify_with_prekey_bytes(params, ivk, &prekey_bytes, None);
@@ -432,20 +438,27 @@ impl Coin {
         let memo = String::from_utf8_lossy(&memo_bytes).into_owned();
 
         // Validate recovery key K, value commitment C, and serial commitment S.
-        if hash_div(&d) * hash_k(nonce_k) != self.k {
+        let mut hk = hash_k(nonce_k);
+        let k_ok = hash_div(&d) * hk == self.k;
+        hk.zeroize();
+        if !k_ok {
             return Err(SparkError::InvalidCoin("recovery key K mismatch"));
         }
-        if params.g * SparkScalar::from_u64(v) + params.h * hash_val(nonce_k) != self.c {
+        let mut hv = hash_val(nonce_k);
+        let c_ok =
+            SparkPoint::lincomb2_ct(params.g, SparkScalar::from_u64(v), params.h, hv) == self.c;
+        hv.zeroize();
+        if !c_ok {
             return Err(SparkError::InvalidCoin("value commitment C mismatch"));
         }
         let i = match div_cipher {
             Some(cipher) => diversifier_decrypt_with_cipher(cipher, &d)?,
             None => ivk.get_diversifier(&d)?,
         };
-        let expected_s = params.f
-            * (hash_ser(nonce_k, &self.serial_context)
-                + hash_q2(ivk.s1(), SparkScalar::from_u64(i)))
-            + ivk.p2();
+        let mut s_exp =
+            hash_ser(nonce_k, &self.serial_context) + hash_q2(ivk.s1(), SparkScalar::from_u64(i));
+        let expected_s = params.f * s_exp + ivk.p2();
+        s_exp.zeroize();
         if expected_s != self.s {
             return Err(SparkError::InvalidCoin("serial commitment S mismatch"));
         }
@@ -463,7 +476,7 @@ impl Coin {
     /// Scans a slice of [`Coin`]s with `ivk`, returning `(index, IdentifiedCoinData)` for every
     /// coin addressed to `ivk` in ascending index order.
     ///
-    /// Processes coins in 32-coin chunks using constant-time Montgomery batch normalization,
+    /// Processes coins in 64-coin chunks using constant-time Montgomery batch normalization,
     /// hoisted `COMMIT_AEAD` KDF prefix state, and pre-expanded AES-256 diversifier cipher,
     /// distributing chunks across `rayon` workers when the `parallel` crate feature is enabled.
     pub fn identify_batch(
@@ -471,7 +484,7 @@ impl Coin {
         params: &Params,
         ivk: &IncomingViewKey,
     ) -> Vec<(usize, IdentifiedCoinData)> {
-        const CHUNK: usize = 32;
+        const CHUNK: usize = 64;
         if coins.is_empty() {
             return Vec::new();
         }
@@ -483,7 +496,9 @@ impl Coin {
         let identify_chunk = |(chunk_idx, chunk): (usize, &[Self])| {
             let mut prekeys = [SparkPoint::IDENTITY; CHUNK];
             for (dst, coin) in prekeys.iter_mut().zip(chunk.iter()) {
-                *dst = coin.k * s1;
+                if !coin.k.is_identity() {
+                    *dst = coin.k * s1;
+                }
             }
             let mut prekey_bytes = [[0u8; GROUP_ELEMENT_LEN]; CHUNK];
             SparkPoint::batch_to_bytes_ct(&prekeys[..chunk.len()], &mut prekey_bytes);
@@ -491,7 +506,8 @@ impl Coin {
             let base_idx = chunk_idx * CHUNK;
             let mut local = Vec::new();
             for (i, coin) in chunk.iter().enumerate() {
-                if commit_hasher.commit(&prekey_bytes[i]) == coin.r_encrypted.key_commitment
+                if !coin.k.is_identity()
+                    && commit_hasher.commit(&prekey_bytes[i]) == coin.r_encrypted.key_commitment
                     && let Ok(id) = coin.identify_with_prekey_bytes(
                         params,
                         ivk,
@@ -534,12 +550,15 @@ impl Coin {
         fvk: &FullViewKey,
         data: &IdentifiedCoinData,
     ) -> Result<RecoveredCoinData, SparkError> {
-        let s = hash_ser(data.k, &self.serial_context)
-            + hash_q2(fvk.s1(), SparkScalar::from_u64(data.i))
-            + fvk.s2();
-        let s_inv = s.invert().ok_or(SparkError::InvalidScalar)?;
+        let s = Zeroizing::new(
+            hash_ser(data.k, &self.serial_context)
+                + hash_q2(fvk.s1(), SparkScalar::from_u64(data.i))
+                + fvk.s2(),
+        );
+        let mut s_inv = s.invert().ok_or(SparkError::InvalidScalar)?;
         let tag = (params.u - fvk.d_point()) * s_inv;
-        Ok(RecoveredCoinData { s, tag })
+        s_inv.zeroize();
+        Ok(RecoveredCoinData { s: *s, tag })
     }
 
     /// Computes `Coin::getHash()` (`SHA256d("coin_hash\0" || ser(coin))`).
@@ -556,24 +575,49 @@ impl Coin {
         reader: &mut R,
         memo_bytes: usize,
     ) -> Result<Self, EncodeError> {
+        Self::decode_inner(reader, memo_bytes, false)
+    }
+
+    /// Decodes a coin enforcing both exact ciphertext lengths for `memo_bytes` and
+    /// canonical 34-byte `SparkPoint` encodings (`SparkPoint::decode_strict`, used for
+    /// Spark V2 `OP_SPARKSMINT` outputs).
+    pub fn decode_strict_with_memo_bytes<R: Read + ?Sized>(
+        reader: &mut R,
+        memo_bytes: usize,
+    ) -> Result<Self, EncodeError> {
+        Self::decode_inner(reader, memo_bytes, true)
+    }
+
+    fn decode_inner<R: Read + ?Sized>(
+        reader: &mut R,
+        memo_bytes: usize,
+        strict_points: bool,
+    ) -> Result<Self, EncodeError> {
         if memo_bytes > 251 {
             return Err(EncodeError::InvalidData("memo_bytes exceeds 251"));
         }
         let raw_type = u8::consensus_decode(reader)?;
         let coin_type = CoinType::from_u8(raw_type)
             .ok_or(EncodeError::InvalidData("invalid Spark coin type"))?;
-        let s = SparkPoint::consensus_decode(reader)?;
-        let k = SparkPoint::consensus_decode(reader)?;
-        let c = SparkPoint::consensus_decode(reader)?;
-        let r_encrypted = AeadEncryptedData::consensus_decode(reader)?;
-
+        let (s, k, c) = if strict_points {
+            (
+                SparkPoint::decode_strict(reader)?,
+                SparkPoint::decode_strict(reader)?,
+                SparkPoint::decode_strict(reader)?,
+            )
+        } else {
+            (
+                SparkPoint::consensus_decode(reader)?,
+                SparkPoint::consensus_decode(reader)?,
+                SparkPoint::consensus_decode(reader)?,
+            )
+        };
         let expected_len = match coin_type {
             CoinType::Mint => Self::expected_mint_ciphertext_len(memo_bytes),
             CoinType::Spend => Self::expected_spend_ciphertext_len(memo_bytes),
         };
-        if r_encrypted.ciphertext.len() != expected_len {
-            return Err(EncodeError::InvalidData("bad Spark coin ciphertext length"));
-        }
+        let r_encrypted =
+            AeadEncryptedData::decode_with_exact_ciphertext_len(reader, expected_len)?;
 
         let v = match coin_type {
             CoinType::Mint => u64::consensus_decode(reader)?,

@@ -7,7 +7,6 @@ use k256::Scalar;
 use k256::U256;
 use k256::elliptic_curve::PrimeField;
 use k256::elliptic_curve::ops::Reduce;
-use k256::elliptic_curve::scalar::IsHigh;
 use rand_core::CryptoRng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
@@ -99,16 +98,12 @@ impl SparkScalar {
             0x6f54_7fa9_0abf_e4c4,
             0xe443_7ed6_010e_8828,
         ];
-        // -b1 = 0xe4437ed6010e88286f547fa90abfe4c3 (mod n)
+        // -b1 = 0xe4437ed6010e88286f547fa90abfe4c3
         const MINUS_B1_U128: u128 = 0xe443_7ed6_010e_8828_6f54_7fa9_0abf_e4c3;
-        // b2 = -MINUS_B2 = 0x3086d221a7d46bcde86c90e49284eb15 (mod n)
+        // a1 = b2 = 0x3086d221a7d46bcde86c90e49284eb15
         const B2_U128: u128 = 0x3086_d221_a7d4_6bcd_e86c_90e4_9284_eb15;
-        // -lambda mod n
-        const MINUS_LAMBDA_BE: [u8; 32] = [
-            0xac, 0x9c, 0x52, 0xb3, 0x3f, 0xa3, 0xcf, 0x1f, 0x5a, 0xd9, 0xe3, 0xfd, 0x77, 0xed,
-            0x9b, 0xa4, 0xa8, 0x80, 0xb9, 0xfc, 0x8e, 0xc7, 0x39, 0xc2, 0xe0, 0xcf, 0xc8, 0x10,
-            0xb5, 0x12, 0x83, 0xcf,
-        ];
+        // Low 128 bits of a2 = a1 + (-b1) = 2^128 + A2_LO_U128
+        const A2_LO_U128: u128 = B2_U128.wrapping_add(MINUS_B1_U128);
 
         let bytes = self.to_bytes();
         let k_limbs = [
@@ -118,27 +113,29 @@ impl SparkScalar {
             u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
         ];
 
-        let c1 = Scalar::from(mul_shift_384(&k_limbs, &G1_LIMBS));
-        let c2 = Scalar::from(mul_shift_384(&k_limbs, &G2_LIMBS));
-        let minus_b1 = Scalar::from(MINUS_B1_U128);
-        let b2 = Scalar::from(B2_U128);
-        let minus_lambda = Scalar::from_repr(MINUS_LAMBDA_BE.into()).unwrap();
+        let c1 = mul_shift_384(&k_limbs, &G1_LIMBS);
+        let c2 = mul_shift_384(&k_limbs, &G2_LIMBS);
 
-        let r2 = c1 * minus_b1 - c2 * b2;
-        let r1 = self.0 + r2 * minus_lambda;
+        // Both exact lattice remainders `r2 = c1*(-b1) - c2*b2` and `r1 = k - c1*a1 - c2*a2`
+        // lie strictly inside `(-2^128, 2^128)` in Z, so 129-bit two's-complement arithmetic
+        // recovers their exact signs and magnitudes without 256-bit modular multiplications.
+        let p_c1_mb1 = mul_u128_mod_2_129(c1, MINUS_B1_U128);
+        let p_c2_b2 = mul_u128_mod_2_129(c2, B2_U128);
+        let (r2_lo, r2_sign) = sub_mod_2_129(p_c1_mb1, p_c2_b2);
 
-        let neg1 = bool::from(r1.is_high());
-        let neg2 = bool::from(r2.is_high());
-        let abs1 = if neg1 { -r1 } else { r1 };
-        let abs2 = if neg2 { -r2 } else { r2 };
+        let k_mod = (
+            (u128::from(k_limbs[1]) << 64) | u128::from(k_limbs[0]),
+            (k_limbs[2] as u8) & 1,
+        );
+        let p_c1_a1 = mul_u128_mod_2_129(c1, B2_U128);
+        let (c2_a2_lo, c2_a2_hi) = mul_u128_mod_2_129(c2, A2_LO_U128);
+        let p_c2_a2 = (c2_a2_lo, (c2_a2_hi ^ ((c2 as u8) & 1)) & 1);
+        let (r1_lo, r1_sign) = sub_mod_2_129(sub_mod_2_129(k_mod, p_c1_a1), p_c2_a2);
 
-        let b1: [u8; 32] = abs1.to_bytes().into();
-        let b2_bytes: [u8; 32] = abs2.to_bytes().into();
-        debug_assert_eq!(&b1[..16], &[0u8; 16]);
-        debug_assert_eq!(&b2_bytes[..16], &[0u8; 16]);
-
-        let k1 = u128::from_be_bytes(b1[16..32].try_into().unwrap());
-        let k2 = u128::from_be_bytes(b2_bytes[16..32].try_into().unwrap());
+        let neg1 = r1_sign != 0;
+        let neg2 = r2_sign != 0;
+        let k1 = if neg1 { r1_lo.wrapping_neg() } else { r1_lo };
+        let k2 = if neg2 { r2_lo.wrapping_neg() } else { r2_lo };
         ((k1, neg1), (k2, neg2))
     }
 
@@ -162,13 +159,14 @@ impl SparkScalar {
         acc
     }
 
-    /// Samples a uniformly random non-zero scalar (`Scalar::randomize`).
+    /// Samples a uniformly random non-zero scalar via unbiased rejection sampling (`< n`).
     pub fn random(rng: &mut impl CryptoRng) -> Self {
         let mut buf = [0u8; 32];
         loop {
             rng.fill_bytes(&mut buf);
-            let s = Self::from_bytes_mod_order(&buf);
-            if !s.is_zero() {
+            if let Ok(s) = Self::from_bytes(&buf)
+                && !s.is_zero()
+            {
                 buf.zeroize();
                 return s;
             }
@@ -299,9 +297,78 @@ fn mul_shift_384(a: &[u64; 4], b: &[u64; 4]) -> u128 {
     hi + round_bit
 }
 
+/// Computes `(a * b) mod 2^129` as `(low_128_bits, bit_128)`.
+#[inline]
+const fn mul_u128_mod_2_129(a: u128, b: u128) -> (u128, u8) {
+    let a_lo = (a as u64) as u128;
+    let a_hi = a >> 64;
+    let b_lo = (b as u64) as u128;
+    let b_hi = b >> 64;
+
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3_bit0 = ((a_hi as u64).wrapping_mul(b_hi as u64) as u8) & 1;
+
+    let mid = (p0 >> 64) + ((p1 as u64) as u128) + ((p2 as u64) as u128);
+    let lo = ((p0 as u64) as u128) | (((mid as u64) as u128) << 64);
+    let bit128 = ((((mid >> 64) + (p1 >> 64) + (p2 >> 64)) as u8).wrapping_add(p3_bit0)) & 1;
+    (lo, bit128)
+}
+
+/// Computes `(a - b) mod 2^129` for `(low_128_bits, bit_128)` pairs.
+#[inline]
+const fn sub_mod_2_129(a: (u128, u8), b: (u128, u8)) -> (u128, u8) {
+    let (lo, borrow) = a.0.overflowing_sub(b.0);
+    let hi = a.1.wrapping_sub(b.1).wrapping_sub(borrow as u8) & 1;
+    (lo, hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use k256::elliptic_curve::scalar::IsHigh;
+
+    fn reference_split_lambda_signed(s: SparkScalar) -> ((u128, bool), (u128, bool)) {
+        const G1_LIMBS: [u64; 4] = [
+            0xe893_209a_45db_b031,
+            0x3daa_8a14_71e8_ca7f,
+            0xe86c_90e4_9284_eb15,
+            0x3086_d221_a7d4_6bcd,
+        ];
+        const G2_LIMBS: [u64; 4] = [
+            0x1571_b4ae_8ac4_7f71,
+            0x2212_08ac_9df5_06c6,
+            0x6f54_7fa9_0abf_e4c4,
+            0xe443_7ed6_010e_8828,
+        ];
+        const MINUS_B1_U128: u128 = 0xe443_7ed6_010e_8828_6f54_7fa9_0abf_e4c3;
+        const B2_U128: u128 = 0x3086_d221_a7d4_6bcd_e86c_90e4_9284_eb15;
+        const MINUS_LAMBDA_BE: [u8; 32] = [
+            0xac, 0x9c, 0x52, 0xb3, 0x3f, 0xa3, 0xcf, 0x1f, 0x5a, 0xd9, 0xe3, 0xfd, 0x77, 0xed,
+            0x9b, 0xa4, 0xa8, 0x80, 0xb9, 0xfc, 0x8e, 0xc7, 0x39, 0xc2, 0xe0, 0xcf, 0xc8, 0x10,
+            0xb5, 0x12, 0x83, 0xcf,
+        ];
+        let bytes = s.to_bytes();
+        let k_limbs = [
+            u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
+            u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
+            u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
+            u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+        ];
+        let c1 = Scalar::from(mul_shift_384(&k_limbs, &G1_LIMBS));
+        let c2 = Scalar::from(mul_shift_384(&k_limbs, &G2_LIMBS));
+        let r2 = c1 * Scalar::from(MINUS_B1_U128) - c2 * Scalar::from(B2_U128);
+        let r1 = s.0 + r2 * Scalar::from_repr(MINUS_LAMBDA_BE.into()).unwrap();
+        let neg1 = bool::from(r1.is_high());
+        let neg2 = bool::from(r2.is_high());
+        let b1: [u8; 32] = (if neg1 { -r1 } else { r1 }).to_bytes().into();
+        let b2: [u8; 32] = (if neg2 { -r2 } else { r2 }).to_bytes().into();
+        (
+            (u128::from_be_bytes(b1[16..32].try_into().unwrap()), neg1),
+            (u128::from_be_bytes(b2[16..32].try_into().unwrap()), neg2),
+        )
+    }
 
     #[test]
     fn glv_split_lambda_signed_reconstructs_scalars() {
@@ -312,7 +379,7 @@ mod tests {
             0x1b, 0x23, 0xbd, 0x72,
         ];
         let lambda = SparkScalar::from_bytes(&LAMBDA_BE).unwrap();
-        let test_scalars = [
+        let mut test_scalars = alloc::vec![
             SparkScalar::ZERO,
             SparkScalar::ONE,
             -SparkScalar::ONE,
@@ -329,8 +396,18 @@ mod tests {
             SparkScalar::from_bytes_mod_order(&[0xab; 32]),
             SparkScalar::from_bytes_mod_order(&[0xcd; 32]),
         ];
+        let mut state = [0x5au8; 32];
+        for i in 0..512u32 {
+            let mut h = Sha256::new();
+            h.update(state);
+            h.update(i.to_le_bytes());
+            state = h.finalize().into();
+            test_scalars.push(SparkScalar::from_bytes_mod_order(&state));
+        }
         for s in test_scalars {
-            let ((k1, neg1), (k2, neg2)) = s.split_lambda_signed();
+            let split = s.split_lambda_signed();
+            assert_eq!(split, reference_split_lambda_signed(s));
+            let ((k1, neg1), (k2, neg2)) = split;
             let s1 = SparkScalar(Scalar::from(k1));
             let s2 = SparkScalar(Scalar::from(k2));
             let r1 = if neg1 { -s1 } else { s1 };

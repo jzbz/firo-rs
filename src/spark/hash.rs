@@ -3,11 +3,11 @@
 
 use alloc::vec::Vec;
 
-use crate::primitives::encoding::{Encodable, EncodeError, encode_bytes};
+use crate::primitives::encoding::{EncodeError, encode_bytes};
 use aes::Aes256;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use sha2::{Digest, Sha512};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::spark::error::SparkError;
 use crate::spark::group::{GROUP_ELEMENT_LEN, SparkPoint};
@@ -66,13 +66,13 @@ impl SparkHash {
         self.state.update(data);
     }
 
-    /// Encodes consensus data once into a temporary buffer and hashes its length prefix
-    /// followed by the encoded bytes, avoiding double-pass point inversions (`to_bytes()`).
+    /// Encodes consensus data once into a zeroizing temporary buffer and hashes its length
+    /// prefix followed by the encoded bytes, avoiding double-pass point inversions (`to_bytes()`).
     pub(crate) fn include_stream(
         &mut self,
         encode: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
     ) {
-        let mut buf = Vec::with_capacity(4096);
+        let mut buf = Zeroizing::new(Vec::with_capacity(512));
         let _ = encode(&mut buf);
         self.include(&buf);
     }
@@ -239,15 +239,40 @@ pub fn hash_k(k: SparkScalar) -> SparkScalar {
     h.finalize_scalar()
 }
 
-/// `H_ser(k, serial_context)` — hashes nonce `k` and `serial_context` into a scalar.
+/// `H_ser(k, serial_context)` — hashes nonce `k` and `serial_context` into a scalar
+/// directly into SHA-512 without allocating an intermediate heap buffer.
 pub fn hash_ser(k: SparkScalar, serial_context: &[u8]) -> SparkScalar {
+    let mut k_bytes = k.to_bytes();
+    let (cs_buf, cs_len) = encode_compact_size_stack(serial_context.len() as u64);
+    let total_len = k_bytes.len() + cs_len + serial_context.len();
     let mut h = SparkHash::new("SER");
-    h.include_stream(|w| {
-        let _ = k.consensus_encode(w)?;
-        let _ = encode_bytes(serial_context, w)?;
-        Ok(())
-    });
+    h.state.update((total_len as u64).to_le_bytes());
+    h.state.update(k_bytes);
+    h.state.update(&cs_buf[..cs_len]);
+    h.state.update(serial_context);
+    k_bytes.zeroize();
     h.finalize_scalar()
+}
+
+#[inline]
+fn encode_compact_size_stack(n: u64) -> ([u8; 9], usize) {
+    let mut out = [0u8; 9];
+    if n < 0xfd {
+        out[0] = n as u8;
+        (out, 1)
+    } else if n <= 0xffff {
+        out[0] = 0xfd;
+        out[1..3].copy_from_slice(&(n as u16).to_le_bytes());
+        (out, 3)
+    } else if n <= 0xffff_ffff {
+        out[0] = 0xfe;
+        out[1..5].copy_from_slice(&(n as u32).to_le_bytes());
+        (out, 5)
+    } else {
+        out[0] = 0xff;
+        out[1..9].copy_from_slice(&n.to_le_bytes());
+        (out, 9)
+    }
 }
 
 /// `H_val(k)` — hashes nonce `k` into a value commitment blinding scalar.

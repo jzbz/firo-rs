@@ -6,6 +6,8 @@ use alloc::vec::Vec;
 
 use crate::primitives::encoding::{Decodable, Encodable, EncodeError, Read, Write, encode_vec};
 use rand_core::CryptoRng;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::spark::decode_bounded_vec;
 use crate::spark::error::SparkError;
@@ -126,6 +128,11 @@ impl Chaum {
         Self { f, g, h, u }
     }
 
+    #[inline]
+    fn has_identity_generator(&self) -> bool {
+        self.f.is_identity() || self.g.is_identity() || self.h.is_identity() || self.u.is_identity()
+    }
+
     fn challenge_v1(
         &self,
         mu: SparkScalar,
@@ -159,6 +166,9 @@ impl Chaum {
         t_pts: &[SparkPoint],
         rng: &mut impl CryptoRng,
     ) -> Result<ChaumProofV1, SparkError> {
+        if self.has_identity_generator() {
+            return Err(SparkError::InvalidProof("Chaum generator is identity"));
+        }
         let n = xs.len();
         if n == 0 || ys.len() != n || zs.len() != n || s_pts.len() != n || t_pts.len() != n {
             return Err(SparkError::InvalidProof("bad Chaum v1 statement sizes"));
@@ -217,6 +227,9 @@ impl Chaum {
         proof: &ChaumProofV1,
         rng: &mut impl CryptoRng,
     ) -> Result<bool, SparkError> {
+        if self.has_identity_generator() {
+            return Err(SparkError::InvalidProof("Chaum generator is identity"));
+        }
         let n = s_pts.len();
         if n == 0 || t_pts.len() != n || proof.a2.len() != n || proof.t1.len() != n {
             return Err(SparkError::InvalidProof("bad Chaum v1 proof semantics"));
@@ -241,7 +254,29 @@ impl Chaum {
             c_powers.push(next);
         }
 
-        let w = SparkScalar::random(rng);
+        // Mix caller CSPRNG entropy with the proof transcript so weak/deterministic RNGs
+        // cannot be predicted when constructing forged multi-equation proofs.
+        let mut rng_entropy = [0u8; 32];
+        rng.fill_bytes(&mut rng_entropy);
+        let mut w_counter = 0u64;
+        let w = loop {
+            let mut wh = Sha256::new();
+            wh.update(b"FIRO_CHAUM_V1_VERIFY_W");
+            wh.update(rng_entropy);
+            wh.update(mu.to_bytes());
+            wh.update(c.to_bytes());
+            wh.update(proof.a1.to_bytes());
+            wh.update(proof.t2.to_bytes());
+            wh.update(proof.t3.to_bytes());
+            wh.update(w_counter.to_le_bytes());
+            w_counter = w_counter.wrapping_add(1);
+            let digest: [u8; 32] = wh.finalize().into();
+            let cand = SparkScalar::from_bytes_mod_order(&digest);
+            if !cand.is_zero() {
+                break cand;
+            }
+        };
+        rng_entropy.zeroize();
 
         let mut points = Vec::with_capacity(2 * n + 6);
         let mut scalars = Vec::with_capacity(2 * n + 6);
@@ -301,6 +336,9 @@ impl Chaum {
         fixed_acc: &mut [SparkScalar; 4],
         accum: &mut UnifiedMsmAccum,
     ) -> Result<(), SparkError> {
+        if self.has_identity_generator() {
+            return Err(SparkError::InvalidProof("Chaum generator is identity"));
+        }
         let n = s_pts.len();
         if n == 0 || t_pts.len() != n || proof.a2.len() != n || proof.t1.len() != n {
             return Err(SparkError::InvalidProof("bad Chaum v1 proof semantics"));
@@ -363,6 +401,9 @@ impl Chaum {
         t_pts: &[SparkPoint],
         proof: &ChaumProofV1,
     ) -> Result<bool, SparkError> {
+        if self.has_identity_generator() {
+            return Err(SparkError::InvalidProof("Chaum generator is identity"));
+        }
         if s_pts.len() != 1 || t_pts.len() != 1 {
             return Ok(false);
         }
@@ -439,6 +480,9 @@ impl Chaum {
         t_pts: &[SparkPoint],
         rng: &mut impl CryptoRng,
     ) -> Result<ChaumProofV2, SparkError> {
+        if self.has_identity_generator() {
+            return Err(SparkError::InvalidProof("Chaum generator is identity"));
+        }
         let n = xs.len();
         if n == 0
             || n > MAX_CHAUM_V2_INPUTS
@@ -507,6 +551,9 @@ impl Chaum {
         t_pts: &[SparkPoint],
         proof: &ChaumProofV2,
     ) -> bool {
+        if self.has_identity_generator() {
+            return false;
+        }
         let n = s_pts.len();
         if n == 0
             || n > MAX_CHAUM_V2_INPUTS
@@ -562,6 +609,9 @@ impl Chaum {
         fixed_acc: &mut [SparkScalar; 4],
         accum: &mut UnifiedMsmAccum,
     ) -> bool {
+        if self.has_identity_generator() {
+            return false;
+        }
         let n = s_pts.len();
         if n == 0
             || n > MAX_CHAUM_V2_INPUTS

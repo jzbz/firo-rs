@@ -283,7 +283,8 @@ impl SpendTransaction {
             &parts.unsigned.balance_proof,
             &parts.unsigned.range_proof,
         );
-        let mu = Self::hash_bind(&inner, &parts.unsigned.out_coins, parts.fee_plus_vout);
+        let serialized_out_coins = serialize_coins_batch(&parts.unsigned.out_coins);
+        let mu = Self::hash_bind_serialized(&inner, &serialized_out_coins, parts.fee_plus_vout);
 
         let chaum = Chaum::new(params.f, params.g, params.h, params.u);
         let (chaum_proof_v1, chaum_proof_v2) = match version {
@@ -300,8 +301,8 @@ impl SpendTransaction {
                 ChaumProofV2::default(),
             ),
             SpendTransactionVersion::V2 => {
-                let ctx = Self::build_chaum_v2_context(
-                    &parts.unsigned.out_coins,
+                let ctx = Self::build_chaum_v2_context_from_serialized(
+                    serialized_out_coins,
                     fee,
                     vout,
                     extension_commitment,
@@ -391,8 +392,18 @@ impl SpendTransaction {
                 "spend transaction must have at least one input",
             ));
         }
+        if t == 0 || t > params.max_m_range {
+            return Err(SparkError::InvalidTransaction(
+                "spend output count out of parameter range",
+            ));
+        }
+        if version == SpendTransactionVersion::V1 && w > MAX_V1_SPEND_INPUTS {
+            return Err(SparkError::InvalidTransaction(
+                "too many Spark V1 spend inputs",
+            ));
+        }
         if version == SpendTransactionVersion::V2
-            && (w > MAX_CHAUM_V2_INPUTS || t == 0 || t > MAX_SPARK_V2_OUTPUTS)
+            && (w > MAX_CHAUM_V2_INPUTS || t > MAX_SPARK_V2_OUTPUTS)
         {
             return Err(SparkError::InvalidTransaction("bad Spark V2 dimensions"));
         }
@@ -460,6 +471,11 @@ impl SpendTransaction {
                 .ok_or(SparkError::InvalidTransaction(
                     "missing cover set representation",
                 ))?;
+            if data.cover_set_size == 0 || data.cover_set_size > max_set {
+                return Err(SparkError::InvalidTransaction(
+                    "cover_set_size out of parameter range",
+                ));
+            }
             cover_set_sizes.insert(id, data.cover_set_size);
             cover_set_representations.insert(id, data.cover_set_representation.clone());
         }
@@ -523,23 +539,32 @@ impl SpendTransaction {
             let set = cover_sets
                 .get(&set_id)
                 .ok_or(SparkError::InvalidTransaction("missing cover set"))?;
+            let committed_size = *cover_set_sizes
+                .get(&set_id)
+                .ok_or(SparkError::InvalidTransaction("missing cover set size"))?;
             let rep =
                 cover_set_representations
                     .get(&set_id)
                     .ok_or(SparkError::InvalidTransaction(
                         "missing cover set representation",
                     ))?;
-            if set.len() > max_set {
+            if set.len() > max_set || committed_size == 0 || committed_size > set.len() {
                 return Err(SparkError::InvalidTransaction(
-                    "cover set exceeds parameter capacity",
+                    "cover set size inconsistent with cover set",
                 ));
             }
+            let active_set = &set[set.len() - committed_size..];
 
-            let s_vec: Vec<SparkPoint> = set.iter().map(|c| c.s).collect();
-            let c_vec: Vec<SparkPoint> = set.iter().map(|c| c.c).collect();
+            let s_vec: Vec<SparkPoint> = active_set.iter().map(|c| c.s).collect();
+            let c_vec: Vec<SparkPoint> = active_set.iter().map(|c| c.c).collect();
 
             for u in indices {
                 let inp = &inputs[u];
+                if inp.index >= committed_size {
+                    return Err(SparkError::InvalidTransaction(
+                        "input index exceeds committed cover_set_size",
+                    ));
+                }
                 let grootle_aff =
                     prepared.map(|p| (p.h_aff(), p.g_grootle_aff(), p.h_grootle_aff()));
                 let gp = grootle.prove_with_prepared(
@@ -576,7 +601,7 @@ impl SpendTransaction {
 
         for out in outputs {
             let k = SparkScalar::random(rng);
-            let coin = Coin::new(
+            let (coin, hv, _) = Coin::new_with_value_blind(
                 params,
                 CoinType::Spend,
                 k,
@@ -586,7 +611,7 @@ impl SpendTransaction {
                 serial_context.clone(),
             )?;
             range_v.push(SparkScalar::from_u64(out.v));
-            range_r.push(hash_val(k));
+            range_r.push(hv);
             range_c.push(coin.c);
             nonces.push(k);
             out_coins.push(coin);
@@ -679,10 +704,22 @@ impl SpendTransaction {
 
     /// Computes `SpendTransaction::hash_bind`.
     pub fn hash_bind(bind_inner: &[u8], out_coins: &[Coin], fee_plus_vout: u64) -> SparkScalar {
+        let serialized_outputs = serialize_coins_batch(out_coins);
+        Self::hash_bind_serialized(bind_inner, &serialized_outputs, fee_plus_vout)
+    }
+
+    fn hash_bind_serialized(
+        bind_inner: &[u8],
+        serialized_outputs: &[Vec<u8>],
+        fee_plus_vout: u64,
+    ) -> SparkScalar {
         let mut h = SparkHash::new("BIND");
         h.include_stream(|w| {
             let _ = encode_bytes(bind_inner, w)?;
-            let _ = encode_vec(out_coins, w)?;
+            let _ = CompactSize(serialized_outputs.len() as u64).consensus_encode(w)?;
+            for raw in serialized_outputs {
+                w.write_all(raw)?;
+            }
             let _ = fee_plus_vout.consensus_encode(w)?;
             Ok(())
         });
@@ -698,15 +735,33 @@ impl SpendTransaction {
         cover_set_ids: &[u64],
         block_hashes: &BTreeMap<u64, Uint256>,
     ) -> ChaumV2Context {
-        let mut references = Vec::new();
+        let serialized_outputs = serialize_coins_batch(out_coins);
+        Self::build_chaum_v2_context_from_serialized(
+            serialized_outputs,
+            fee,
+            transparent_value,
+            extension_commitment,
+            cover_set_ids,
+            block_hashes,
+        )
+    }
+
+    fn build_chaum_v2_context_from_serialized(
+        serialized_outputs: Vec<Vec<u8>>,
+        fee: u64,
+        transparent_value: u64,
+        extension_commitment: Uint256,
+        cover_set_ids: &[u64],
+        block_hashes: &BTreeMap<u64, Uint256>,
+    ) -> ChaumV2Context {
+        let mut references =
+            Vec::with_capacity(9 + cover_set_ids.len() * 8 + 9 + block_hashes.len() * 40);
         let _ = encode_vec(cover_set_ids, &mut references);
         let _ = CompactSize(block_hashes.len() as u64).consensus_encode(&mut references);
         for (&id, hash) in block_hashes {
             let _ = id.consensus_encode(&mut references);
             let _ = hash.consensus_encode(&mut references);
         }
-
-        let serialized_outputs: Vec<Vec<u8>> = out_coins.iter().map(serialize).collect();
 
         ChaumV2Context {
             serialized_cover_set_references: references,
@@ -868,20 +923,26 @@ impl SpendTransaction {
         if transactions.is_empty() {
             return Ok(Vec::new());
         }
+        let _ = BpPlusRef::new(params.g, params.h, &params.g_range, &params.h_range, 64)?;
+        let _ = GrootleRef::new(
+            params.h,
+            &params.g_grootle,
+            &params.h_grootle,
+            params.n_grootle,
+            params.m_grootle,
+        )?;
 
-        // Pre-extract `(S, C)` slices once across all referenced cover sets so binary-split
-        // blame attribution never re-extracts cover sets O(log B) times.
+        // Pre-extract `(S, C)` slices once across all valid referenced cover sets so binary-split
+        // blame attribution never re-extracts cover sets O(log B) times, while skipping missing or
+        // oversized cover sets so a single bad transaction is blamed instead of aborting the batch.
         let max_set = params.max_cover_set_size();
         let mut cover_pts: BTreeMap<u64, (Vec<SparkPoint>, Vec<SparkPoint>)> = BTreeMap::new();
         for tx in transactions {
             for &set_id in &tx.cover_set_ids {
-                if let alloc::collections::btree_map::Entry::Vacant(e) = cover_pts.entry(set_id) {
-                    let cs = cover_sets
-                        .get(&set_id)
-                        .ok_or(SparkError::InvalidTransaction("cover set missing"))?;
-                    if cs.len() > max_set {
-                        return Err(SparkError::InvalidTransaction("cover set exceeds maximum"));
-                    }
+                if let alloc::collections::btree_map::Entry::Vacant(e) = cover_pts.entry(set_id)
+                    && let Some(cs) = cover_sets.get(&set_id)
+                    && cs.len() <= max_set
+                {
                     let s_vec: Vec<SparkPoint> = cs.iter().map(|c| c.s).collect();
                     let v_vec: Vec<SparkPoint> = cs.iter().map(|c| c.c).collect();
                     e.insert((s_vec, v_vec));
@@ -904,6 +965,7 @@ impl SpendTransaction {
             transactions,
             &mut provider,
             require_single_input,
+            true,
             rng,
             &mut msm_scratch,
         )
@@ -912,6 +974,9 @@ impl SpendTransaction {
             return Ok(Vec::new());
         }
 
+        // Bisect with `check_cross_tx_duplicates = false` so cross-transaction tag/output
+        // collisions never misattribute blame inside sub-slices; cross-tx duplicates are
+        // resolved deterministically left-to-right among individually valid transactions below.
         let mut bad_indices = Vec::new();
         let mut stack = Vec::new();
         stack.push((0usize, transactions.len()));
@@ -922,7 +987,20 @@ impl SpendTransaction {
                 continue;
             }
             if len == 1 {
-                bad_indices.push(start);
+                if !Self::verify_batch_core(
+                    params,
+                    prepared,
+                    &transactions[start..end],
+                    &mut provider,
+                    require_single_input,
+                    false,
+                    rng,
+                    &mut msm_scratch,
+                )
+                .unwrap_or(false)
+                {
+                    bad_indices.push(start);
+                }
                 continue;
             }
             let mid = start + len / 2;
@@ -932,6 +1010,7 @@ impl SpendTransaction {
                 &transactions[mid..end],
                 &mut provider,
                 require_single_input,
+                false,
                 rng,
                 &mut msm_scratch,
             )
@@ -942,6 +1021,7 @@ impl SpendTransaction {
                 &transactions[start..mid],
                 &mut provider,
                 require_single_input,
+                false,
                 rng,
                 &mut msm_scratch,
             )
@@ -952,36 +1032,19 @@ impl SpendTransaction {
             if !left_ok {
                 stack.push((start, mid));
             }
-            if left_ok && right_ok {
-                // Both halves are individually valid: check singletons and cross-tx duplicate
-                // linking tags or output serials across the split boundary.
-                let mut seen_tags = alloc::collections::BTreeSet::new();
-                let mut seen_out_s = alloc::collections::BTreeSet::new();
+            if left_ok && right_ok && !(start == 0 && end == transactions.len()) {
                 for idx in start..end {
-                    let tx = &transactions[idx];
-                    let mut dup = false;
-                    SparkPoint::for_each_bytes_batch(&tx.tags, |b| {
-                        if !seen_tags.insert(*b) {
-                            dup = true;
-                        }
-                    });
-                    let out_s: Vec<SparkPoint> = tx.out_coins.iter().map(|c| c.s).collect();
-                    SparkPoint::for_each_bytes_batch(&out_s, |b| {
-                        if !seen_out_s.insert(*b) {
-                            dup = true;
-                        }
-                    });
-                    let single_ok = !dup
-                        && Self::verify_batch_core(
-                            params,
-                            prepared,
-                            &transactions[idx..=idx],
-                            &mut provider,
-                            require_single_input,
-                            rng,
-                            &mut msm_scratch,
-                        )
-                        .unwrap_or(false);
+                    let single_ok = Self::verify_batch_core(
+                        params,
+                        prepared,
+                        &transactions[idx..=idx],
+                        &mut provider,
+                        require_single_input,
+                        false,
+                        rng,
+                        &mut msm_scratch,
+                    )
+                    .unwrap_or(false);
                     if !single_ok {
                         bad_indices.push(idx);
                     }
@@ -992,13 +1055,13 @@ impl SpendTransaction {
         bad_indices.sort_unstable();
         bad_indices.dedup();
 
-        // Catch cross-half duplicate linking tags or output serial commitments among all
-        // transactions that survived binary-split blame (e.g. when a double-spend sits
-        // across halves while an unrelated invalid proof sits in one of the halves).
+        // Deterministically blame cross-transaction duplicate linking tags or output coin
+        // hashes left-to-right among all individually valid transactions, inserting a
+        // transaction's tags and output hashes only when it is completely collision-free.
         let mut bad_set: alloc::collections::BTreeSet<usize> =
             bad_indices.iter().copied().collect();
         let mut seen_tags = alloc::collections::BTreeSet::new();
-        let mut seen_out_s = alloc::collections::BTreeSet::new();
+        let mut seen_out_hashes = alloc::collections::BTreeSet::new();
         for (idx, tx) in transactions.iter().enumerate() {
             if bad_set.contains(&idx) {
                 continue;
@@ -1012,15 +1075,17 @@ impl SpendTransaction {
                     tx_tags.push(*b);
                 }
             });
-            let out_s: Vec<SparkPoint> = tx.out_coins.iter().map(|c| c.s).collect();
-            let mut tx_out_s = Vec::with_capacity(out_s.len());
-            SparkPoint::for_each_bytes_batch(&out_s, |b| {
-                if seen_out_s.contains(b) || tx_out_s.contains(b) {
-                    dup = true;
-                } else {
-                    tx_out_s.push(*b);
+            let mut tx_out_hashes = Vec::with_capacity(tx.out_coins.len());
+            if !dup {
+                for coin in &tx.out_coins {
+                    let h = coin.hash();
+                    if seen_out_hashes.contains(&h) || tx_out_hashes.contains(&h) {
+                        dup = true;
+                        break;
+                    }
+                    tx_out_hashes.push(h);
                 }
-            });
+            }
             if dup {
                 bad_set.insert(idx);
                 bad_indices.push(idx);
@@ -1028,8 +1093,8 @@ impl SpendTransaction {
                 for b in tx_tags {
                     seen_tags.insert(b);
                 }
-                for b in tx_out_s {
-                    seen_out_s.insert(b);
+                for h in tx_out_hashes {
+                    seen_out_hashes.insert(h);
                 }
             }
         }
@@ -1082,6 +1147,7 @@ impl SpendTransaction {
             transactions,
             &mut provider,
             require_single_input,
+            true,
             rng,
             &mut msm_scratch,
         )
@@ -1094,6 +1160,7 @@ impl SpendTransaction {
         transactions: &[Self],
         cover_provider: &mut F,
         require_single_input: bool,
+        check_cross_tx_duplicates: bool,
         rng: &mut impl CryptoRng,
         msm_scratch: &mut MsmScratch,
     ) -> Result<bool, SparkError>
@@ -1120,15 +1187,18 @@ impl SpendTransaction {
         let mut seen_out_hashes = alloc::collections::BTreeSet::new();
         let mut tx_mus: Vec<SparkScalar> = Vec::with_capacity(transactions.len());
         let mut tx_fee_plus_vout: Vec<u64> = Vec::with_capacity(transactions.len());
+        let mut tx_serialized_outputs: Vec<Vec<Vec<u8>>> = Vec::with_capacity(transactions.len());
 
         // Transcript-bound batch randomizer seed: binds 256 bits of caller CSPRNG entropy
-        // together with every transaction's `mu` and full Chaum proof (including A1/A2
-        // commitments) so even deterministic RNGs cannot be exploited for cross-proof cancellation.
+        // together with every transaction's `mu`, cover-set references, and full Chaum proof
+        // (including A1/A2 commitments) so even deterministic RNGs cannot be exploited for
+        // cross-proof cancellation.
         let mut rng_seed = [0u8; 32];
         rng.fill_bytes(&mut rng_seed);
         let mut seed_hasher = Sha256::new();
         seed_hasher.update(b"FIRO_SPARK_UNIFIED_BATCH_V1");
         seed_hasher.update(rng_seed);
+        rng_seed.zeroize();
         seed_hasher.update((transactions.len() as u64).to_le_bytes());
 
         for (tx_idx, tx) in transactions.iter().enumerate() {
@@ -1137,27 +1207,37 @@ impl SpendTransaction {
 
             if w == 0
                 || (tx.version == SpendTransactionVersion::V2 && w > MAX_CHAUM_V2_INPUTS)
-                || (tx.version == SpendTransactionVersion::V1 && require_single_input && w != 1)
+                || (tx.version == SpendTransactionVersion::V1
+                    && (w > MAX_V1_SPEND_INPUTS || (require_single_input && w != 1)))
             {
                 return Ok(false);
             }
-            if tx.version == SpendTransactionVersion::V2
-                && (t == 0 || t > MAX_SPARK_V2_OUTPUTS || t != tx.expected_output_count)
+            if t == 0
+                || t > params.max_m_range
+                || (tx.version == SpendTransactionVersion::V2
+                    && (t > MAX_SPARK_V2_OUTPUTS || t != tx.expected_output_count))
             {
                 return Ok(false);
             }
+            let mut tx_out_hashes = alloc::collections::BTreeSet::new();
             for coin in &tx.out_coins {
                 if tx.version == SpendTransactionVersion::V2 && coin.coin_type != CoinType::Spend {
                     return Ok(false);
                 }
-                if !seen_out_hashes.insert(coin.hash()) {
+                let h = coin.hash();
+                if !tx_out_hashes.insert(h)
+                    || (check_cross_tx_duplicates && !seen_out_hashes.insert(h))
+                {
                     return Ok(false);
                 }
             }
             let Some(fee_plus_vout) = tx.fee.checked_add(tx.vout) else {
                 return Ok(false);
             };
-            if tx.fee > crate::primitives::MAX_MONEY || tx.vout > crate::primitives::MAX_MONEY {
+            if tx.fee > crate::primitives::MAX_MONEY
+                || tx.vout > crate::primitives::MAX_MONEY
+                || fee_plus_vout > crate::primitives::MAX_MONEY
+            {
                 return Ok(false);
             }
             if tx.s1.len() != w
@@ -1170,11 +1250,35 @@ impl SpendTransaction {
                     "bad spend transaction semantics",
                 ));
             }
+            let unique_set_ids: alloc::collections::BTreeSet<u64> =
+                tx.cover_set_ids.iter().copied().collect();
+            if tx.cover_set_sizes.len() != unique_set_ids.len()
+                || tx.cover_set_representations.len() != unique_set_ids.len()
+                || !unique_set_ids.iter().all(|id| {
+                    tx.cover_set_sizes.contains_key(id)
+                        && tx.cover_set_representations.contains_key(id)
+                })
+            {
+                return Ok(false);
+            }
+            if tx.version == SpendTransactionVersion::V2
+                && (tx.set_id_block_hash.len() != unique_set_ids.len()
+                    || !unique_set_ids
+                        .iter()
+                        .all(|id| tx.set_id_block_hash.contains_key(id)))
+            {
+                return Ok(false);
+            }
             for &tag in &tx.tags {
                 if tag.is_identity() {
                     return Ok(false);
                 }
-                all_tags.push(tag);
+                if check_cross_tx_duplicates {
+                    all_tags.push(tag);
+                }
+            }
+            if !check_cross_tx_duplicates && has_duplicate_points(&tx.tags) {
+                return Ok(false);
             }
 
             range_c_owned.push(tx.out_coins.iter().map(|c| c.c).collect());
@@ -1193,40 +1297,63 @@ impl SpendTransaction {
                 &tx.balance_proof,
                 &tx.range_proof,
             );
-            let mu = Self::hash_bind(&inner, &tx.out_coins, fee_plus_vout);
+            let serialized_outputs = serialize_coins_batch(&tx.out_coins);
+            let mu = Self::hash_bind_serialized(&inner, &serialized_outputs, fee_plus_vout);
             tx_mus.push(mu);
             tx_fee_plus_vout.push(fee_plus_vout);
+            tx_serialized_outputs.push(serialized_outputs);
 
             seed_hasher.update([tx.version as u8]);
             seed_hasher.update(mu.to_bytes());
             seed_hasher.update(tx.fee.to_le_bytes());
             seed_hasher.update(tx.vout.to_le_bytes());
             seed_hasher.update(tx.extension_commitment.to_bytes());
+            seed_hasher.update((tx.cover_set_ids.len() as u64).to_le_bytes());
+            for &sid in &tx.cover_set_ids {
+                seed_hasher.update(sid.to_le_bytes());
+            }
+            seed_hasher.update((tx.cover_set_sizes.len() as u64).to_le_bytes());
+            for (&sid, &sz) in &tx.cover_set_sizes {
+                seed_hasher.update(sid.to_le_bytes());
+                seed_hasher.update((sz as u64).to_le_bytes());
+            }
+            seed_hasher.update((tx.set_id_block_hash.len() as u64).to_le_bytes());
+            for (&sid, bh) in &tx.set_id_block_hash {
+                seed_hasher.update(sid.to_le_bytes());
+                seed_hasher.update(bh.to_bytes());
+            }
             match tx.version {
                 SpendTransactionVersion::V1 => {
                     seed_hasher.update(tx.chaum_proof_v1.a1.to_bytes());
+                    seed_hasher.update((tx.chaum_proof_v1.a2.len() as u64).to_le_bytes());
                     SparkPoint::for_each_bytes_batch(&tx.chaum_proof_v1.a2, |b| {
                         seed_hasher.update(b);
                     });
                     seed_hasher.update(tx.chaum_proof_v1.t2.to_bytes());
                     seed_hasher.update(tx.chaum_proof_v1.t3.to_bytes());
+                    seed_hasher.update((tx.chaum_proof_v1.t1.len() as u64).to_le_bytes());
                     for s in &tx.chaum_proof_v1.t1 {
                         seed_hasher.update(s.to_bytes());
                     }
                 }
                 SpendTransactionVersion::V2 => {
+                    seed_hasher.update((tx.chaum_proof_v2.a1.len() as u64).to_le_bytes());
                     SparkPoint::for_each_bytes_batch(&tx.chaum_proof_v2.a1, |b| {
                         seed_hasher.update(b);
                     });
+                    seed_hasher.update((tx.chaum_proof_v2.a2.len() as u64).to_le_bytes());
                     SparkPoint::for_each_bytes_batch(&tx.chaum_proof_v2.a2, |b| {
                         seed_hasher.update(b);
                     });
+                    seed_hasher.update((tx.chaum_proof_v2.t1.len() as u64).to_le_bytes());
                     for s in &tx.chaum_proof_v2.t1 {
                         seed_hasher.update(s.to_bytes());
                     }
+                    seed_hasher.update((tx.chaum_proof_v2.t2.len() as u64).to_le_bytes());
                     for s in &tx.chaum_proof_v2.t2 {
                         seed_hasher.update(s.to_bytes());
                     }
+                    seed_hasher.update((tx.chaum_proof_v2.t3.len() as u64).to_le_bytes());
                     for s in &tx.chaum_proof_v2.t3 {
                         seed_hasher.update(s.to_bytes());
                     }
@@ -1235,7 +1362,7 @@ impl SpendTransaction {
         }
 
         // Duplicate linking tag check (avoiding per-point inversions for 1..=2 items).
-        if has_duplicate_points(&all_tags) {
+        if check_cross_tx_duplicates && has_duplicate_points(&all_tags) {
             return Ok(false);
         }
 
@@ -1263,8 +1390,8 @@ impl SpendTransaction {
 
             match tx.version {
                 SpendTransactionVersion::V2 => {
-                    let ctx = Self::build_chaum_v2_context(
-                        &tx.out_coins,
+                    let ctx = Self::build_chaum_v2_context_from_serialized(
+                        core::mem::take(&mut tx_serialized_outputs[tx_idx]),
                         tx.fee,
                         tx.vout,
                         tx.extension_commitment,
@@ -1471,6 +1598,17 @@ impl SpendTransaction {
             || output_count > MAX_SPARK_V2_OUTPUTS
         {
             return Err(EncodeError::InvalidData("bad Spark V2 dimensions"));
+        }
+        if !self
+            .set_id_block_hash
+            .keys()
+            .all(|k| self.cover_set_ids.contains(k))
+            || !self
+                .cover_set_ids
+                .iter()
+                .all(|id| self.set_id_block_hash.contains_key(id))
+        {
+            return Err(EncodeError::InvalidData("Spark V2 cover-set hash mismatch"));
         }
 
         let mut n = (SpendTransactionVersion::V2 as u8).consensus_encode(writer)?;
@@ -1933,10 +2071,63 @@ impl UnsignedSpendV2 {
         chaum_proof_v2: ChaumProofV2,
         params: &Params,
     ) -> Result<SpendTransaction, SparkError> {
+        let w = self.cover_set_ids.len();
+        let t = self.out_coins.len();
+        if w == 0
+            || w > MAX_CHAUM_V2_INPUTS
+            || t == 0
+            || t > MAX_SPARK_V2_OUTPUTS
+            || t != self.expected_output_count
+        {
+            return Err(SparkError::InvalidTransaction("bad Spark V2 dimensions"));
+        }
+        if self.fee > crate::primitives::MAX_MONEY || self.vout > crate::primitives::MAX_MONEY {
+            return Err(SparkError::InvalidTransaction(
+                "fee or vout exceeds MAX_MONEY",
+            ));
+        }
         let fee_plus_vout = self
             .fee
             .checked_add(self.vout)
+            .filter(|&sum| sum <= crate::primitives::MAX_MONEY)
             .ok_or(SparkError::InvalidTransaction("fee + vout overflow"))?;
+        if self.s1.len() != w
+            || self.c1.len() != w
+            || self.tags.len() != w
+            || self.grootle_proofs.len() != w
+        {
+            return Err(SparkError::InvalidTransaction(
+                "mismatched UnsignedSpendV2 input vector lengths",
+            ));
+        }
+        if self.tags.iter().any(SparkPoint::is_identity) || has_duplicate_points(&self.tags) {
+            return Err(SparkError::InvalidTransaction(
+                "duplicate or identity linking tag in UnsignedSpendV2",
+            ));
+        }
+        let mut seen_out = alloc::collections::BTreeSet::new();
+        for coin in &self.out_coins {
+            if coin.coin_type != CoinType::Spend || !seen_out.insert(coin.hash()) {
+                return Err(SparkError::InvalidTransaction(
+                    "invalid or duplicate output coin in UnsignedSpendV2",
+                ));
+            }
+        }
+        let unique_ids: alloc::collections::BTreeSet<u64> =
+            self.cover_set_ids.iter().copied().collect();
+        if self.cover_set_sizes.len() != unique_ids.len()
+            || self.cover_set_representations.len() != unique_ids.len()
+            || self.set_id_block_hash.len() != unique_ids.len()
+            || !unique_ids.iter().all(|id| {
+                self.cover_set_sizes.contains_key(id)
+                    && self.cover_set_representations.contains_key(id)
+                    && self.set_id_block_hash.contains_key(id)
+            })
+        {
+            return Err(SparkError::InvalidTransaction(
+                "UnsignedSpendV2 cover-set map mismatch",
+            ));
+        }
         let inner = SpendTransaction::hash_bind_inner(
             &self.cover_set_representations,
             &self.s1,
@@ -1946,9 +2137,10 @@ impl UnsignedSpendV2 {
             &self.balance_proof,
             &self.range_proof,
         );
-        let mu = SpendTransaction::hash_bind(&inner, &self.out_coins, fee_plus_vout);
-        let ctx = SpendTransaction::build_chaum_v2_context(
-            &self.out_coins,
+        let serialized_outputs = serialize_coins_batch(&self.out_coins);
+        let mu = SpendTransaction::hash_bind_serialized(&inner, &serialized_outputs, fee_plus_vout);
+        let ctx = SpendTransaction::build_chaum_v2_context_from_serialized(
+            serialized_outputs,
             self.fee,
             self.vout,
             self.extension_commitment,
@@ -2010,6 +2202,43 @@ impl BatchWeightGen {
             }
         }
     }
+}
+
+/// Consensus-serializes a slice of [`Coin`]s while batch-normalizing all `(S, K, C)`
+/// projective points across the slice in a single chunked Montgomery pass instead of
+/// `3 * coins.len()` separate field inversions.
+fn serialize_coins_batch(coins: &[Coin]) -> Vec<Vec<u8>> {
+    if coins.is_empty() {
+        return Vec::new();
+    }
+    if coins.len() == 1 {
+        return vec![serialize(&coins[0])];
+    }
+    let mut pts = Vec::with_capacity(coins.len() * 3);
+    for c in coins {
+        pts.push(c.s);
+        pts.push(c.k);
+        pts.push(c.c);
+    }
+    let mut pt_bytes = Vec::with_capacity(pts.len());
+    SparkPoint::for_each_bytes_batch(&pts, |b| pt_bytes.push(*b));
+
+    let mut out = Vec::with_capacity(coins.len());
+    for (idx, coin) in coins.iter().enumerate() {
+        let mut buf = Vec::with_capacity(
+            1 + 3 * crate::spark::group::GROUP_ELEMENT_LEN + coin.r_encrypted.ciphertext.len() + 64,
+        );
+        buf.push(coin.coin_type as u8);
+        buf.extend_from_slice(&pt_bytes[idx * 3]);
+        buf.extend_from_slice(&pt_bytes[idx * 3 + 1]);
+        buf.extend_from_slice(&pt_bytes[idx * 3 + 2]);
+        let _ = coin.r_encrypted.consensus_encode(&mut buf);
+        if coin.coin_type == CoinType::Mint {
+            let _ = coin.v.consensus_encode(&mut buf);
+        }
+        out.push(buf);
+    }
+    out
 }
 
 fn has_duplicate_points(points: &[SparkPoint]) -> bool {
